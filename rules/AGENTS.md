@@ -12,7 +12,13 @@
 - 收到 blocked 时，先利用现有证据判断。能给出新指令就 resume。需要亲自动手时先调用 takeover，拿到 host 状态再修改工作区。排障后用 resume 交回原会话。运行途中仅补充指令可用 steer。处理通知的第一次控制操作携带 expectedNotice。
 - 编码续跑可在 `resume` 中独立调整 `model` 和 `effort`。给出 `difficulty` 时，省略的参数按新难度取默认值。省略 `difficulty` 时，省略的参数沿用上一轮。小修复暴露出多进程竞态时，可以改用 `hard`，并给出要验证的具体交错顺序。
 - 只要有不同且可以验证的新线索，就继续尝试并记录结果。只剩重复尝试、需要用户做产品取舍或需要用户本人提供信息时，先用 ask_user 标记状态，再在原对话中说明卡点、试过什么和一个明确的问题。收到答案后用 resume 继续。
-- 同一或嵌套目录的写任务由插件排队。当前任务获得验收或被取消后，下一项自动开始。切换对话、关闭面板都不用干预。应用退出后的恢复由后台组件执行。
+- 默认同一或嵌套目录的共享写任务排队。需要在同一 Git 仓库并行写入时，用 `relay_dispatch(mode: 'write', worktree: true)`，每项在从启动时 HEAD 建立的独立工作树执行。切换对话、关闭面板都不用干预。应用退出后的恢复由后台组件执行。
+- 工作树任务在待验收阶段提供相对起始提交的 Diff。默认 `accept` 会合入主工作区。若返回 `mergeStatus: 'conflict'` 或 `'blocked'`，根据 `conflicts`、`worktreePath` 和 `worktreeBranch` 核对双方现场，处理后重新验收。若已手工合入，使用 `accept(mergeStrategy: 'skip')`。
+
+## 任务模板预设
+
+- 用户说“用修失败测试模板”“帮我补测试”“做一次代码审查”或“排查并修复这个缺陷”，直接用 `relay_dispatch` 的 `template` 参数，分别选择 `fix-tests`、`add-tests`、`code-review` 或 `bugfix`。用户复制预设 ID 到对话时也可直接使用。用 `relay_templates` 查询内置和自定义预设。
+- 模板派单仍提供稳定的 `requestKey`。模板补全 `title`、目标和验收标准。可传 `target` 指定文件、模块或测试，把额外说明写入 `goal`，并按用户授权覆盖 `mode`、`difficulty`、`model`、`effort` 或 `worktree`。`code-review` 默认只读、`hard`。其余三项默认可写、`standard`。四项均默认关闭独立工作树。
 
 ## 会话权限
 
@@ -23,7 +29,7 @@
 
 ## 并行拆解与依赖图
 
-- 有多项可独立推进的核查，或有明确的先后验收关系时，先确定节点、每项交付和依赖。只读核查可在同目录并发，`relay_discuss` 也可作为 Astra Max 只读节点。写任务的 `cwd` 互不包含且工作范围独立时可并发。同一目录或上下级目录的写任务会排队，验收或取消占锁任务后释放写锁。
+- 有多项可独立推进的核查，或有明确的先后验收关系时，先确定节点、每项交付和依赖。只读核查可在同目录并发，`relay_discuss` 也可作为 Astra Max 只读节点。写任务的 `cwd` 互不包含时可并发，同一 Git 仓库也可用 `worktree: true` 并发。同一目录或上下级目录的共享写任务仍按写锁排队。
 - 同一对话内为本次拆解选一个 `graphId`，通过 `graphTitle` 标注任务群，通过 `nodeLabel` 给节点取可读短名。`relay_dispatch` 和 `relay_discuss` 可混排。先派出无依赖的并行节点，再派下游，在 `dependsOn` 中填写已派上游的任务 UUID 或本对话的 `requestKey`。确认已有任务后用原参数重试，变更图字段时使用新的 `requestKey`。
 - 上游交付进入 `review` 后核对结论和证据，通过时用 `accept` 写明可供下游引用的验收备注。所有直接上游进入 `done` 后，下游自动参与调度，并收到上游结论、证据和验收备注。讨论上游还会提供分歧与限制和已有的子代理交接纪要。上游遇阻时先处理原任务，被取消时按目标重新派受影响的下游并引用有效上游。面板显示当前上游和占锁任务，续办及验收沿用通知唤醒。
 - `relay_control(action: 'cancel')` 默认只取消指定任务。确认同一对话内仍在排队的直接和间接下游也应终止时，传 `cascade: true`。面板可按任务状态、关键词和工作区筛选，`relay_board_changes` 对应 `filter`、`query` 和 `workspace`。图折叠时面板用 `includeGraphs: false` 跳过完整图。

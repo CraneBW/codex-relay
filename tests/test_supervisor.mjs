@@ -79,6 +79,84 @@ test('requestKey retries are idempotent and reject changed parameters', async t 
   assert.notEqual(foreign.id, first.id, 'request keys are scoped per conversation');
 });
 
+test('template dispatch persists the canonical ID and compares rendered retries', async t => {
+  const previous = process.env.CODEX_RELAY_TEMPLATES;
+  process.env.CODEX_RELAY_TEMPLATES = '{}';
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_RELAY_TEMPLATES;
+    else process.env.CODEX_RELAY_TEMPLATES = previous;
+  });
+  const f = fixture(t);
+  const args = { template: '代码审查', requestKey: 'review-template', title: undefined, goal: undefined, target: 'app/src' };
+  const view = await f.dispatch(args);
+  assert.deepEqual([view.title, view.template, view.mode, view.difficulty, view.worktree, view.sandbox],
+    ['代码审查', 'code-review', 'read', 'hard', false, 'read-only']);
+  const task = f.store.tasks.get(view.id);
+  assert.equal(task.template, 'code-review');
+  assert.equal(task.prompt, task.goal);
+  assert.match(task.goal, /任务范围\napp\/src/);
+  const retry = await f.dispatch({ ...args, template: 'code-review', title: '代码审查', mode: 'read', worktree: false });
+  assert.equal(retry.id, view.id);
+  for (const changes of [{ title: '另一标题' }, { goal: '新要求' }, { target: 'docs' }, { template: 'add-tests' }]) {
+    await assert.rejects(f.dispatch({ ...args, ...changes }), /新的 requestKey/);
+  }
+  await assert.rejects(f.dispatch({ ...args, template: undefined, title: task.title, goal: task.goal, mode: 'read', difficulty: 'hard' }),
+    /新的 requestKey/);
+  await assert.rejects(f.dispatch({ ...args, template: undefined }), /派单需要标题、任务/);
+  await assert.rejects(f.dispatch({ ...args, requestKey: 'invalid-worktree', worktree: true }), /仅用于.*write/);
+  const board = f.store.board({ selected: view.id, includeGraphs: false, query: 'code-review' });
+  assert.equal(board.filteredTotal, 1);
+  assert.equal(board.tasks[0].template, 'code-review');
+  assert.equal(board.selected.template, 'code-review');
+  assert.deepEqual(board.selected.acceptanceCriteria, task.acceptanceCriteria);
+  assert.deepEqual(board.templates.map(({ id }) => id), ['fix-tests', 'add-tests', 'code-review', 'bugfix']);
+  const review = board.templates.find(({ id }) => id === 'code-review');
+  assert.deepEqual(Object.keys(review).sort(), ['description', 'difficulty', 'id', 'mode', 'name', 'promptHint', 'worktree']);
+  review.name = '面板副本';
+  assert.equal(f.store.board().templates.find(({ id }) => id === 'code-review').name, '代码审查');
+  process.env.CODEX_RELAY_TEMPLATES = '{';
+  const bad = f.store.board({ selected: view.id });
+  assert.match(bad.templateError, /有效 JSON/);
+  assert.equal(bad.selected.id, view.id);
+  await assert.rejects(f.dispatch({ ...args, requestKey: 'bad-custom-config' }), /有效 JSON/);
+  assert.equal((await f.dispatch()).template, undefined);
+});
+
+test('timeout overrides validate, inherit on resume and retain the original dispatch identity', async t => {
+  const f = fixture(t);
+  for (const [key, value] of [['idleTimeoutMs', -1], ['commandTimeoutMs', 1.5], ['timeoutMs', 0]])
+    await assert.rejects(f.dispatch({ [key]: value }), new RegExp(key));
+  const args = { requestKey: 'timeouts', idleTimeoutMs: 0, commandTimeoutMs: 456, timeoutMs: 123 };
+  const first = await f.dispatch(args);
+  assert.deepEqual(f.store.view(f.store.tasks.get(first.id), true).timeouts,
+    { idleTimeoutMs: 0, commandTimeoutMs: 456, timeoutMs: 123 });
+  for (const key of ['idleTimeoutMs', 'commandTimeoutMs', 'timeoutMs'])
+    await assert.rejects(f.dispatch({ ...args, [key]: undefined }), /首次超时配置/);
+  f.supervisor.finish(first.id, 'blocked');
+  await assert.rejects(f.control(first.id, 'cancel', { idleTimeoutMs: 0 }), /仅用于 resume/);
+  await assert.rejects(f.control(first.id, 'resume', { note: 'new clue', timeoutMs: 0 }), /timeoutMs/);
+  const resumed = await f.control(first.id, 'resume', { note: 'new clue', commandTimeoutMs: 0 });
+  assert.deepEqual(resumed.timeouts, { idleTimeoutMs: 0, commandTimeoutMs: 0, timeoutMs: 123 });
+  assert.equal((await f.dispatch(args)).id, first.id);
+  await assert.rejects(f.dispatch({ ...args, commandTimeoutMs: 0 }), /首次超时配置/);
+});
+
+test('watchdog environment preserves the RPC default and accepts command timeout disablement', t => {
+  for (const key of ['CODEX_RELAY_TURN_IDLE_MS', 'CODEX_RELAY_COMMAND_IDLE_MS']) {
+    const original = process.env[key];
+    t.after(() => {
+      if (original === undefined) delete process.env[key];
+      else process.env[key] = original;
+    });
+  }
+  process.env.CODEX_RELAY_TURN_IDLE_MS = '0';
+  process.env.CODEX_RELAY_COMMAND_IDLE_MS = '321';
+  assert.deepEqual([new Supervisor().idleMs, new Supervisor().commandIdleMs], [0, 321]);
+  process.env.CODEX_RELAY_TURN_IDLE_MS = 'invalid';
+  process.env.CODEX_RELAY_COMMAND_IDLE_MS = '0';
+  assert.deepEqual([new Supervisor().idleMs, new Supervisor().commandIdleMs], [1800000, 0]);
+});
+
 test('write tasks on the same or nested directory queue while reads run concurrently', async t => {
   const f = fixture(t);
   const app = join(f.workspace, 'app');

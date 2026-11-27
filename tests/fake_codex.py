@@ -22,6 +22,48 @@ def keep_turn_active(thread_id, turn_id, command_id):
     (root / (thread_id + '.heartbeat')).touch()
 
 
+def keep_rpc_active(thread_id, turn_id, command):
+    for step in range(20):
+        time.sleep(.1)
+        params = dict(threadId=thread_id, turnId=turn_id)
+        if step < 3:
+            event('item/updated', dict(params, item=dict(command, aggregatedOutput='last command log\n')))
+        else:
+            event('item/agentMessage/delta', dict(params, itemId='message', delta='unrelated RPC activity'))
+
+
+def report_usage(prior):
+    def counts(n):
+        return dict(totalTokens=9*n, inputTokens=6*n, outputTokens=3*n, cachedInputTokens=2*n,
+                    cacheWriteInputTokens=n, reasoningOutputTokens=n)
+    previous_units = prior.get('fixtureUsageUnits', 0)
+    units = previous_units + (2 if previous_units else 3)
+    window = 32000 if previous_units else 100000
+    first = dict(total=counts(previous_units + 1), last=counts(1), modelContextWindow=window)
+    final = dict(total=counts(units), last=counts(units - previous_units - 1), modelContextWindow=window)
+    event('thread/tokenUsage/updated', dict(threadId=thread, turnId=turn['id'], tokenUsage=first))
+    if previous_units:
+        # A delayed historical notification must not replace the current turn's usage.
+        event('thread/tokenUsage/updated', dict(threadId=thread, turnId=prior['id'], tokenUsage=prior['fixtureUsage']))
+    for _ in range(2):
+        event('thread/tokenUsage/updated', dict(threadId=thread, turnId=turn['id'], tokenUsage=final))
+    turn.update(fixtureUsage=final, fixtureUsageUnits=units)
+
+
+def report_changes(large=False):
+    change = dict(path='draft.txt', kind={'type': 'add'}, diff='draft\n')
+    item = dict(id='patch', type='fileChange', status='completed', changes=[change])
+    event('item/completed', dict(threadId=thread, turnId=turn['id'], item=item))
+    diff = ('diff --git a/telemetry.txt b/telemetry.txt\n--- /dev/null\n+++ b/telemetry.txt\n'
+            '@@ -0,0 +1 @@\n+latest\n')
+    if large:
+        diff += ('diff --git a/large.txt b/large.txt\n--- /dev/null\n+++ b/large.txt\n'
+                 '@@ -0,0 +1 @@\n+' + 'x' * 131072 + '\n'
+                 'diff --git a/deleted.txt b/deleted.txt\n--- a/deleted.txt\n+++ /dev/null\n'
+                 '@@ -1 +0,0 @@\n-old\n')
+    event('turn/diff/updated', dict(threadId=thread, turnId=turn['id'], diff=diff))
+
+
 def finish(kind):
     data={"outcome":kind,"summary":"验证交付" if kind=="done" else "缺输入","evidence":"测试证据","next":"由反重力补输入" if kind=="blocked" else ""}
     if discussion:
@@ -43,7 +85,10 @@ for raw in sys.stdin:
         selected_effort=p["config"]["model_reasoning_effort"]
         thread_method=m
         thread_permissions=permissions(p)
+        thread_cwd=p["cwd"]
         reply(x,{"thread":{"id":thread,"status":{"type":"idle"}}})
+        if records and 'fixtureUsage' in records[-1]:
+            event('thread/tokenUsage/updated', dict(threadId=thread, turnId=records[-1]['id'], tokenUsage=records[-1]['fixtureUsage']))
     elif m=="thread/turns/list": reply(x,{"data":list(reversed(records)),"nextCursor":None})
     elif m=="turn/start":
         assert (p["model"],p["effort"])==(selected_model,selected_effort)
@@ -60,13 +105,19 @@ for raw in sys.stdin:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
         turn["rpcProfiles"]={thread_method:[selected_model,selected_effort],m:[p["model"],p["effort"]]}
         turn["rpcPermissions"]={thread_method:thread_permissions,m:permissions(p)}
+        turn["cwd"]={"rpc":thread_cwd,"process":str(Path.cwd())}
         records.append(turn); save_thread(thread,records); reply(x,{"turn":turn}); event("turn/started",dict(threadId=thread,turn=turn))
         c={"id":str(uuid.uuid4()),"type":"commandExecution","command":"python -m pytest","status":"inProgress","exitCode":None}
         event("item/started",dict(threadId=thread,turnId=turn["id"],item=c))
         event("item/commandExecution/outputDelta",dict(threadId=thread,turnId=turn["id"],itemId=c["id"],delta="fixture log\n"))
         heartbeat = "HOLD HEARTBEAT" in text
-        if not heartbeat:
+        command_stall = 'HOLD COMMAND_STALL' in text
+        if not heartbeat and not command_stall:
             c.update(status="failed",exitCode=1); event("item/completed",dict(threadId=thread,turnId=turn["id"],item=c))
+        if 'TELEMETRY' in text:
+            report_usage(records[-2] if len(records) > 1 else {})
+            if 'KEEP_DIFF' not in text:
+                report_changes(large='TELEMETRY_LARGE' in text)
         if "MULTI_COMMAND" in text:
             pending = []
             for step in range(1, 6):
@@ -82,6 +133,8 @@ for raw in sys.stdin:
         elif "NATIVE" in text:
             send({"id":890,"method":"item/commandExecution/requestApproval","params":{"threadId":thread,"turnId":turn["id"],"command":"example","reason":"needs host"}})
         elif "BLOCK" in text: finish("blocked")
+        elif command_stall:
+            threading.Thread(target=keep_rpc_active, args=(thread, turn["id"], c), daemon=True).start()
         elif heartbeat:
             threading.Thread(target=keep_turn_active, args=(thread, turn["id"], c["id"]), daemon=True).start()
         elif "HOLD" not in text: finish("done")
@@ -89,6 +142,8 @@ for raw in sys.stdin:
         reply(x,{"turnId":turn["id"]})
         if "finish" in p["input"][0]["text"]: finish("done")
     elif m=="turn/interrupt":
+        if 'IGNORE_INTERRUPT' in text:
+            continue
         reply(x,{})
         if turn["status"]=="inProgress":
             turn["status"]="interrupted";save_thread(thread,records);event("turn/completed",dict(threadId=thread,turn=turn))

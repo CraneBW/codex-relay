@@ -5,6 +5,8 @@ import { $, graphName, setText } from './board/ui.mjs';
 import { createNavigation, orderTasks } from './board/navigation.mjs';
 import { createDetail } from './board/detail.mjs';
 import { createGraph } from './board/graph.mjs';
+import { createTemplatesDialog } from './board/templates.mjs';
+import { createStatsDialog } from './board/stats.mjs';
 import { version } from './version.mjs';
 
 const app = new App({ name:'Codex 任务', version }, {});
@@ -19,6 +21,8 @@ let criteria = { query:'', filter:'all', workspace:'' };
 const nav = createNavigation({ onSelect:selectTask, onCriteriaChange:filterTasks });
 const graph = createGraph({ onSelect:selectTask, showDetail:nav.showDetail, onExpansionChange:restart });
 const detail = createDetail({ onSelect:selectTask, onOpenGraph:id => selectTask(id, true), onDiscussionWindow:changeDiscussionWindow });
+const renderTemplates = createTemplatesDialog();
+const renderStats = createStatsDialog();
 const filtered = () => !!(criteria.query || criteria.workspace || criteria.filter !== 'all');
 
 function showError(message) {
@@ -101,6 +105,8 @@ function receive(data, answeredSelection) {
     }
   } else if (selected && answeredSelection === selected) details.delete(selected);
   showError('');
+  renderTemplates(data);
+  renderStats(data.stats, filtered());
   nav.render({ ...data, limit, selected, filtered:filtered() });
   graph.render(data.graphs || [], data.hasGraphs ?? !!data.graphs?.length, selected);
   showSelected(answeredSelection !== selected);
@@ -144,7 +150,10 @@ async function follow(token) {
         continue;
       }
       if (data.revision !== revision) queueBoard(data, token, requestedId);
-      else showError('');
+      else {
+        showError('');
+        renderTemplates(data);
+      }
       revision = data.revision;
     } catch (error) {
       if (token !== generation) return;

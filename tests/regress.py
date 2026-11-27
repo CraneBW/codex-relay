@@ -1,9 +1,14 @@
-import json, sqlite3, subprocess, sys, uuid
+import json, shutil, sqlite3, subprocess, sys, uuid
 from pathlib import Path
 from probe import ENV, MCP, NOTICES, ORIGIN, PROJECT, ROOT, TEMP, messages, notice, start_worker, until
 
 ENV["CODEX_RELAY_CODEX"]=str(Path(__file__).parent.resolve()/"fake_codex.py")
-ENV.update(CODEX_RELAY_MAX_CONCURRENT="4", CODEX_RELAY_TURN_IDLE_MS="1800000", CODEX_RELAY_NOTICE_MAX_ATTEMPTS="12")
+ENV.update(CODEX_RELAY_MAX_CONCURRENT="4", CODEX_RELAY_TURN_IDLE_MS="1800000", CODEX_RELAY_COMMAND_IDLE_MS="600000",
+           CODEX_RELAY_NOTICE_MAX_ATTEMPTS="12")
+ENV["CODEX_RELAY_TEMPLATES"] = json.dumps({
+    "isolated-fix": {"name": "隔离修复", "goal": "QUICK 修复", "worktree": True,
+                     "description": "在独立 Worktree 中修复", "promptHint": "用 isolated-fix 模板修复当前项目。"},
+})
 
 luna, terra, sol, astra = "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"
 default_read = ("default", "read-only", "on-request")
@@ -56,6 +61,45 @@ def rejected(call, message):
 
 def assert_access(view, expected):
     assert tuple(view[key] for key in access_fields) == expected, view
+
+
+def check_templates(m):
+    templates = m.call("relay_templates", {})["templates"]
+    by_id = {template["id"]: template for template in templates}
+    assert set(by_id) == {"fix-tests", "add-tests", "code-review", "bugfix", "isolated-fix"}
+    assert m.call("relay_board_changes", {})["templates"] == templates
+    assert by_id['isolated-fix'] == {'id': 'isolated-fix', 'name': '隔离修复', 'mode': 'write', 'difficulty': 'standard',
+        'description': '在独立 Worktree 中修复', 'promptHint': '用 isolated-fix 模板修复当前项目。', 'worktree': True}
+    args = dict(requestKey="template-review", template="代码审查", target="src/", goal="QUICK 核对本次变更")
+    item = m.scoped("relay_dispatch", args)
+    task = item["id"]
+    assert item["template"] == "code-review" and item["title"] == "代码审查"
+    assert_profile(item, sol, "xhigh", "hard")
+    assert_access(item, default_read)
+    notice(task)
+    view = m.inspect(task)
+    turn = json.loads((TEMP / (view["threadId"] + ".history")).read_text())[-1]
+    prompt = turn["items"][0]["content"][0]["text"]
+    assert all(fragment in prompt for fragment in ("src/", "QUICK 核对本次变更", "验收标准", "文件行号"))
+    assert m.scoped("relay_dispatch", {**args, "template": "code-review"})["id"] == task
+    rejected(lambda: m.scoped("relay_dispatch", {**args, "target": "tests/"}), "新的 requestKey")
+    rejected(lambda: m.scoped("relay_dispatch", {"requestKey": "missing-title-and-goal"}), "派单需要标题、任务")
+    m.control(task, "accept")
+
+    _, subdir = worktree_fixture("template-worktree")
+    isolated = dict(requestKey="template-isolated", template="isolated-fix", cwd=str(subdir))
+    item = m.scoped("relay_dispatch", isolated)
+    assert item["template"] == "isolated-fix" and item["title"] == "隔离修复" and item["worktree"]
+    notice(item["id"])
+    board = m.call('relay_board_changes', {'selected': item['id'], 'query': 'isolated-fix', 'includeGraphs': False})
+    assert board['filteredTotal'] == 1 and board['tasks'][0]['template'] == 'isolated-fix'
+    assert board['selected']['worktree'] and Path(board['selected']['worktreePath']).is_dir()
+    m.control(item["id"], "cancel")
+    overridden = m.scoped("relay_dispatch", {**isolated, "requestKey": "template-shared", "cwd": str(PROJECT), "worktree": False})
+    assert not overridden["worktree"]
+    notice(overridden["id"])
+    m.control(overridden["id"], "accept")
+    print("PASS template discovery, rendered dispatch, idempotency and worktree defaults through MCP")
 
 
 def check_access(m, task, expected, thread_method, status="review"):
@@ -879,12 +923,289 @@ def check_stall(m):
     view = m.inspect(stalled)
     assert view['status'] == 'blocked' and not view['holdsWriteLock'] and view['noticeId'] in delivery[2]
     assert '无活动超时' in view['result']['summary'] and '1500' in view['result']['evidence'] and 'resume' in view['result']['next']
+    assert (view['result']['timeoutReason'], view['result']['timeoutMs']) == ('rpc_idle', 1500)
+    assert any(event['kind'] == 'rpc_idle' for event in view['events'])
     history = json.loads((TEMP / (view['threadId'] + '.history')).read_text())
     assert history[-1]['status'] == 'interrupted'
     notice(queued['id'], timeout=8)
     assert m.inspect(queued['id'])['status'] == 'review'
     m.control(queued['id'], 'accept')
     print('PASS active deltas refresh idle timer, stalled turn interrupts, blocked wakeup and reuse of workspace and slot')
+
+
+def check_watchdogs(m):
+    schema = {tool['name']: tool['inputSchema'] for tool in m.req('tools/list', {})['tools']}
+    for name in ('relay_dispatch', 'relay_control'):
+        for key, minimum in (('idleTimeoutMs', 0), ('commandTimeoutMs', 0), ('timeoutMs', 1)):
+            assert key not in schema[name]['required'] and schema[name]['properties'][key]['minimum'] == minimum
+    cases = [
+        ('command_idle', 'HOLD COMMAND_STALL MULTI_COMMAND', dict(idleTimeoutMs=400, commandTimeoutMs=750), 750),
+        ('turn_timeout', 'HOLD HEARTBEAT IGNORE_INTERRUPT', dict(idleTimeoutMs=0, commandTimeoutMs=0, timeoutMs=800), 800),
+    ]
+    for reason, goal, options, limit in cases:
+        task = m.scoped('relay_dispatch', dict(requestKey=reason, title=reason, goal=goal, **options))['id']
+        follower = m.dispatch(reason + '-follower', 'QUICK')
+        assert follower['status'] == 'queued' and follower['waitInfo']['kind'] == 'write_lock'
+        until(lambda: m.inspect(task)['status'] == 'running')
+        with sqlite3.connect(TEMP / 'state' / 'tasks.sqlite') as db:
+            pid = json.loads(db.execute('SELECT body FROM tasks WHERE id=?', (task,)).fetchone()[0])['pid']
+        delivery = notice(task, timeout=10)
+        view = m.inspect(task)
+        assert view['status'] == 'blocked' and not view['holdsWriteLock'] and view['noticeId'] in delivery[2]
+        assert (view['result']['timeoutReason'], view['result']['timeoutMs']) == (reason, limit), view
+        assert any(event['kind'] == reason for event in view['events'])
+        if reason == 'command_idle':
+            assert '命令长时间无输出卡死' in view['result']['summary']
+            assert all(s in view['result']['evidence'] for s in ['python -m pytest', 'last command log'])
+        panel = m.call('relay_board_changes', {'selected': task, 'limit': 1, 'includeGraphs': False})['selected']
+        assert panel['result'] == view['result'] and panel['commands'] == view['commands']
+        assert process_exited(pid)
+        notice(follower['id'], timeout=8)
+        assert m.control(follower['id'], 'accept')['status'] == 'done'
+    print('PASS command stall despite RPC activity, total timeout despite command output, forced shutdown and lock reuse')
+
+
+def check_telemetry(m):
+    first_cwd, large_cwd = PROJECT / 'telemetry-summary', PROJECT / 'telemetry-large'
+    first_cwd.mkdir()
+    large_cwd.mkdir()
+    args = dict(requestKey='telemetry-summary', title='telemetry-summary', goal='QUICK TELEMETRY',
+                cwd=str(first_cwd), difficulty='simple', graphId='telemetry', commandTimeoutMs=0)
+    task = m.scoped('relay_dispatch', args)['id']
+    notice(task, timeout=8)
+    first = m.inspect(task)
+    assert first['usage'] == dict(totalTokens=27, inputTokens=18, outputTokens=9, cachedInputTokens=6,
+                                  cacheWriteInputTokens=3, reasoningOutputTokens=3, modelContextWindow=100000)
+    assert first['changedFiles'] == [dict(path='telemetry.txt', kind='add', additions=1, deletions=0)]
+    assert first['diff'].endswith('+latest\n') and not first['diffTruncated']
+
+    start = len(messages())
+    m.control(task, 'resume', 'KEEP_DIFF', difficulty='standard', idleTimeoutMs=0)
+    notice(task, start, timeout=8)
+    second = m.inspect(task)
+    assert second['threadId'] == first['threadId'] and second['turnId'] != first['turnId']
+    assert second['turns'] == 2 and second['usage']['totalTokens'] == 45 and second['usage']['modelContextWindow'] == 32000
+    assert (second['diff'], second['changedFiles'], second['diffTruncated']) == (first['diff'], first['changedFiles'], False)
+    assert second['timeouts'] == dict(idleTimeoutMs=0, commandTimeoutMs=0)
+    by_model = second['modelUsage']
+    assert (by_model[luna]['turns'], by_model[luna]['usage']['totalTokens'], by_model[luna]['durationMs']) == (1, 27, first['durationMs'])
+    assert (by_model[sol]['turns'], by_model[sol]['usage']['totalTokens']) == (1, 18)
+    assert by_model[sol]['durationMs'] > 0 and sum(v['durationMs'] for v in by_model.values()) == second['durationMs']
+    assert m.scoped('relay_dispatch', args)['id'] == task
+
+    board = m.call('relay_board_changes', {'query': 'telemetry-summary', 'selected': task, 'limit': 1})
+    graph = next(g for g in board['graphs'] if g['graphId'] == 'telemetry')
+    assert graph['stats'] == board['stats']['filtered']
+    assert graph['stats']['total'] == 1 and graph['stats']['usage']['totalTokens'] == 45
+    assert graph['stats']['models'][luna]['usage']['totalTokens'] == 27
+    assert graph['stats']['difficulties'] == {'standard': 1} and graph['stats']['statuses'] == {'review': 1}
+    assert 'diff' not in board['tasks'][0] and board['tasks'][0]['changedFilesCount'] == 1
+    assert board['selected']['diff'] == second['diff']
+    with sqlite3.connect(TEMP / 'state' / 'tasks.sqlite') as db:
+        persisted = json.loads(db.execute('SELECT body FROM tasks WHERE id=?', (task,)).fetchone()[0])
+        for key in ('usage', 'modelUsage', 'diff', 'changedFiles'):
+            assert persisted[key] == second[key]
+    large = m.scoped('relay_dispatch', dict(requestKey='telemetry-large', title='telemetry-large',
+        cwd=str(large_cwd), goal='BLOCK TELEMETRY_LARGE', graphId='telemetry', difficulty='browser'))['id']
+    notice(large, timeout=8)
+    board = m.call('relay_board_changes', {'query': 'telemetry', 'selected': large, 'limit': 1, 'filter': 'attention'})
+    stats, panel = board['stats']['filtered'], board['selected']
+    assert board['filteredTotal'] == stats['total'] == 2 and len(board['tasks']) == 1
+    assert stats['usage']['totalTokens'] == 72 and stats['models'][terra]['usage']['totalTokens'] == 27
+    assert stats['durationMs'] == second['durationMs'] + panel['durationMs']
+    assert stats['difficulties'] == {'standard': 1, 'browser': 1} and stats['statuses'] == {'review': 1, 'blocked': 1}
+    assert board['stats']['global']['total'] == board['total'] > stats['total']
+    assert next(g for g in board['graphs'] if g['graphId'] == 'telemetry')['stats'] == stats
+    assert panel['status'] == 'blocked' and panel['diffTruncated'] and len(panel['diff']) == 131072
+    assert panel['changedFiles'][-1] == dict(path='deleted.txt', kind='delete', additions=0, deletions=1)
+    assert 'deleted.txt' not in panel['diff'] and board['tasks'][0]['changedFilesCount'] == 3
+    m.control(large, 'cancel')
+    assert m.control(task, 'accept')['status'] == 'done'
+    print('PASS panel telemetry, model switch, totals before pagination and truncated Diff with full file metadata')
+
+
+def git(cwd, *args):
+    return subprocess.check_output(['git', '-C', str(cwd), *args], text=True).strip()
+
+
+def worktree_fixture(name):
+    repo = PROJECT / name
+    subdir = repo / 'sub'
+    subdir.mkdir(parents=True)
+    for path in ('common.txt', 'staged.txt', 'unstaged.txt'):
+        (subdir / path).write_text('original\n')
+    git(repo, 'init', '-q')
+    git(repo, 'config', 'user.name', 'Relay Test')
+    git(repo, 'config', 'user.email', 'relay-test@localhost')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'base')
+    return repo, subdir
+
+
+def worktree_dispatch(m, cwd, key, **overrides):
+    return m.scoped('relay_dispatch', dict(cwd=str(cwd), requestKey=key, title=key,
+        **({'goal': 'HOLD', 'worktree': True} | overrides)))
+
+
+def assert_worktree_gone(repo, view):
+    assert not Path(view['worktreePath']).exists()
+    assert not git(repo, 'branch', '--list', view['worktreeBranch'])
+    assert view['worktreePath'] not in git(repo, 'worktree', 'list', '--porcelain')
+
+
+def assert_worktree_cwd(view, sub):
+    path = Path(view['worktreePath'])
+    history = json.loads((TEMP / (view['threadId'] + '.history')).read_text())
+    assert history[-1]['cwd'] == {'rpc': str(path / sub), 'process': str(path / sub)}, history
+
+
+def check_worktree_parallel_merge(m):
+    repo, sub = worktree_fixture('isolated')
+    base = git(repo, 'rev-parse', 'HEAD')
+    rejected(lambda: worktree_dispatch(m, PROJECT, 'worktree-not-git'), 'Git 仓库')
+    rejected(lambda: worktree_dispatch(m, sub, 'worktree-read', mode='read'), '仅用于 relay_dispatch 的 write')
+    rejected(lambda: m.scoped('relay_discuss', dict(requestKey='worktree-discussion', title='讨论',
+        question='问题', position='判断', cwd=str(sub), worktree=True)), '仅用于 relay_dispatch 的 write')
+    shared = worktree_dispatch(m, sub, 'shared-writer', worktree=False)['id']
+    left = worktree_dispatch(m, sub, 'isolated-left', graphId='isolated', goal='HOLD TELEMETRY')['id']
+    right = worktree_dispatch(m, sub, 'isolated-right', graphId='isolated')['id']
+    until(lambda: all(m.inspect(task)['status'] == 'running' for task in (left, right, shared)))
+    assert m.inspect(shared)['holdsWriteLock']
+    views = [m.inspect(task) for task in (left, right)]
+    for view in views:
+        assert view['worktree'] and not view['holdsWriteLock'] and view['baseCommit'] == base
+        assert view['repoRoot'] == str(repo) and view['worktreeSubdir'] == 'sub'
+        assert Path(view['worktreePath']).parent == TEMP / 'state' / 'worktrees'
+        assert_worktree_cwd(view, 'sub')
+    paths = [Path(view['worktreePath']) for view in views]
+    assert paths[0] != paths[1] and views[0]['worktreeBranch'] != views[1]['worktreeBranch']
+    assert worktree_dispatch(m, sub, 'isolated-left', graphId='isolated', goal='HOLD TELEMETRY')['id'] == left
+    rejected(lambda: worktree_dispatch(m, sub, 'isolated-left', graphId='isolated', goal='HOLD TELEMETRY',
+                                     worktree=False), '首次 worktree 设置不同')
+    rejected(lambda: m.control(left, 'resume', '不适用', mergeStrategy='skip'), 'mergeStrategy')
+
+    a, b = [path / 'sub' for path in paths]
+    (a / 'committed.txt').write_text('committed\n')
+    git(a, 'add', 'committed.txt')
+    git(a, 'commit', '-qm', 'child commit')
+    (a / 'staged.txt').write_text('staged\n')
+    git(a, 'add', 'staged.txt')
+    (a / 'unstaged.txt').write_text('unstaged\n')
+    (a / '未跟踪.txt').write_text('untracked\n')
+    (b / 'right.txt').write_text('second task\n')
+    left_status = git(a, 'status', '--porcelain')
+    for task in (left, right):
+        m.control(task, 'steer', 'finish')
+        notice(task, timeout=12)
+    board = m.call('relay_board_changes', {'selected': left, 'query': 'isolated', 'workspace': str(sub)})
+    panel = board['selected']
+    assert panel['status'] == 'review' and not panel['diffTruncated']
+    assert {row['id'] for row in board['tasks'] if row['worktree']} == {left, right}
+    graph = next(g for g in board['graphs'] if g['graphId'] == 'isolated')
+    assert {row['id'] for row in graph['nodes'] if row['worktree']} == {left, right}
+    assert graph['stats']['usage']['totalTokens'] == panel['usage']['totalTokens'] == 27
+    assert {f['path']: (f['kind'], f['additions'], f['deletions']) for f in panel['changedFiles']} == {
+        'sub/committed.txt': ('add', 1, 0), 'sub/staged.txt': ('update', 1, 1),
+        'sub/unstaged.txt': ('update', 1, 1), 'sub/未跟踪.txt': ('add', 1, 0),
+    }
+    assert all('+' + s in panel['diff'] for s in ('committed', 'staged', 'unstaged', 'untracked'))
+    assert git(a, 'status', '--porcelain') == left_status and git(repo, 'status', '--porcelain') == ''
+    rejected(lambda: m.control(left, 'accept'), '共享写任务正在执行')
+    m.control(shared, 'cancel')
+    (sub / 'local.txt').write_text('local index\n')
+    git(repo, 'add', 'sub/local.txt')
+    (sub / 'local.txt').write_text('local worktree\n')
+    local_status = git(repo, 'status', '--porcelain')
+    for task, view in zip((left, right), views):
+        accepted = m.control(task, 'accept')
+        assert (accepted['status'], accepted['mergeStatus']) == ('done', 'merged')
+        assert m.control(task, 'accept')['mergeStatus'] == 'merged'
+        assert_worktree_gone(repo, view)
+    done = m.call('relay_board_changes', {'selected': left, 'filter': 'done', 'includeGraphs': False})['selected']
+    assert done['status'] == 'done' and done['diff'] == panel['diff'] and done['changedFiles'] == panel['changedFiles']
+    assert git(repo, 'status', '--porcelain') == local_status
+    assert git(repo, 'show', ':sub/local.txt') == 'local index'
+    assert (sub / 'local.txt').read_text() == 'local worktree\n'
+    assert git(repo, 'rev-list', '--count', base + '..HEAD') == '2'
+    for name, content in {'committed.txt': 'committed', 'staged.txt': 'staged', 'unstaged.txt': 'unstaged',
+                          '未跟踪.txt': 'untracked', 'right.txt': 'second task'}.items():
+        assert git(repo, 'show', 'HEAD:sub/' + name) == content
+    print('PASS concurrent isolated and shared writers, real Git review diff and consecutive clean merges')
+
+
+def check_worktree_conflict_and_cancel(m):
+    repo, sub = worktree_fixture('isolated-conflicts')
+    first, second = [worktree_dispatch(m, sub, key)['id'] for key in ('isolate-conflict-first', 'isolate-conflict-second')]
+    until(lambda: all(m.inspect(task)['status'] == 'running' for task in (first, second)))
+    for task, content in ((first, 'first'), (second, 'second')):
+        path = Path(m.inspect(task)['worktreePath'])
+        (path / 'sub/common.txt').write_text(content + '\n')
+        m.control(task, 'steer', 'finish')
+        notice(task, timeout=12)
+    (sub / 'common.txt').write_text('main local work\n')
+    rejected(lambda: m.control(first, 'accept'), '会被合并覆盖的未提交改动')
+    assert m.inspect(first)['conflicts'] == ['sub/common.txt']
+    assert (sub / 'common.txt').read_text() == 'main local work\n'
+    git(repo, 'restore', '--', 'sub/common.txt')
+    assert m.control(first, 'accept')['mergeStatus'] == 'merged'
+    before = m.inspect(second)
+    path = Path(before['worktreePath'])
+    main_head, task_head = git(repo, 'rev-parse', 'HEAD'), git(path, 'rev-parse', 'HEAD')
+    args = {'id': second, 'action': 'accept'}
+    event = {'conversationId': ORIGIN, 'workspacePaths': [str(PROJECT)], 'toolCall': {'name': 'relay_control', 'args': args}, 'stepIdx': 3}
+    hook = json.loads(subprocess.check_output(['node', 'scripts/context.mjs'], cwd=ROOT, env=ENV, input=json.dumps(event), text=True))
+    result = m.req('tools/call', {'name': 'relay_control', 'arguments': {**args, **hook['overwrite']}})
+    assert result['isError'] and '反重力处理' in result['content'][0]['text']
+    details = result['structuredContent']
+    assert details['worktreePath'] == str(path) and details['worktreeBranch'] == before['worktreeBranch']
+    assert (details['status'], details['mergeStatus'], details['conflicts']) == ('review', 'conflict', ['sub/common.txt'])
+    after = m.inspect(second)
+    assert after['mergeStatus'] == 'conflict' and after['status'] == 'review' and after['conflicts'] == details['conflicts']
+    assert git(repo, 'status', '--porcelain') == '' and git(repo, 'rev-parse', 'HEAD') == main_head
+    assert git(path, 'rev-parse', 'HEAD') == task_head and (path / 'sub/common.txt').read_text() == 'second\n'
+    assert (sub / 'common.txt').read_text() == 'first\n'
+    skipped = m.control(second, 'accept', mergeStrategy='skip')
+    assert (skipped['status'], skipped['mergeStatus']) == ('done', 'skipped')
+    assert path.is_dir() and git(repo, 'rev-parse', 'HEAD') == main_head
+    assert git(repo, 'branch', '--list', before['worktreeBranch'])
+
+    cancelled = worktree_dispatch(m, sub, 'isolate-cancel')['id']
+    until(lambda: m.inspect(cancelled)['status'] == 'running')
+    view = m.inspect(cancelled)
+    (Path(view['worktreePath']) / 'draft.txt').write_text('cancelled\n')
+    assert m.control(cancelled, 'cancel')['status'] == 'cancelled'
+    assert_worktree_gone(repo, view)
+    assert m.control(cancelled, 'cancel')['status'] == 'cancelled'
+    print('PASS dirty main protection, structured conflict with both checkouts intact, skip and cancel')
+
+
+def check_worktree_recovery(m, worker):
+    repo, sub = worktree_fixture('isolated-recovery')
+    task = worktree_dispatch(m, sub, 'isolate-recover')['id']
+    until(lambda: m.inspect(task)['status'] == 'running')
+    before = m.inspect(task)
+    wt = Path(before['worktreePath'])
+    (wt / 'prior.txt').write_text('before restart\n')
+    worker.terminate()
+    worker.wait(timeout=10)
+    worker = start_worker()
+    notice(task, timeout=12)
+    recovered = m.inspect(task)
+    assert (recovered['status'], recovered['threadId'], recovered['worktreePath']) == ('review', before['threadId'], str(wt))
+    assert 'before restart' in recovered['diff']
+    assert_worktree_cwd(recovered, 'sub')
+    m.control(task, 'resume', '继续核对工作树')
+    until(lambda: m.inspect(task)['status'] == 'review' and m.inspect(task)['turns'] == 3)
+    assert_worktree_cwd(m.inspect(task), 'sub')
+    shutil.rmtree(wt)
+    m.control(task, 'resume', '检查缺失的工作树')
+    lost = m.inspect(task)
+    assert lost['status'] == 'blocked' and lost['threadId'] == before['threadId'] and lost['turns'] == 3
+    assert 'Worktree 已丢失' in lost['result']['evidence']
+    m.control(task, 'cancel')
+    assert_worktree_gone(repo, lost)
+    print('PASS restart and explicit resume reuse the checkout, missing checkout blocks safely')
+    return worker
 
 
 def check():
@@ -1012,6 +1333,7 @@ def check():
         check_board_filters(m)
         check_cascade_cancel(m)
         history_task, commands = check_command_history(m)
+        check_templates(m)
         worker.terminate(); worker.wait(timeout=10)
         with sqlite3.connect(TEMP / 'state' / 'tasks.sqlite') as db:
             legacy = json.loads(db.execute('SELECT body FROM tasks WHERE id=?', (held,)).fetchone()[0])
@@ -1042,9 +1364,17 @@ def check():
         check_concurrency(m)
         check_outbox(m)
         worker.terminate(); worker.wait(timeout=10)
+        ENV.update(CODEX_RELAY_MAX_CONCURRENT='4')
+        worker = start_worker()
+        check_worktree_parallel_merge(m)
+        check_worktree_conflict_and_cancel(m)
+        worker = check_worktree_recovery(m, worker)
+        worker.terminate(); worker.wait(timeout=10)
         ENV.update(CODEX_RELAY_MAX_CONCURRENT='1', CODEX_RELAY_TURN_IDLE_MS='1500')
         worker = start_worker()
         check_stall(m)
+        check_watchdogs(m)
+        check_telemetry(m)
     finally:
         m.close();worker.terminate();worker.wait(timeout=12)
 

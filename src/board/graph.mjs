@@ -1,7 +1,8 @@
 import {
   $, button, delegateBadge, delegateLabel, el, graphKey, graphName, modelBadge, patch, permissionBadge, plainPreview, queueText,
-  stateBadge, statusLabel, taskLabel,
+  stateBadge, statusLabel, taskLabel, worktreeBadge,
 } from './ui.mjs';
+import { graphStats } from './stats.mjs';
 
 export function graphLayers(graph) {
   const external = graph.externalNodes || [];
@@ -59,6 +60,7 @@ function updateNode(node, { task, external }) {
   const heading = el('strong', taskLabel(task));
   const flags = el('span', null, 'graph-flags');
   flags.append(stateBadge(task), permissionBadge(task));
+  if (task.worktree) flags.append(worktreeBadge());
   const delegation = delegateLabel(task);
   if (delegation && delegation !== statusLabel(task)) flags.append(delegateBadge(task));
   if (task.holdsWriteLock) flags.append(el('span', '持有写锁', 'lock-label'));
@@ -69,9 +71,9 @@ function updateNode(node, { task, external }) {
   node.replaceChildren(heading, modelBadge(task), flags, el('small', progress, waiting ? 'queue-note' : ''));
 }
 
-function nodeView({ id, title, nodeLabel, kind, status, model, effort, mode, sandbox, approvalPolicy, holdsWriteLock, current,
+function nodeView({ id, title, nodeLabel, kind, status, model, effort, mode, sandbox, approvalPolicy, worktree, holdsWriteLock, current,
   waitInfo, delegateOrigin, awaitingDelegate }) {
-  return { id, title, nodeLabel, kind, status, model, effort, mode, sandbox, approvalPolicy, holdsWriteLock, current,
+  return { id, title, nodeLabel, kind, status, model, effort, mode, sandbox, approvalPolicy, worktree, holdsWriteLock, current,
     waitInfo, delegateOrigin, awaitingDelegate };
 }
 
@@ -98,6 +100,7 @@ export function createGraph({ onSelect, showDetail, onExpansionChange }) {
   const toggle = $('graph-toggle');
   const section = $('graphs');
   const picker = $('graph-select');
+  const stats = $('graph-stats');
   const scroll = $('graph-scroll');
   const canvas = $('graph-canvas');
   const legend = $('graph-legend');
@@ -158,7 +161,10 @@ export function createGraph({ onSelect, showDetail, onExpansionChange }) {
     const pending = !graphs.length;
     picker.hidden = scroll.hidden = legend.hidden = pending;
     loading.hidden = !pending;
-    if (pending) return;
+    if (pending) {
+      stats.hidden = true;
+      return;
+    }
     const names = new Map();
     for (const g of graphs) names.set(graphName(g), (names.get(graphName(g)) || 0) + 1);
     patch(picker, graphs.map(g => {
@@ -176,6 +182,8 @@ export function createGraph({ onSelect, showDetail, onExpansionChange }) {
       || graphs.find(g => g.nodes.some(task => task.id === selected)) || graphs[0];
     activeGraph = graphKey(graph);
     picker.value = activeGraph;
+    stats.hidden = !graph.stats;
+    patch(stats, graph.stats ? [['stats', graph.stats, graphStats]] : []);
     const switched = activeGraph !== renderedGraph;
     if (switched && renderedGraph) positions.set(renderedGraph, [scroll.scrollLeft, scroll.scrollTop]);
     visible = graphLayers(graph);

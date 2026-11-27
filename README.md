@@ -33,7 +33,8 @@ node scripts/install.mjs
 
 - 反重力按任务选择默认模型和思考等级。简单修改用 `simple`（`gpt-6-luna` / `low`），实际点击、填表或截图验收等浏览器操作用 `browser`（`gpt-6.1-terra` / `medium`），纯前端代码修改按开发难度选档。常规开发和调试用 `standard`（`gpt-6.2-sol` / `high`），也是省略 `difficulty` 时的默认值。困难任务用 `hard`（Sol / `xhigh`），极高难度或错误代价高用 `exceptional`（Sol / `max`）。
 - `relay_dispatch` 支持独立指定 `model` 和 `effort`，省略的参数按难度取默认值。例如只指定 `effort: low` 时，默认仍用 Sol。编码任务 `resume` 时也可以独立指定两项。给出 `difficulty` 时，省略的参数按新难度取默认值。省略 `difficulty` 时，省略的参数沿用上一轮。需要更强能力时，派单或续跑可显式指定 `model: 'gpt-6.2-astra'`，并配合 `effort: 'max'`。Terra 可用 `ultra`，Luna、Sol 和 Astra 最高 `max`。
-- 同目录只读任务可以并发，包括 Astra Max 讨论。工作目录互不包含的写任务也可并发。同一目录或上下级目录的写任务排队，面板展示排队原因及占锁任务，当前任务验收或取消后释放写锁。任务使用当前项目目录。
+- 同目录只读任务可以并发，包括 Astra Max 讨论。工作目录互不包含的写任务也可并发。默认同一目录或上下级目录的共享写任务排队，面板展示排队原因及占锁任务。
+- Git 仓库内的 `relay_dispatch(mode: 'write', worktree: true)` 使用启动时 HEAD 建立独立工作树，同目录写任务可并发。待验收详情展示相对起始提交的 Diff。默认 `accept` 将任务结果以一个提交合入主工作区并清理副本。冲突或会被覆盖的本地改动会阻止合并，并返回涉及文件和工作树路径供反重力处理。使用 `accept(mergeStrategy: 'skip')` 可只验收，副本保留至过期清理。自动合并需要 Git 2.38 或更新版本。
 - 后台组件默认同时运行最多 4 个 Codex 进程。通过环境变量 `CODEX_RELAY_MAX_CONCURRENT` 设置正整数上限。可运行的任务超出上限时，`waitInfo.kind` 为 `concurrency`，`blockers` 列出占用槽位的任务。进程退出后自动调度排队任务。
 - `relay_dispatch` 和 `relay_discuss` 可以用同一对话内的 `graphId` 组成任务依赖图。`graphTitle` 设置任务群标题，`nodeLabel` 设置节点短名。先派独立节点，再以任务 UUID 或 `requestKey` 填写下游的 `dependsOn`。上游进入 `review` 后由反重力逐项验收，全部 `accept` 后下游自动参与调度。首次启动时会收到已验收上游的结论、证据与验收备注，讨论上游还会传递分歧与限制和已有的子代理交接纪要。单条结论、证据和验收备注分别最多传递 1200、1600 和 1000 字符，上游上下文合计最多 12000 字符。
 - `relay_control(action: 'cancel')` 默认只取消指定任务。传 `cascade: true` 会一并取消同一对话内仍处于 `queued` 的直接和间接下游，并记录取消原因。已结束的任务也可作为级联起点。
@@ -41,7 +42,7 @@ node scripts/install.mjs
 - 面板的任务列表、依赖图和详情头部都显示当前模型、思考等级和会话权限，续跑调整后随状态刷新。完全开放、免审批和严格审批均有文字标识。详情可查看目标、目录和当前步骤。「执行记录」可查看最近 5 条命令的状态、退出码和输出片段。详情字段 `commands` 按执行顺序返回，`command` 仍指向最新命令。
 - 有任务群时，面板按依赖层级绘制节点和箭头，可切换任务群并点击任意节点查看详情。图外占锁任务通过写锁等待连线接入。任务头部的群徽章可打开对应依赖图，详情中的前置任务和后续任务可直接跳转。
 - 一次命令失败会记入进度。当 Codex 明确报告无法推进、请求宿主介入，或执行轮次异常结束时，插件唤醒反重力。它可以给 Codex 一条新线索，也可以先接手工作目录解决问题，再把结论交还原会话。
-- 轮次默认连续 30 分钟未收到 RPC 活动时触发中断，转为 `blocked`，释放写锁和并发槽位并唤醒主对话。环境变量 `CODEX_RELAY_TURN_IDLE_MS` 以毫秒设置该时限，`0` 关闭检测。Codex RPC 消息和主对话追加指令会重置计时。
+- 超时中断会转为 `blocked`，保留最近输出，释放写锁和并发槽位，并唤醒主对话。
 - Codex 报告交付后，反重力收到事件并核对文件和验证结果。只有新线索耗尽、需要用户决策或需要用户提供信息时，反重力才在原对话里提问。
 - 完全退出应用时保存进度并停止执行。重开后沿用原 Codex 会话，核对退出前已完成的步骤，再安排余下工作。运行到一半的系统进程需要检查现场后续跑。
 
@@ -50,6 +51,14 @@ node scripts/install.mjs
 `relay_board` 打开面板。`relay_board_changes` 的 `filter` 支持 `all`（默认）、`active`（执行中或排队）、`attention`（待验收或待处理）和 `done`。`query` 忽略大小写，多个空白分隔的关键词须同时命中任务标识、标题、节点、任务群、模型与等级、目录、权限或状态。`workspace` 匹配该目录及其子目录。面板在有多个任务工作目录时显示工作区下拉框。
 
 `filteredTotal` 返回分页前的匹配数，`total` 始终返回全量任务数，`workspaces` 返回去重排序的工作目录。`includeGraphs` 默认 `true`，完整依赖图独立于列表筛选和分页。图折叠时面板传 `includeGraphs: false`，此时 `graphs` 为空数组，`hasGraphs` 仍表示是否有任务群。
+
+## 面板统计、验收与派单
+
+- **用量统计**。任务头部显示已有的执行耗时和总 token。「详细信息」及讨论的「详情与过程」显示输入、缓存命中和写入、输出、推理 token，以及各模型的用量和耗时。上下文窗口占比按累计 token 除以最近上报的窗口容量计算，表示累计用量相对于容量的比例。顶部「统计」读取 `board.stats.global` 和 `board.stats.filtered`，可按模型对照耗时和用量、按难度查看任务分布，统计覆盖分页前的全部匹配任务。依赖图头部显示所选任务群的统计。
+- **变更 Diff**。待验收和已完成任务的「概览」显示改动文件数及增删行数，点「查看变更 Diff」进入文件清单和着色补丁。每个文件可展开、折叠、复制或独立阅读。面板会提示 `diffTruncated`，Diff 正文最多保留 131,072 字符。
+- **独立 Worktree**。列表、任务头部和依赖图的徽章表示该任务使用 `worktree: true`。「详细信息」显示分支、路径、起始提交和合并状态。合并受阻时，「概览」显示错误及涉及文件，便于反重力处理后重新验收。工作树保存在 `CODEX_RELAY_DATA` 指定的数据目录的 `worktrees/` 下。
+- **超时诊断**。阻塞任务的「概览」显示无活动超时、命令无输出卡死或总耗时超时，以及阈值和已保留输出。派单和 `resume` 支持毫秒参数 `idleTimeoutMs`、`commandTimeoutMs` 和 `timeoutMs`。前两项默认取 `CODEX_RELAY_TURN_IDLE_MS`（30 分钟）和 `CODEX_RELAY_COMMAND_IDLE_MS`（10 分钟），设为 `0` 关闭对应检测。`timeoutMs` 为正整数，省略时沿用任务曾设的单轮上限，新任务默认无上限。
+- **任务模板**。点顶部「模板」复制短句到对话，例如「用 code-review 模板审查 src/」。内置 `fix-tests`、`add-tests`、`code-review` 和 `bugfix`。用 `relay_templates` 查询预设，用 `relay_dispatch(template, target)` 指定预设及可选任务范围。自定义或覆盖预设可写入 `~/.gemini/config/codex-relay-templates.json`。非空环境变量 `CODEX_RELAY_TEMPLATES` 优先读取，值为 JSON 数组或以模板 ID 为键的 JSON 对象。自定义项至少提供 `name` 和 `goal`，也可设置 `description`、`promptHint`、`mode`、`difficulty` 和 `worktree`。
 
 ## 委托子代理与 Astra Max 多轮讨论（方案 B）
 

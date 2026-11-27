@@ -24,3 +24,5 @@ export const socketPath = join(socketDir, 'events.sock');
 export const dataDir = process.env.CODEX_RELAY_DATA ||
   process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ||
   join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'codex-relay');
+
+export const worktreesPath = dir => join(dir, 'worktrees');

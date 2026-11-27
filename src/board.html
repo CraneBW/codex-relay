@@ -14,6 +14,8 @@
         <h1>Codex 调度台</h1>
       </div>
       <div class="app-actions">
+        <button type="button" class="control" id="stats-toggle" aria-haspopup="dialog" aria-controls="stats" hidden>统计</button>
+        <button type="button" class="control" id="templates-toggle" aria-haspopup="dialog" aria-controls="templates" hidden>模板</button>
         <button type="button" class="control" id="mobile-nav" aria-controls="task-nav" aria-expanded="false">任务列表</button>
         <button type="button" class="control" id="graph-toggle" aria-controls="graphs" aria-expanded="false" hidden>依赖图</button>
       </div>
@@ -64,6 +66,7 @@
             <h2 id="graph-title">任务依赖图</h2>
             <select id="graph-select" aria-label="选择任务群"></select>
           </div>
+          <div id="graph-stats" class="graph-stats" role="group" aria-label="任务群统计" tabindex="0" hidden></div>
           <div id="graph-scroll" class="graph-scroll" tabindex="0" aria-label="任务依赖图画布">
             <div id="graph-canvas" class="graph-canvas"></div>
           </div>
@@ -87,6 +90,31 @@
       </main>
     </div>
   </div>
+  <dialog id="stats" class="reader stats" aria-labelledby="stats-title">
+    <header class="reader-head">
+      <h2 id="stats-title">任务统计</h2>
+      <button type="button" id="stats-close" class="control" autofocus>关闭</button>
+    </header>
+    <div class="reader-scroll">
+      <label id="stats-scope-label" class="stats-scope" hidden>统计范围
+        <select id="stats-scope">
+          <option value="filtered">当前筛选</option>
+          <option value="global">全部任务</option>
+        </select>
+      </label>
+      <div id="stats-content"></div>
+    </div>
+  </dialog>
+  <dialog id="templates" class="reader templates" aria-labelledby="templates-title">
+    <header class="reader-head">
+      <h2 id="templates-title">任务模板</h2>
+      <button type="button" id="templates-close" class="control" autofocus>关闭</button>
+    </header>
+    <div class="reader-scroll">
+      <p id="templates-error" class="empty-note" role="status" hidden></p>
+      <ul id="templates-list"></ul>
+    </div>
+  </dialog>
   <dialog id="reader" class="reader" aria-labelledby="reader-title">
     <header class="reader-head">
       <h2 id="reader-title">阅读原文</h2>

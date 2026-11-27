@@ -21,6 +21,19 @@ description: 为编码派单、阻塞接手、实验设计、结果复核和方�
 
 > 请在我已授权的 [操作范围] 内完成 [目标]。本任务允许在当前沙盒内免审批，请用 `permission: auto` 派单。若确实需要扩大授权，先说明具体操作并征求我的确认。
 
+## 一句话模板派单
+
+| 在反重力对话中说 | `relay_dispatch` 的 `template` | 默认设置 |
+| --- | --- | --- |
+| 用修失败测试模板处理当前项目。 | `fix-tests` | 可写，`standard` |
+| 帮我给 [模块] 补测试。 | `add-tests` | 可写，`standard` |
+| 做一次代码审查，范围是 [文件或变更]。 | `code-review` | 只读，`hard` |
+| 排查并修复 [缺陷]。 | `bugfix` | 可写，`standard` |
+
+反重力可直接传 `template` 和稳定的 `requestKey`。用 `target` 指定范围，`goal` 补充条件，`title` 可省略。各模板默认关闭独立工作树。显式传入的 `mode`、`difficulty`、`model`、`effort` 和 `worktree` 优先。任务面板的“模板”可复制派单短句，`relay_templates` 可查询全部预设。
+
+自定义模板使用工作进程环境变量 `CODEX_RELAY_TEMPLATES` 中的 JSON，省略时读取 `~/.gemini/config/codex-relay-templates.json`。支持含 `id` 的对象数组，或以 ID 为键的对象。用相同 ID 覆盖内置字段。新模板至少提供 `name` 和 `goal`，可添加 `title`、`description`、`aliases`、`acceptanceCriteria`、`promptHint` 和默认派单参数。`aliases` 和 `acceptanceCriteria` 均为字符串数组。配置变更导致目标或派单参数变化时，使用新的 `requestKey`。
+
 ## 并行拆解与依赖图
 
 > 请把对 [实验结果或研究材料] 的复核拆成同一任务群。先并行派出只读的「原始证据核对」和 Astra Max「反例与替代解释」两项。原始证据在 [路径]，请重点核对 [分母、对照或异常样例]。邀请 Astra Max 前，先写下对 [可能解释] 的初步判断和可能过严的前提，让它用反例检验并探索原框定之外的解释。再派「汇总」节点，依赖前两项。逐一核对上游的证据并用 `accept` 写入验收备注，全部通过后由系统自动启动汇总。最后列出双方一致的发现、仍有分歧的问题和最小验证步骤。

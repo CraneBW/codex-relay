@@ -1,19 +1,58 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { Codex, discussionInstructions, discussionSchema, instructions, outcome, resultSchema } from './codex.mjs';
 import { astra, codingProfile, sessionPermission, sol, terra } from './models.mjs';
 import { active, clip, now, tail, taskLabel, terminal } from './store.mjs';
 import { inside, realWorkspacePath } from './paths.mjs';
 import { checkContext } from './context.mjs';
+import { recordDiff, recordFileChanges } from './diffs.mjs';
 import { requireDirectChild } from './lineage.mjs';
+import { renderTemplate } from './templates.mjs';
+import { captureWorktreeDiff, createWorktree, mergeWorktree, planWorktree, removeWorktree, worktreeCwd, worktreeRepo } from './worktrees.mjs';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const dependencyHeader = '\n\n已验收的上游产出。以下内容供本任务引用。\n';
 const maxDependencyContext = 12000;
 const maxRecentCommands = 5;
 const stoppedResult = (summary, evidence = '', next = '') => ({ outcome: 'blocked', summary: clip(summary), evidence: clip(evidence), next: clip(next) });
+const worktreeBlocked = error => stoppedResult('任务 Worktree 不可用。', error.message, '请反重力核对并恢复原 Worktree 后续跑。');
+const maxTimerMs = 2147483647;
+const timeoutKeys = ['idleTimeoutMs', 'commandTimeoutMs', 'timeoutMs'];
+function timeoutOptions(args, previous = {}) {
+  const options = { ...previous };
+  for (const key of timeoutKeys) {
+    const value = args[key];
+    if (value === undefined) continue;
+    const minimum = key === 'timeoutMs' ? 1 : 0;
+    if (!Number.isSafeInteger(value) || value < minimum) throw Error(`${key} 必须是${minimum ? '正' : '非负'}整数毫秒。`);
+    options[key] = value;
+  }
+  return options;
+}
+function envTimeout(name, fallback) {
+  const ms = Number(process.env[name] || fallback);
+  return Number.isInteger(ms) && ms >= 0 && ms <= maxTimerMs ? ms : fallback;
+}
+function watchdog(ms, expire) {
+  if (!ms) return undefined;
+  let timer, deadline;
+  const arm = () => {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) expire();
+    else timer = setTimeout(arm, Math.min(maxTimerMs, Math.ceil(remaining)));
+  };
+  const refresh = () => { clearTimeout(timer); deadline = performance.now() + ms; arm(); };
+  refresh();
+  return { refresh, clear: () => clearTimeout(timer) };
+}
+function clearWatchdogs(run) {
+  run.idleTimer?.clear(); run.idleTimer = undefined;
+  run.totalTimer?.clear(); run.totalTimer = undefined;
+  for (const { timer } of run.activeCommands?.values() ?? []) timer?.clear();
+  run.activeCommands?.clear();
+}
 function birth(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 1) return null;
   try {
@@ -56,13 +95,20 @@ function taskPermission(a, mode, discussion, previous) {
 export class Supervisor {
   constructor(store) {
     this.store = store; this.runs = new Map(); this.closing = false;
-    const idleMs = Number(process.env.CODEX_RELAY_TURN_IDLE_MS || '1800000');
-    this.idleMs = Number.isInteger(idleMs) && idleMs >= 0 && idleMs <= 2147483647 ? idleMs : 1800000;
+    this.idleMs = envTimeout('CODEX_RELAY_TURN_IDLE_MS', 1800000);
+    this.commandIdleMs = envTimeout('CODEX_RELAY_COMMAND_IDLE_MS', 600000);
   }
 
   async recover() {
     for (const t of this.store.tasks.values()) {
-      if (!active.has(t.status)) continue;
+      if (!active.has(t.status)) {
+        if (t.status === 'cancelled' || t.mergeStatus === 'merged' && t.status === 'done') this.cleanupFinishedWorktree(t);
+        else if (t.worktreePath && ['review', 'host', 'waiting_user'].includes(t.status) && !existsSync(t.worktreePath)) {
+          t.savedOutcome = worktreeBlocked(Error('任务 Worktree 已丢失。 ' + t.worktreePath));
+          this.settle(t, true);
+        }
+        continue;
+      }
       // A PID may have been reused while the worker was down.
       if (t.pid && t.birth && birth(t.pid) === t.birth) {
         try { process.kill(-t.pid, 'SIGTERM'); } catch {}
@@ -99,6 +145,9 @@ export class Supervisor {
 
   async dispatch(a, discussion = false) {
     const origin = owner(a), cwd = checkedCwd(a.cwd, a.roots);
+    const templated = !discussion && a.template !== undefined;
+    if (templated) a = renderTemplate(a);
+    const template = templated ? a.template : null;
     const { model, effort, difficulty } = discussion ? { model:astra, effort:'max', difficulty:null }
       : codingProfile(a.difficulty, a.effort, undefined, a.model);
     const mode = discussion ? 'read' : a.mode || 'write';
@@ -108,8 +157,13 @@ export class Supervisor {
     if (discussion && (!a.question?.trim() || !a.position?.trim())) throw Error('讨论需要明确的问题和反重力自己的判断或疑点。');
     if (!a.title?.trim() || !goal?.trim() || !a.requestKey?.trim())
       throw Error('派单需要标题、任务和唯一 requestKey。');
+    const title = clip(a.title, 160);
     if (!['write', 'read'].includes(mode)) throw Error('无效的工作区模式。');
+    if (a.worktree !== undefined && typeof a.worktree !== 'boolean') throw Error('worktree 必须是布尔值。');
+    const worktree = a.worktree === true;
+    if (worktree && (discussion || mode !== 'write')) throw Error('worktree: true 仅用于 relay_dispatch 的 write 任务。');
     const access = taskPermission(a, mode, discussion);
+    const timeouts = timeoutOptions(a);
     const initialDelegate = discussion ? a.delegate ?? null : null;
     const initialDelegateOrigin = discussion ? a.delegateOrigin ?? null : null;
     if (initialDelegate && initialDelegateOrigin) throw Error('delegate 与 delegateOrigin 只能传一个。');
@@ -124,6 +178,7 @@ export class Supervisor {
     const graphId = a.graphId ?? null, graphTitle = a.graphTitle ?? null, nodeLabel = a.nodeLabel ?? null;
     const dependsOn = this.resolveDependencies(a.dependsOn || [], ownTasks, origin, id, a.requestKey);
     if (known) {
+      if (!!known.worktree !== worktree) throw Error('这个 requestKey 的首次 worktree 设置不同。变更设置需要新的 requestKey。');
       const originalParents = known.dependsOn || [];
       const legacyAccess = sessionPermission({ mode:known.mode });
       if (access.sandbox !== (known.initialSandbox ?? legacyAccess.sandbox) ||
@@ -131,16 +186,23 @@ export class Supervisor {
         throw Error('这个 requestKey 的首次派单权限不同。变更派单权限需要新的 requestKey。');
       if ((known.initialDelegate ?? null) !== initialDelegate || (known.initialDelegateOrigin ?? null) !== initialDelegateOrigin)
         throw Error('这个 requestKey 的首次委托参数不同。变更委托需要新的 requestKey。');
-      if (known.cwd !== cwd || known.goal !== goal || known.mode !== mode || (known.initialModel ?? known.model) !== model ||
+      if (timeoutKeys.some(key => known.initialTimeouts?.[key] !== timeouts[key]))
+        throw Error('这个 requestKey 的首次超时配置不同。变更派单超时需要新的 requestKey。');
+      if ((known.template ?? null) !== template ||
+          (templated && (known.title !== title || known.initialDifficulty !== difficulty)) ||
+          known.cwd !== cwd || known.goal !== goal || known.mode !== mode || (known.initialModel ?? known.model) !== model ||
           (known.initialEffort ?? known.effort) !== effort || (known.graphId ?? null) !== graphId ||
           (known.graphTitle ?? null) !== graphTitle || (known.nodeLabel ?? null) !== nodeLabel ||
           originalParents.length !== dependsOn.length || dependsOn.some(parent => !originalParents.includes(parent)))
         throw Error('这个 requestKey 已用于另一个任务。变更任务参数需要新的 requestKey。');
       return this.store.view(known);
     }
-    const t = { id, origin, cwd, title: clip(a.title, 160), goal, requestKey: a.requestKey, graphId, graphTitle, nodeLabel, dependsOn,
-      kind, mode, model, effort, difficulty, initialModel:model, initialEffort:effort,
+    const t = { id, origin, cwd, title, goal, requestKey: a.requestKey, graphId, graphTitle, nodeLabel, dependsOn,
+      ...(templated ? { template, acceptanceCriteria: a.acceptanceCriteria, initialDifficulty: difficulty } : {}),
+      kind, mode, worktree, ...(worktree ? { repoRoot: worktreeRepo(cwd) } : {}),
+      model, effort, difficulty, initialModel:model, initialEffort:effort,
       ...access, initialSandbox:access.sandbox, initialApprovalPolicy:access.approvalPolicy,
+      timeouts, initialTimeouts: timeouts, modelUsage: {},
       status: 'queued', current: '等待执行', created: now(), updated: now(),
       startedAt: null, finishedAt: null, turns: 0,
       lease: false, threadId: null, turnId: null, runKey: randomUUID(), prompt: goal, events: [], command: null, commands: [],
@@ -177,7 +239,7 @@ export class Supervisor {
       if (this.runs.size >= this.store.maxConcurrent) break;
       if (t.status !== 'queued' || t.awaitingDelegate || this.runs.has(t.id)) continue;
       if (this.store.pendingUpstreams(t).length || this.store.writeBlockers(t, owners).length) continue;
-      if (t.mode === 'write' && !t.lease) owners.push(t);
+      if (t.mode === 'write' && !t.worktree && !t.lease) owners.push(t);
       t.lease = true;
       t.status = 'starting'; t.current = t.recovering ? '核对退出前的执行记录' : '正在连接 Codex';
       t.runStartedAt = now(); t.startedAt ??= t.runStartedAt; t.finishedAt = null;
@@ -214,10 +276,24 @@ export class Supervisor {
     let end;
     const ended = new Promise(resolve => { end = resolve; });
     let closed;
-    const run = { end, ended, closed: new Promise(resolve => { closed = resolve; }), final: '', rpc: null, commandIds: new Set() };
+    const run = { end, ended, closed: new Promise(resolve => { closed = resolve; }), final: '', rpc: null,
+      commandIds: new Set(), activeCommands: new Map(), fileChangeIds: new Set() };
     this.runs.set(t.id, run);
     try {
-      const rpc = new Codex(t.cwd, packet => this.message(t, run, packet), reason => end({ error: reason }),
+      let cwd = t.cwd;
+      if (t.worktree) {
+        try {
+          if (!t.worktreePath) {
+            planWorktree(t, this.store.worktreesDir);
+            this.store.persist(t);
+            createWorktree(t);
+          }
+          cwd = worktreeCwd(t);
+        } catch (error) {
+          t.savedOutcome = worktreeBlocked(error); return;
+        }
+      }
+      const rpc = new Codex(cwd, packet => this.message(t, run, packet), reason => end({ error: reason }),
         () => { if (!t.intent) run.idleTimer?.refresh(); });
       run.rpc = rpc;
       t.pid = rpc.child.pid || null; t.birth = t.pid ? birth(t.pid) : null;
@@ -228,12 +304,13 @@ export class Supervisor {
       const model = t.model = discussion ? astra : t.model || sol;
       if (discussion || (model !== terra && t.effort === 'ultra')) t.effort = 'max';
       const { permission, sandbox, approvalPolicy } = taskPermission({}, t.mode, discussion, t);
-      const opts = { cwd: t.cwd, model, approvalPolicy, sandbox,
+      const opts = { cwd, model, approvalPolicy, sandbox,
         config: { model_reasoning_effort: t.effort },
         developerInstructions: discussion ? discussionInstructions : instructions };
       // A crash can persist the thread before the initial turn is sent.
       const initialPrompt = !t.threadId || (t.recovering && (t.prompt === t.goal || t.runKey === t.initialRunKey));
       const method = t.threadId ? 'thread/resume' : 'thread/start';
+      run.resuming = !!t.threadId;
       const data = await rpc.request(method, t.threadId ? { ...opts, threadId: t.threadId, excludeTurns: true } : { ...opts, ephemeral: false });
       if (t.threadId && t.threadId !== data.thread.id) throw Error('Codex 返回了不同的会话。原任务已保留。');
       t.threadId = data.thread.id;
@@ -241,23 +318,23 @@ export class Supervisor {
       this.store.persist(t);
       if (t.intent) return;
       const marker = '[codex-relay:' + t.runKey + ']';
-      let live = false;
+      let live;
       if (t.recovering) {
         const history = await rpc.request('thread/turns/list', { threadId: t.threadId, limit: 6, itemsView: 'full', sortDirection: 'desc' });
         const prior = history.data.find(turn => turn.id === t.turnId || turn.items.some(i =>
           i.type === 'userMessage' && i.content.some(c => c.type === 'text' && c.text.includes(marker))));
-        if (prior) this.recordTurn(t, prior.id);
+        if (prior) this.recordTurn(t, run, prior.id);
         if (prior?.status === 'completed') {
           const text = prior.items.filter(i => i.type === 'agentMessage').at(-1)?.text;
           t.savedOutcome = outcome(text) || stoppedResult('已找到结束的执行轮次，需要反重力核对结果。', text);
           this.store.persist(t); return;
         }
         if (prior?.status === 'inProgress' && data.thread.status?.type === 'active') {
-          live = true;
+          live = prior;
         }
       }
       if (t.intent) return;
-      this.watchIdle(t, run);
+      this.watchTurn(t, run);
       if (!live) {
         const recovery = t.recovering ? '\n上次应用退出中断了执行。先核对已有改动、进程和测试结果，再继续未完成的步骤。' : '';
         const context = initialPrompt ? this.dependencyContext(t) : '';
@@ -267,7 +344,12 @@ export class Supervisor {
         const start = await rpc.request('turn/start', { threadId: t.threadId, model, effort: t.effort,
           approvalPolicy, ...sandboxOverride,
           input: [{ type: 'text', text: marker + '\n' + t.prompt + context + recovery }], outputSchema: discussion ? discussionSchema : resultSchema });
-        this.recordTurn(t, start.turn.id);
+        this.recordTurn(t, run, start.turn.id);
+      } else {
+        for (const item of live.items || []) {
+          if (item.type === 'commandExecution' && item.status === 'inProgress' && !run.activeCommands.has(item.id))
+            this.message(t, run, { method: 'item/started', params: { turnId: live.id, item } });
+        }
       }
       t.recovering = false;
       if (!t.intent) { t.status = 'running'; if (t.current === '正在连接 Codex' || t.current === '核对退出前的执行记录') t.current = 'Codex 正在执行'; }
@@ -281,8 +363,7 @@ export class Supervisor {
     } catch (e) {
       if (!t.intent && !t.savedOutcome) t.savedOutcome = stoppedResult('Codex 需要反重力处理。', e.message, '检查错误后继续原任务。');
     } finally {
-      clearTimeout(run.idleTimer);
-      run.idleTimer = undefined;
+      clearWatchdogs(run);
       if (run.rpc) await run.rpc.close();
       this.runs.delete(t.id);
       this.settle(t, false);
@@ -291,21 +372,41 @@ export class Supervisor {
     }
   }
 
-  watchIdle(t, run) {
-    if (!this.idleMs || t.intent) return;
-    run.idleTimer = setTimeout(() => {
-      run.idleTimer = undefined;
-      if (this.closing || t.intent || t.savedOutcome) return;
-      this.markStop(t, 'stall', stoppedResult('Codex 轮次无活动超时，已中断。',
-        `连续 ${this.idleMs} 毫秒未收到 Codex RPC 活动。`, '检查最后的命令、输出和工作区进度，确认现场后用 resume 继续原任务。'));
-      void this.interrupt(t, run);
-    }, this.idleMs);
+  watchTurn(t, run) {
+    const idle = t.timeouts?.idleTimeoutMs ?? this.idleMs;
+    const total = t.timeouts?.timeoutMs;
+    run.idleTimer = watchdog(idle, () => this.timeout(t, run, 'rpc_idle', idle,
+      'Codex 轮次 RPC 无活动超时，已中断。', `连续 ${idle} 毫秒未收到 Codex RPC 活动。`));
+    run.totalTimer = watchdog(total, () => this.timeout(t, run, 'turn_timeout', total,
+      'Codex 单轮总耗时超时，已中断。', `本轮已达到 ${total} 毫秒执行时长上限。`));
   }
 
-  recordTurn(t, id) {
+  timeout(t, run, reason, ms, summary, evidence) {
+    if (this.closing || run.finished || t.intent || t.savedOutcome) return;
+    const details = stoppedResult(summary, evidence, '检查最后的命令、输出和工作区进度，确认现场后用 resume 继续原任务。');
+    this.store.log(t, reason, summary + '\n' + evidence);
+    this.markStop(t, 'stall', { ...details, timeoutReason: reason, timeoutMs: ms });
+    void this.interrupt(t, run);
+  }
+
+  recordTurn(t, run, id) {
     if (id && t.turnId !== id) {
       t.turnId = id;
+      this.store.modelBucket(t).turns++;
       t.turns = (t.turns ?? 0) + 1;
+    }
+    if (!id || id === run.turnId) return;
+    run.turnId = id;
+    const pending = run.pendingUsage;
+    run.pendingUsage = undefined;
+    if (pending?.turnId === id) this.recordUsage(t, run, pending);
+    else if (pending) run.replayedUsage = this.store.recordUsage(t, pending, { replay: true });
+  }
+
+  recordUsage(t, run, payload) {
+    if (this.store.recordUsage(t, payload, { first: !run.hasUsage && !run.replayedUsage, resumed: run.resuming })) {
+      run.hasUsage = true;
+      this.store.preview(t);
     }
   }
 
@@ -325,15 +426,23 @@ export class Supervisor {
       run.rpc.send(result ? { id, result } : { id, error: { code: -32601, message: 'Transferred to Antigravity supervisor' } });
       return;
     }
+    if (method === 'thread/tokenUsage/updated') {
+      if (!p.turnId || !p.tokenUsage?.total) return;
+      if (run.turnId === p.turnId) this.recordUsage(t, run, p);
+      else if (!run.turnId) run.pendingUsage = p;
+      return;
+    }
     if (p.turnId && t.turnId && p.turnId !== t.turnId) return;
     if (method === 'turn/started') {
-      this.recordTurn(t, p.turn.id); this.store.persist(t); return;
+      this.recordTurn(t, run, p.turn.id); this.store.persist(t);
+      if (t.intent) void this.interrupt(t, run);
+      return;
     }
     if (method === 'turn/completed') {
       if (t.turnId && p.turn.id !== t.turnId) return;
-      this.recordTurn(t, p.turn.id);
-      clearTimeout(run.idleTimer);
-      run.idleTimer = undefined;
+      this.recordTurn(t, run, p.turn.id);
+      run.finished = true;
+      clearWatchdogs(run);
       if (!t.intent) {
         const text = p.turn.items?.filter(i => i.type === 'agentMessage').at(-1)?.text || run.final;
         t.savedOutcome = p.turn.status === 'completed' ? outcome(text) ||
@@ -343,21 +452,37 @@ export class Supervisor {
       }
       run.end(); return;
     }
+    if (method === 'turn/diff/updated') {
+      if (p.turnId && typeof p.diff === 'string') {
+        recordDiff(t, p.turnId, p.diff);
+        this.store.preview(t);
+      }
+      return;
+    }
+    const item = p.item || {}, finished = method === 'item/completed';
+    if (finished && item.type === 'fileChange' && (!item.status || item.status === 'completed') &&
+        item.changes?.length && !run.fileChangeIds.has(item.id)) {
+      run.fileChangeIds.add(item.id);
+      recordFileChanges(t, p.turnId ?? t.turnId, item.changes);
+      this.store.preview(t);
+    }
     if (t.intent) return;
     if (method === 'error' && p.willRetry) {
       t.current = 'Codex 正在重试 · ' + clip(p.error?.message || p.message, 350);
       this.store.log(t,'retry',t.current); this.store.persist(t); return;
     }
     if (method === 'item/commandExecution/outputDelta') {
-      const command = t.commands.find(command => command.id === p.itemId);
+      const ongoing = run.activeCommands.get(p.itemId);
+      ongoing?.timer?.refresh();
+      const command = ongoing?.command || t.commands.find(command => command.id === p.itemId);
       if (command) {
         command.output = tail(command.output + p.delta);
         this.store.preview(t);
       }
       return;
     }
-    if (!['item/started', 'item/completed'].includes(method)) return;
-    const item = p.item || {}, finished = method === 'item/completed';
+    if (!['item/started', 'item/completed'].includes(method) &&
+        !(method === 'item/updated' && p.item?.type === 'commandExecution')) return;
     if (item.type === 'agentMessage' && finished) {
       run.final = item.text || '';
       if (item.phase !== 'final_answer' && !outcome(item.text)) {
@@ -365,18 +490,28 @@ export class Supervisor {
       }
     } else if (item.type === 'commandExecution') {
       const index = t.commands.findIndex(command => command.id === item.id);
+      const ongoing = run.activeCommands.get(item.id);
+      const previous = ongoing?.command || t.commands[index];
+      const command = { id: item.id, text: clip(item.command ?? previous?.text, 1200), status: item.status ?? previous?.status,
+        code: item.exitCode ?? previous?.code ?? null, output: tail(item.aggregatedOutput || previous?.output) };
+      ongoing?.timer?.clear();
+      run.activeCommands.delete(item.id);
+      if (!finished && !run.finished && command.status === 'inProgress') {
+        const ms = t.timeouts?.commandTimeoutMs ?? this.commandIdleMs;
+        const timer = watchdog(ms, () => this.timeout(t, run, 'command_idle', ms, 'Codex 命令长时间无输出卡死，已中断。',
+          `连续 ${ms} 毫秒未收到命令输出或状态更新。\n命令：${clip(command.text, 900)}\n最后输出：${tail(command.output, 1200) || '（无）'}`));
+        run.activeCommands.set(item.id, { command, timer });
+      }
       if (index < 0 && run.commandIds.has(item.id)) return;
       run.commandIds.add(item.id);
-      const command = { id: item.id, text: clip(item.command, 1200), status: item.status,
-        code: item.exitCode ?? null, output: tail(item.aggregatedOutput || t.commands[index]?.output) };
       if (index >= 0) t.commands[index] = command;
       else {
         t.commands.push(command);
         if (t.commands.length > maxRecentCommands) t.commands.shift();
       }
       t.command = t.commands.at(-1);
-      t.current = finished ? '命令结束，Codex 正在分析结果' : clip(item.command, 400);
-      this.store.log(t, 'command', (finished ? '结束 ' + (item.exitCode ?? item.status) : '执行') + ' · ' + item.command);
+      t.current = finished ? '命令结束，Codex 正在分析结果' : clip(command.text, 400);
+      if (method !== 'item/updated') this.store.log(t, 'command', (finished ? '结束 ' + (item.exitCode ?? command.status) : '执行') + ' · ' + command.text);
     } else if (item.type === 'fileChange') {
       t.current = (finished ? '已处理文件 ' : '正在修改 ') + (item.changes || []).map(c => c.path).join('、');
       this.store.log(t, 'file', t.current);
@@ -388,15 +523,20 @@ export class Supervisor {
   }
 
   markStop(t, kind, details) {
+    const run = this.runs.get(t.id);
+    if (run) clearWatchdogs(run);
     t.intent = { kind, details }; t.status = 'stopping'; t.current = '等待 Codex 停止写入';
     this.store.persist(t);
   }
 
   async interrupt(t, run) {
-    if (run.interrupting || !run.rpc) return;
-    run.interrupting = true;
-    if (t.threadId && t.turnId)
+    if (!run.rpc) return;
+    if (!run.interruptSent && t.threadId && t.turnId) {
+      run.interruptSent = true;
       run.rpc.request('turn/interrupt', { threadId: t.threadId, turnId: t.turnId }).catch(() => {});
+    }
+    if (run.interrupting) return;
+    run.interrupting = true;
     // A disconnected or wedged CLI must relinquish the workspace before takeover returns.
     const timer = setTimeout(() => { run.rpc.close().catch(() => {}); run.end(); }, 2500);
     try { await run.ended; } finally { clearTimeout(timer); }
@@ -406,7 +546,9 @@ export class Supervisor {
     const intent = t.intent;
     if (t.runStartedAt) {
       t.finishedAt = afterCrash ? t.updated : now();
-      t.durationMs = (t.durationMs ?? 0) + Math.max(0, Date.parse(t.finishedAt) - Date.parse(t.runStartedAt));
+      const elapsed = Math.max(0, Date.parse(t.finishedAt) - Date.parse(t.runStartedAt));
+      this.store.modelBucket(t).durationMs += elapsed;
+      t.durationMs = (t.durationMs ?? 0) + elapsed;
       delete t.runStartedAt;
     }
     t.pid = null; t.birth = null;
@@ -418,11 +560,15 @@ export class Supervisor {
       t.status = 'host'; t.current = '反重力正在临时排障'; this.store.log(t, 'host', intent.details);
     } else if (intent?.kind === 'native' || intent?.kind === 'stall' || t.savedOutcome) {
       t.result = ['native', 'stall'].includes(intent?.kind) ? intent.details : t.savedOutcome;
+      if (t.worktree && t.result.outcome === 'done') {
+        try { captureWorktreeDiff(t); }
+        catch (error) { t.result = stoppedResult('采集 Worktree Diff 失败。', error.message, '请反重力检查任务 Worktree 后续跑。'); }
+      }
       if (intent?.kind === 'stall') {
         t.lease = false;
         if (t.delegateOrigin) {
           t.delegateOrigin = null; t.awaitingDelegate = false;
-          this.store.log(t, 'handover', '讨论轮次无活动超时，控制权已交还主对话');
+          this.store.log(t, 'handover', '讨论轮次超时，控制权已交还主对话');
         }
       }
       t.status = t.result.outcome === 'done' ? 'review' : 'blocked';
@@ -438,6 +584,48 @@ export class Supervisor {
     }
     t.savedOutcome = null; t.intent = null;
     this.store.persist(t, notify, message);
+    if (t.status === 'cancelled') this.cleanupFinishedWorktree(t);
+  }
+
+  cleanupFinishedWorktree(t) {
+    if (!t.worktreePath || t.worktreeCleanedAt) return;
+    try {
+      removeWorktree(t);
+      t.worktreeCleanedAt = now(); t.worktreeCleanupError = null;
+    } catch (error) {
+      const detail = clip(error.message);
+      if (t.worktreeCleanupError === detail) return;
+      t.worktreeCleanupError = detail;
+      this.store.log(t, 'worktree_cleanup', detail);
+    }
+    this.store.persist(t);
+  }
+
+  acceptWorktree(t, strategy) {
+    if (strategy !== 'skip') {
+      try {
+        const writers = this.store.writeOwners().filter(other => (active.has(other.status) || other.status === 'host') &&
+          (inside(t.repoRoot, other.cwd) || inside(other.cwd, t.repoRoot)));
+        if (writers.length) {
+          throw Object.assign(Error('主工作区有共享写任务正在执行或由反重力接手，请等写入停止后重新验收。'), { mergeStatus: 'blocked' });
+        }
+        mergeWorktree(t);
+      } catch (error) {
+        t.mergeStatus = error.mergeStatus || 'failed';
+        t.mergeError = clip(error.message);
+        t.conflicts = error.conflicts || [];
+        this.store.log(t, 'worktree_merge', t.mergeError);
+        this.store.persist(t);
+        const files = t.conflicts.length ? '\n涉及文件 ' + t.conflicts.join('、') : '';
+        const paths = '\n任务 Worktree ' + t.worktreePath + '\n任务分支 ' + t.worktreeBranch;
+        throw Object.assign(Error(t.mergeError + files + paths), { details: {
+          id: t.id, status: t.status, repoRoot: t.repoRoot, worktreePath: t.worktreePath, worktreeBranch: t.worktreeBranch,
+          mergeStatus: t.mergeStatus, mergeError: t.mergeError, conflicts: t.conflicts,
+        } });
+      }
+    }
+    t.mergeStatus = strategy === 'skip' ? 'skipped' : 'merged';
+    t.mergeError = null; t.conflicts = [];
   }
 
   cancelQueuedDownstreams(root) {
@@ -474,6 +662,9 @@ export class Supervisor {
     if (!main && !['claim', 'handover', 'resume'].includes(a.action)) throw Error('此操作仅限主对话。');
     if (a.action !== 'resume' && (a.permission !== undefined || a.sandbox !== undefined || a.approvalPolicy !== undefined))
       throw Error('会话权限参数仅用于 resume。');
+    if (a.action !== 'resume' && timeoutKeys.some(key => a[key] !== undefined)) throw Error('超时参数仅用于 resume。');
+    if (a.mergeStrategy !== undefined && (a.action !== 'accept' || !t.worktree || !['merge', 'skip'].includes(a.mergeStrategy)))
+      throw Error('mergeStrategy 仅用于 Worktree 任务的 accept，取值为 merge 或 skip。');
     if (a.action === 'claim' && t.delegateOrigin !== caller) {
       await requireDirectChild(t.origin, caller);
       if (this.closing) throw Error('反重力正在关闭，进度已保存。');
@@ -511,6 +702,7 @@ export class Supervisor {
     } else if (a.action === 'cancel' || a.action === 'takeover') {
       const cascade = a.action === 'cancel' && a.cascade;
       if (a.action === 'cancel' && terminal.has(t.status) || a.action === 'takeover' && t.status === 'host') {
+        if (t.status === 'cancelled') this.cleanupFinishedWorktree(t);
         if (cascade) this.cancelQueuedDownstreams(t);
         return this.store.view(t);
       }
@@ -524,15 +716,21 @@ export class Supervisor {
     } else if (a.action === 'resume') {
       if (!['host', 'blocked', 'waiting_user', 'review'].includes(t.status) || !a.note?.trim()) throw Error('交还任务需要待处理的任务和具体的新线索或用户答复。');
       const access = taskPermission(a, t.mode, discussion, t);
+      const timeouts = timeoutOptions(a, t.timeouts);
       if (discussion) {
         if (a.difficulty !== undefined || (a.model !== undefined && a.model !== astra) ||
             (a.effort !== undefined && a.effort !== 'max')) throw Error('讨论固定使用 Astra/max，且不接受编码难度。');
         if (main) { t.delegateOrigin = null; t.awaitingDelegate = false; }
-      } else Object.assign(t, codingProfile(a.difficulty, a.effort, t, a.model));
+      } else {
+        const profile = codingProfile(a.difficulty, a.effort, t, a.model);
+        if (!t.modelUsage && (t.turns || t.durationMs)) this.store.modelBucket(t);
+        Object.assign(t, profile);
+      }
       const legacyAccess = sessionPermission({ mode:t.mode });
       t.initialSandbox ??= legacyAccess.sandbox;
       t.initialApprovalPolicy ??= legacyAccess.approvalPolicy;
       Object.assign(t, access);
+      t.timeouts = timeouts;
       t.prompt = discussion ? `反重力${main ? '主对话' : '子代理'}对上一轮的追问或新证据：\n` + a.note
         : '反重力已处理上一阶段。原目标：' + t.goal + '\n继续指令：' + a.note;
       t.runKey = randomUUID(); t.turnId = null; t.intent = null; t.recovering = false; t.status = 'queued';
@@ -545,13 +743,18 @@ export class Supervisor {
       if (discussion) { t.delegateOrigin = null; t.awaitingDelegate = false; }
       t.status = 'waiting_user'; t.current = clip(a.note); this.store.log(t, 'user', a.note); this.store.persist(t);
     } else if (a.action === 'accept') {
-      if (t.status === 'done') return this.store.view(t);
+      if (t.status === 'done') {
+        if (t.mergeStatus === 'merged') this.cleanupFinishedWorktree(t);
+        return this.store.view(t);
+      }
       if (t.status !== 'review') throw Error('只有 Codex 已交付并待验收的任务可以标为完成。');
       if (discussion && !a.note?.trim()) throw Error('结束讨论前，请写出主对话独立综合后的结论或仍存的分歧。');
       if (discussion) { t.delegateOrigin = null; t.awaitingDelegate = false; }
+      if (t.worktree) this.acceptWorktree(t, a.mergeStrategy);
       t.status = 'done'; t.current = clip(a.note || '反重力已验收'); t.lease = false;
       this.store.log(t, 'accepted', t.current);
       this.store.persist(t, false, discussion ? { key:t.runKey+'/conclusion', speaker:'反重力', actor:'main', text:a.note } : null);
+      if (t.mergeStatus === 'merged') this.cleanupFinishedWorktree(t);
       this.schedule();
     } else throw Error('未知操作。');
     return this.store.view(t, true);

@@ -1,14 +1,20 @@
 import {
-  button, copyButton, el, interrupted, modeLabel, openReader, patch, plainPreview, queueLabels, running,
+  button, copyButton, el, formatDuration, interrupted, modeLabel, openReader, patch, plainPreview, queueLabels, running,
   setText, stateBadge, taskLinks, time, withKeys,
 } from './ui.mjs';
 import { prose } from './markdown.mjs';
+import { changeSummary, hasDiff } from './diff.mjs';
+import { usageFields, usageModels } from './stats.mjs';
 
 const eventLabels = {
   model:'模型', permission:'会话权限', command:'命令', file:'文件', tool:'工具', host:'反重力', accepted:'验收',
   blocked:'阻塞', review:'交付', retry:'重试', message:'消息', user:'用户', cancelled:'取消',
   delegate:'讨论委托', handover:'控制权交接', delivery:'通知投递',
+  worktree_merge:'工作树合并', worktree_cleanup:'工作树清理',
+  rpc_idle:'无活动超时', command_idle:'命令无输出卡死', turn_timeout:'总耗时超时',
 };
+const timeoutLabels = new Map(['rpc_idle', 'command_idle', 'turn_timeout'].map(reason => [reason, eventLabels[reason]]));
+const mergeLabels = { merged:'已合入', skipped:'已跳过', conflict:'合并冲突', blocked:'合并受阻', failed:'合并失败' };
 const deliveryLabels = { pending:'等待投递唤醒通知', sent:'已投递唤醒通知', retry:'正在重试唤醒通知', failed:'唤醒通知投递失败' };
 const failedCommand = new Set(['failed', 'declined', 'interrupted']);
 
@@ -31,7 +37,7 @@ export function field(parent, label, value) {
 
 function tabLink(label, tab, showTab) {
   const control = button(label, 'text-control tab-link');
-  control.onclick = () => showTab(tab);
+  control.onclick = () => showTab(tab, true);
   return control;
 }
 
@@ -214,7 +220,7 @@ function interruption(task) {
   }[task.status];
   const { current, result, deliveryError, status } = task;
   if (!hasText(current) && !result && !deliveryError) return [];
-  return [['interruption', { current, result, deliveryError, status }, data => {
+  return [...timeoutEntry(task), ['interruption', { current, result, deliveryError, status }, data => {
     const root = section(focus, 'attention-block');
     const summary = data.result?.summary;
     if (hasText(data.current)) root.append(prose(sameText(data.current, summary) ? summary : data.current));
@@ -222,7 +228,22 @@ function interruption(task) {
     if (hasText(data.current) && !sameText(data.current, summary)) field(root, '阻塞说明', summary);
     if (data.deliveryError) root.append(deliveryDiagnostic(data.deliveryError));
     field(root, '恢复建议', data.result?.next);
-    field(root, '已核对', data.result?.evidence);
+    if (!timeoutLabels.has(data.result?.timeoutReason)) field(root, '已核对', data.result?.evidence);
+    return root;
+  }]];
+}
+
+function timeoutEntry(task) {
+  const label = timeoutLabels.get(task.result?.timeoutReason);
+  if (task.status !== 'blocked' || !label) return [];
+  const { timeoutMs, evidence } = task.result;
+  return [['timeout', [label, timeoutMs, evidence], ([kind, limit, preserved]) => {
+    const root = section(kind, 'attention-block');
+    const duration = formatDuration(limit);
+    if (duration) root.append(el('p', '触发阈值 ' + duration));
+    if (hasText(preserved)) {
+      root.append(el('h4', '已保留的中断信息'), el('pre', preserved, 'raw-inline'));
+    }
     return root;
   }]];
 }
@@ -271,13 +292,57 @@ function deliveryResult(task) {
   }]];
 }
 
+function reviewDiff(task, { showTab }) {
+  if (!hasDiff(task)) return [];
+  return [['review-diff', [changeSummary(task), task.diffTruncated], ([summary, truncated]) => {
+    const root = section('文件改动');
+    const line = el('div', null, 'section-line diff-overview');
+    line.append(el('p', truncated ? summary + ' · Diff 已截断' : summary), tabLink('查看变更 Diff', 'diff', showTab));
+    root.append(line);
+    return root;
+  }]];
+}
+
+function worktreeAlert(task) {
+  const { mergeStatus, mergeError, conflicts, worktreePath, worktreeCleanupError } = task;
+  if (!mergeError && !conflicts?.length && !worktreeCleanupError) return [];
+  return [['worktree-alert', { mergeStatus, mergeError, conflicts, worktreePath, worktreeCleanupError }, data => {
+    const mergeIssue = data.mergeError || data.conflicts?.length;
+    const root = section(mergeIssue ? 'Worktree ' + (mergeLabels[data.mergeStatus] || '合并异常') : 'Worktree 清理异常', 'attention-block');
+    if (data.mergeError) root.append(el('p', data.mergeError, 'raw-inline'));
+    if (data.conflicts?.length) {
+      const files = el('ul', null, 'conflict-files');
+      for (const path of data.conflicts) {
+        const item = el('li');
+        item.append(el('code', path));
+        files.append(item);
+      }
+      root.append(el('h4', '冲突文件'), files);
+    }
+    if (data.worktreePath) {
+      const path = el('p', null, 'raw-inline');
+      path.append(el('code', data.worktreePath), copyButton(data.worktreePath, '任务工作树路径'));
+      root.append(path);
+    }
+    if (mergeIssue) root.append(el('p', data.conflicts?.length
+      ? '请反重力检查冲突文件及任务 Worktree，处理后重新验收。'
+      : '请反重力检查合并错误，处理后重新验收。'));
+    if (data.worktreeCleanupError) root.append(el('p', data.worktreeCleanupError, 'raw-inline'));
+    return root;
+  }]];
+}
+
 export function overviewEntries(task, context) {
   const goal = (rendered = false) => goalEntry(task.goal, { ...context, tab:'goal', preview:true, rendered });
   if (running.has(task.status)) {
     return [...activeStep(task), ...commandEntry(task, context), ...timelineEntry(task.events, true), ...goal()];
   }
-  if (task.status === 'review' || task.status === 'done') return [...deliveryResult(task), ...recordLink(task, context)];
-  if (interrupted.has(task.status)) return [...interruption(task), ...commandEntry(task, context), ...recordLink(task, context)];
+  if (task.status === 'review' || task.status === 'done') {
+    return [...worktreeAlert(task), ...deliveryResult(task), ...reviewDiff(task, context), ...recordLink(task, context)];
+  }
+  if (interrupted.has(task.status)) {
+    return [...worktreeAlert(task), ...interruption(task), ...commandEntry(task, context), ...recordLink(task, context)];
+  }
   if (task.status === 'queued') return [...queuedEntries(task, context), ...goal(true)];
   return [
     ...(hasText(task.current) ? [['current', task.current, value => {
@@ -305,17 +370,37 @@ function patchFields(list, values) {
     .map(data => [data[0], data, diagnosticField]));
 }
 
-export function formatDuration(ms) {
-  if (!Number.isFinite(ms) || ms < 0) return '';
-  if (ms < 1000) return ms + ' 毫秒';
-  const seconds = Math.floor(ms / 1000);
-  const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60;
-  return [hours ? hours + ' 小时' : '', minutes ? minutes + ' 分' : '', seconds % 60 + ' 秒'].filter(Boolean).join(' ');
+function telemetryEntries({ usage, modelUsage }) {
+  function update(root, [totals, models]) {
+    const fields = usageFields(totals);
+    const rows = usageModels(models);
+    const fieldsList = values => {
+      const list = el('dl', null, 'diagnostic-list');
+      patchFields(list, values);
+      return list;
+    };
+    patch(root, [
+      ['title', true, () => el('h3', '模型用量')],
+      ...(fields.length ? [['fields', fields, fieldsList, patchFields]]
+        : [['empty', true, () => el('p', '暂无 token 用量。', 'stat-note')]]),
+      ...(rows.length ? [['models-title', true, () => el('h4', '按模型明细')]] : []),
+      ...rows.map(([id, name, values]) => ['model-' + id, values, data => {
+        const model = el('details', null, 'model-usage');
+        model.append(el('summary', name), fieldsList(data));
+        return model;
+      }, (model, data) => patchFields(model.querySelector('dl'), data)]),
+    ]);
+  }
+  return [['usage', [usage, modelUsage], data => {
+    const root = section(null, 'task-usage');
+    update(root, data);
+    return root;
+  }, update]];
 }
 
 export function diagnosticEntries(task, { onSelect }) {
   const completed = task.status === 'done' && task.events?.findLast(event => event.kind === 'accepted')?.time;
-  const entries = [];
+  const entries = [...timeoutEntry(task), ...worktreeAlert(task), ...telemetryEntries(task)];
   const values = [
     ['任务 ID', task.id, 'raw'], ['线程 ID', task.threadId, 'raw'], ['轮次 ID', task.turnId, 'raw'],
     ['完整模型 ID', task.model, 'raw'], ['工作目录', task.cwd, 'raw'],
@@ -327,6 +412,11 @@ export function diagnosticEntries(task, { onSelect }) {
   ];
   if (task.kind === 'discussion') values.push(['讨论控制权', task.awaitingDelegate ? '等待子代理认领'
     : task.delegateOrigin ? '子代理代聊' : '主对话']);
+  if (task.worktree) values.push(
+    ['工作树路径', task.worktreePath, 'raw'], ['工作树分支', task.worktreeBranch, 'raw'], ['起始提交', task.baseCommit, 'raw'],
+    ['工作树合并', mergeLabels[task.mergeStatus] || '待验收'],
+    ['工作树清理时间', task.worktreeCleanedAt, 'time'],
+  );
   entries.push(['metadata', values, data => {
     const root = section('任务信息');
     const list = el('dl', null, 'diagnostic-list');

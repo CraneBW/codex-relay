@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { maxDiffSize } from '../src/diffs.mjs';
+import { Store } from '../src/store.mjs';
+import { captureWorktreeDiff, createWorktree, mergeWorktree, planWorktree, removeWorktree } from '../src/worktrees.mjs';
+
+const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
+
+function fixture(t) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'relay-worktrees-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repo = join(dir, 'repo'), state = join(dir, 'state');
+  mkdirSync(repo); mkdirSync(state);
+  git(repo, 'init', '-q'); git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@localhost');
+  writeFileSync(join(repo, '.gitignore'), 'ignored.txt\n');
+  writeFileSync(join(repo, 'old.txt'), 'preserve this content\n'.repeat(10));
+  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'base');
+  const store = new Store(state);
+  t.after(() => store.close());
+  let count = 0;
+  const task = (fields = {}) => ({
+    id: 'id-' + ++count, requestKey: 'key-' + count, origin: 'test', title: 'Worktree task', cwd: repo, repoRoot: repo,
+    mode: 'write', lease: true, worktree: true, status: 'review', events: [], dependsOn: [], ...fields,
+  });
+  const checkout = fields => {
+    const record = task(fields);
+    planWorktree(record, store.worktreesDir);
+    createWorktree(record);
+    return record;
+  };
+  return { repo, store, task, checkout };
+}
+
+test('worktree leases do not cause write blocking in either direction', t => {
+  const { store, task } = fixture(t);
+  const isolated = task({ status: 'running' }), shared = task({ status: 'running', worktree: false });
+  store.persist(isolated); store.persist(shared);
+  assert.equal(store.view(isolated).holdsWriteLock, false);
+  assert.deepEqual(store.writeOwners(), [shared]);
+  assert.deepEqual(store.writeBlockers(task()), []);
+  assert.deepEqual(store.writeBlockers(task({ worktree: false }), [isolated, shared]), [shared]);
+});
+
+test('canonical diff preserves the original index and describes renamed, binary and truncated patches', t => {
+  const { checkout } = fixture(t);
+  const record = checkout();
+  const wt = record.worktreePath;
+  git(wt, 'mv', 'old.txt', 'renamed 中文.txt');
+  writeFileSync(join(wt, 'a-long.txt'), '文'.repeat(maxDiffSize + 10));
+  writeFileSync(join(wt, 'z-binary.dat'), Buffer.from([0, 1, 255]));
+  const status = git(wt, 'status', '--porcelain');
+  captureWorktreeDiff(record);
+  assert.equal(git(wt, 'status', '--porcelain'), status);
+  assert.equal(record.diff.length, maxDiffSize);
+  assert.equal(record.diffTruncated, true);
+  assert.deepEqual(record.changedFiles, [
+    { path: 'a-long.txt', kind: 'add', additions: 1, deletions: 0 },
+    { path: 'renamed 中文.txt', kind: 'rename', additions: 0, deletions: 0 },
+    { path: 'z-binary.dat', kind: 'add', additions: 0, deletions: 0 },
+  ]);
+});
+
+test('accept preserves ignored files in the destination and leaves HEAD alone for no-op tasks', t => {
+  const { checkout, repo } = fixture(t);
+  const empty = checkout(), before = git(repo, 'rev-parse', 'HEAD');
+  mergeWorktree(empty);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), before);
+  assert.deepEqual(empty.changedFiles, []);
+  const changed = checkout();
+  writeFileSync(join(repo, 'ignored.txt'), 'local private file\n');
+  writeFileSync(join(changed.worktreePath, 'ignored.txt'), 'add by task\n');
+  git(changed.worktreePath, 'add', '-f', 'ignored.txt');
+  assert.throws(() => mergeWorktree(changed), error => error.mergeStatus === 'blocked' && /ignored.txt/.test(error.message));
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), before);
+  assert.equal(changed.changedFiles[0].path, 'ignored.txt');
+  assert.equal(git(changed.worktreePath, 'show', ':ignored.txt'), 'add by task');
+});
+
+test('prune cleans expired retained worktrees and tolerates an already removed checkout', t => {
+  const { checkout, repo, store } = fixture(t);
+  const retained = checkout({ status: 'done', mergeStatus: 'skipped' });
+  const removed = checkout({ status: 'cancelled' });
+  const live = checkout();
+  for (const record of [retained, removed, live]) store.persist(record);
+  removeWorktree(removed);
+  assert.equal(store.prune(1, Date.now() + 2 * 86400000), 2);
+  assert(!existsSync(retained.worktreePath));
+  assert(!git(repo, 'branch', '--list', retained.worktreeBranch, removed.worktreeBranch));
+  assert(existsSync(live.worktreePath));
+  assert.deepEqual([...store.tasks.keys()], [live.id]);
+});

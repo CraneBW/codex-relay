@@ -8,6 +8,7 @@ import { Store } from '../../src/store.mjs';
 import { Supervisor } from '../../src/supervisor.mjs';
 import { Notices } from '../../src/notices.mjs';
 import { contextKey } from '../../src/context.mjs';
+import { listTemplates } from '../../src/templates.mjs';
 
 process.umask(0o077);
 mkdirSync(socketDir, { recursive: true, mode: 0o700 });
@@ -43,12 +44,13 @@ const server = net.createServer(socket => {
       else if (method === 'discuss') result = await supervisor.dispatch(args, true);
       else if (method === 'control') result = await supervisor.control(args);
       else if (method === 'inspect') result = supervisor.inspect(args);
+      else if (method === 'templates') result = { templates: listTemplates() };
       else if (method === 'board') {
         if (args.revision) await store.wait(args.revision, controller.signal);
         result = store.board(args);
       } else throw Error('未知方法。');
       response = { result };
-    } catch (e) { response = { error: e.message }; }
+    } catch (e) { response = { error: e.message, errorDetails: e.details }; }
     if (!socket.destroyed) socket.end(JSON.stringify(response) + '\n');
   };
   socket.on('data', receive);

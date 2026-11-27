@@ -1,14 +1,15 @@
 import {
-  $, button, copyButton, delegateBadge, delegateLabel, el, modelBadge, patch, permissionBadge, running, setText, stateBadge, statusLabel, time,
+  $, button, copyButton, delegateBadge, delegateLabel, difficultyLabels, el, formatCount, formatDuration, modelBadge,
+  patch, permissionBadge, running, setText, stateBadge, statusLabel, time, worktreeBadge,
 } from './ui.mjs';
 import { diagnosticEntries, goalEntry, overviewEntries, recordEntries } from './content.mjs';
 import { discussionEntries } from './discussion.mjs';
+import { diffEntries, hasDiff } from './diff.mjs';
 
 const tabsFor = {
   execution: [['overview', '概览'], ['goal', '目标'], ['records', '执行记录'], ['diagnostic', '详细信息']],
   discussion: [['discussion', '讨论'], ['consensus', '共识与方案'], ['issue', '议题'], ['process', '详情与过程']],
 };
-const difficulty = { simple:'简单', browser:'浏览器操作', standard:'常规', complex:'常规', hard:'复杂', exceptional:'极高' };
 const endStates = new Set(['done', 'cancelled']);
 
 function shortPath(value) {
@@ -24,6 +25,7 @@ function showHeader(task, group, canOpenGraph, onOpenGraph) {
   const label = statusLabel(task), delegation = delegateLabel(task);
   const badges = [['status', [task.status, label], () => stateBadge(task)]];
   if (delegation && delegation !== label) badges.push(['delegate', delegation, () => delegateBadge(task)]);
+  if (task.worktree) badges.push(['worktree', true, worktreeBadge]);
   if (group) badges.push(['group', [group, task.id, canOpenGraph], ([label, id, clickable]) => {
     const badge = clickable ? button(label, 'group-badge') : el('span', label, 'group-badge');
     badge.title = clickable ? `查看依赖图 · ${label}` : label;
@@ -33,12 +35,15 @@ function showHeader(task, group, canOpenGraph, onOpenGraph) {
     }
     return badge;
   }]);
+  const metrics = [formatDuration(task.durationMs), task.usage?.totalTokens > 0 ? formatCount(task.usage.totalTokens) + ' token' : '']
+    .filter(Boolean).join(' · ');
+  if (metrics) badges.push(['usage', metrics, value => el('span', value, 'task-usage-badge')]);
   patch($('task-badges'), badges);
   const fields = [];
   if (task.model) fields.push(['model', [task.model, task.effort], () => modelBadge(task)]);
   fields.push(['permission', [task.mode, task.sandbox, task.approvalPolicy], () => permissionBadge(task)]);
   if (task.kind === 'discussion' || task.difficulty) {
-    fields.push(['kind', task.kind === 'discussion' ? '科研讨论' : difficulty[task.difficulty] || task.difficulty,
+    fields.push(['kind', task.kind === 'discussion' ? '科研讨论' : difficultyLabels[task.difficulty] || task.difficulty,
       label => el('span', label, 'meta-item')]);
   }
   if (task.holdsWriteLock) fields.push(['lock', true, () => el('span', '持有写锁', 'lock-label')]);
@@ -93,7 +98,7 @@ export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow }) {
   const views = new Map();
   const lastTabs = new Map();
   let current = {};
-  let tab, viewKey, state, ready, rendered, marker, wasLive, deferred;
+  let tab, viewKey, tabOptions, state, ready, rendered, marker, wasLive, deferred;
 
   const nearBottom = () => scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 48;
   function updateActivity() {
@@ -107,10 +112,11 @@ export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow }) {
     scroll.scrollTop = scroll.scrollHeight;
   };
 
-  function showTab(id) {
+  function showTab(id, focus = false) {
     if (id === tab) return;
     lastTabs.set(current.id, id);
     paint();
+    if (focus) $('tab-' + tab)?.focus({ preventScroll:true });
   }
 
   function paintTabs(options, active) {
@@ -155,6 +161,7 @@ export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow }) {
       return goalEntry(task.goal, { ...context, tab, discussion:tab === 'issue' });
     }
     if (tab === 'records') return recordEntries(task, context);
+    if (tab === 'diff') return diffEntries(task, context);
     if (tab === 'discussion' || tab === 'consensus') return discussionEntries(task, tab, context);
     const diagnostics = diagnosticEntries(task, context);
     return tab === 'process' ? [...diagnostics, ...recordEntries(task, context)] : diagnostics;
@@ -167,7 +174,8 @@ export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow }) {
 
   function paint() {
     const { id, task, group, canOpenGraph, pending } = current;
-    const options = id ? tabsFor[task?.kind === 'discussion' ? 'discussion' : 'execution'] : [];
+    const options = id ? [...tabsFor[task?.kind === 'discussion' ? 'discussion' : 'execution']] : [];
+    if (id && task?.kind !== 'discussion' && hasDiff(task)) options.splice(3, 0, ['diff', '变更 Diff']);
     const last = lastTabs.get(id);
     const active = options.some(([key]) => last === key) ? last : options[0]?.[0];
     const key = JSON.stringify([id, active]);
@@ -175,7 +183,7 @@ export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow }) {
     if (switched) {
       if (ready) state.top = scroll.scrollTop;
       if (!views.has(key)) views.set(key, {
-        top:0, unread:false, outputs:new Map(), rounds:new Map(), discussionMode:'recent',
+        top:0, unread:false, outputs:new Map(), rounds:new Map(), discussionMode:'recent', diffFolds:new Map(),
       });
       state = views.get(key);
       viewKey = key;
@@ -183,7 +191,13 @@ export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow }) {
       ready = false;
       rendered = marker = wasLive = undefined;
       patch(panel, []);
+    }
+    const signature = options.map(([key]) => key).join();
+    if (switched || tabOptions !== signature) {
+      const focused = tabs.contains(document.activeElement);
       paintTabs(options, tab);
+      if (focused && !tabs.contains(document.activeElement) && tab) $('tab-' + tab)?.focus({ preventScroll:true });
+      tabOptions = signature;
     }
 
     const readingHeader = !switched && hasSelection($('task-head'));

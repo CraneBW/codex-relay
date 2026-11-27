@@ -21,6 +21,8 @@ export function statusLabel(task) {
 export const modeLabel = task => task.mode === 'read' ? '只读' : '可写';
 export const graphKey = graph => JSON.stringify([graph.origin, graph.graphId]);
 export const graphName = graph => graph.graphTitle || graph.graphId;
+export const difficultyLabels = { simple:'简单', browser:'浏览器操作', standard:'常规', complex:'常规',
+  hard:'复杂', exceptional:'极高', unknown:'未分档' };
 
 export function el(tag, text, classes) {
   const node = document.createElement(tag);
@@ -51,6 +53,19 @@ export function modelBadge(task) {
   const name = modelName(task.model);
   return el('span', [name, task.effort].filter(Boolean).join(' · '), `model-badge model-${modelTones.get(task.model) || 'sol'}`);
 }
+
+export const worktreeBadge = () => el('span', '独立 Worktree', 'worktree-badge');
+
+export function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  if (ms < 1000) return ms + ' 毫秒';
+  const seconds = Math.floor(ms / 1000);
+  const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60;
+  return [hours ? hours + ' 小时' : '', minutes ? minutes + ' 分' : '', seconds % 60 ? seconds % 60 + ' 秒' : ''].filter(Boolean).join(' ');
+}
+
+const numbers = new Intl.NumberFormat('zh-CN');
+export const formatCount = value => numbers.format(value ?? 0);
 
 export function delegateLabel(task) {
   if (task.kind !== 'discussion') return '';
@@ -173,18 +188,20 @@ export function copyButton(value, subject = '内容') {
   return control;
 }
 
-export function openReader(title, value, technical = true) {
+export function openReader(title, value, technical = true, render) {
   const dialog = $('reader');
   setText($('reader-title'), title);
   const body = $('reader-text');
   body.classList.toggle('reader-prose', !technical);
-  setText(body, value);
+  body.classList.toggle('diff-code', !!render);
+  if (render) render(body, value);
+  else body.textContent = value;
   const actions = $('reader-actions');
   actions.querySelector('.copy')?.remove();
   actions.prepend(copyButton(value, title));
   $('reader-close').onclick = () => dialog.close();
   if (!dialog.open) dialog.showModal();
-  dialog.querySelector('.reader-scroll').scrollTop = 0;
+  dialog.querySelector('.reader-scroll').scrollTo(0, 0);
 }
 
 export function syncChildren(parent, nodes) {

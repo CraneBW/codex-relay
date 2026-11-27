@@ -3,7 +3,9 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { modelName, sessionPermission } from './models.mjs';
-import { inside, realWorkspacePath } from './paths.mjs';
+import { inside, realWorkspacePath, worktreesPath } from './paths.mjs';
+import { removeWorktree } from './worktrees.mjs';
+import { listTemplates } from './templates.mjs';
 
 export const terminal = new Set(['done', 'cancelled']);
 export const active = new Set(['starting', 'running', 'stopping']);
@@ -22,7 +24,7 @@ export function retentionDays(value = process.env.CODEX_RELAY_RETENTION_DAYS) {
   return Number.isFinite(days) && days >= 0 ? days : defaultRetentionDays;
 }
 const reference = task => ({ id: task.id, label: taskLabel(task), status: task.status });
-const holdsWriteLock = task => task.mode === 'write' && !!task.lease;
+const holdsWriteLock = task => task.mode === 'write' && !task.worktree && !!task.lease;
 const blocked = new Set(['blocked', 'waiting_user', 'host']);
 const matchesStatus = (status, filter) => filter === 'all' ||
   (filter === 'active' && (active.has(status) || status === 'queued')) ||
@@ -31,16 +33,52 @@ const matchesStatus = (status, filter) => filter === 'all' ||
 
 function matchesQuery(task, words) {
   if (!words.length) return true;
-  const { id, title, nodeLabel, graphTitle, graphId, model, effort, cwd, mode, status } = task;
+  const { id, title, nodeLabel, graphTitle, graphId, model, effort, cwd, mode, status, template } = task;
   const { permission, sandbox, approvalPolicy } = sessionPermission({ mode }, task);
-  const text = [id, title, nodeLabel, graphTitle, graphId, model, modelName(model), effort, cwd,
+  const text = [id, title, nodeLabel, graphTitle, graphId, model, modelName(model), effort, cwd, template,
     permission, sandbox, approvalPolicy, status].join(' ').toLowerCase();
   return words.every(word => text.includes(word));
+}
+
+const tokenFields = ['totalTokens', 'inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens',
+  'outputTokens', 'reasoningOutputTokens'];
+const tokenBreakdown = (usage = {}) => Object.fromEntries(tokenFields.map(key =>
+  [key, Number.isSafeInteger(usage[key]) && usage[key] > 0 ? usage[key] : 0]));
+const emptyUsage = () => ({ ...tokenBreakdown(), modelContextWindow: null });
+const modelTotals = () => ({ turns: 0, durationMs: 0, usage: emptyUsage() });
+function taskModels(task) {
+  return task.modelUsage ?? (task.model ? { [task.model]: {
+    turns: task.turns ?? 0, durationMs: task.durationMs ?? 0, usage: task.usage ?? emptyUsage(),
+  } } : {});
+}
+function addTokens(target, source) {
+  for (const key of tokenFields) target[key] += source?.[key] ?? 0;
+}
+function taskStats() {
+  return { total: 0, statuses: {}, durationMs: 0, usage: tokenBreakdown(), models: {}, difficulties: {} };
+}
+function addTaskStats(stats, task) {
+  stats.total++;
+  stats.statuses[task.status] = (stats.statuses[task.status] ?? 0) + 1;
+  const difficulty = task.difficulty || 'unknown';
+  stats.difficulties[difficulty] = (stats.difficulties[difficulty] ?? 0) + 1;
+  stats.durationMs += task.durationMs ?? 0;
+  addTokens(stats.usage, task.usage);
+  const models = taskModels(task), current = task.model || 'unknown';
+  for (const name of new Set([current, ...Object.keys(models)])) {
+    const bucket = stats.models[name] ??= { tasks: 0, turns: 0, durationMs: 0, usage: tokenBreakdown() };
+    const model = models[name];
+    bucket.tasks++;
+    bucket.turns += model?.turns ?? 0;
+    bucket.durationMs += model?.durationMs ?? 0;
+    addTokens(bucket.usage, model?.usage);
+  }
 }
 
 export class Store {
   constructor(dir) {
     this.db = new DatabaseSync(join(dir, 'tasks.sqlite'));
+    this.worktreesDir = worktreesPath(dir);
     const concurrency = Number(process.env.CODEX_RELAY_MAX_CONCURRENT);
     this.maxConcurrent = Number.isSafeInteger(concurrency) && concurrency > 0 ? concurrency : 4;
     this.db.exec(`
@@ -101,7 +139,13 @@ export class Store {
   }
 
   prune(days = retentionDays(), at = Date.now()) {
-    const removed = this.pruneCandidates(days, at);
+    const removed = this.pruneCandidates(days, at).filter(task => {
+      try { removeWorktree(task); return true; }
+      catch (error) {
+        console.error(`[codex-relay] 清理任务 ${task.id} 的 Worktree 失败 ${error.message}`);
+        return false;
+      }
+    });
     if (!removed.length) return 0;
     let inTransaction = false;
     try {
@@ -183,6 +227,39 @@ export class Store {
     if (task.events.length > 36) task.events.shift();
   }
 
+  modelBucket(task) {
+    task.modelUsage ??= taskModels(task);
+    return task.modelUsage[task.model || 'unknown'] ??= modelTotals();
+  }
+
+  recordUsage(task, { turnId, tokenUsage }, { replay = false, first = false, resumed = false } = {}) {
+    const previous = task.threadUsage;
+    const total = tokenBreakdown(tokenUsage.total);
+    if (replay) {
+      if (previous && total.totalTokens < previous.total.totalTokens) return false;
+      task.threadUsage = { turnId, total };
+      return true;
+    }
+    // `total` is a thread snapshot and `last` is a single sampling increment. Older servers
+    // may restart their counters on attachment. Detect that at the first update of a new turn.
+    let baseline = previous?.total;
+    if (first && previous?.turnId !== turnId) {
+      const last = tokenUsage.last && tokenBreakdown(tokenUsage.last);
+      if (baseline && (total.totalTokens < baseline.totalTokens ||
+          (baseline.totalTokens > 0 && last?.totalTokens === total.totalTokens))) baseline = undefined;
+      else if (!baseline && resumed && last) baseline = Object.fromEntries(tokenFields.map(key => [key, total[key] - last[key]]));
+    }
+    if (baseline && total.totalTokens < baseline.totalTokens) return false;
+    const delta = Object.fromEntries(tokenFields.map(key => [key, Math.max(0, total[key] - (baseline?.[key] ?? 0))]));
+    task.threadUsage = { turnId, total: Object.fromEntries(tokenFields.map(key => [key, Math.max(total[key], baseline?.[key] ?? 0)])) };
+    const usage = task.usage ??= emptyUsage();
+    const model = this.modelBucket(task).usage;
+    addTokens(usage, delta);
+    if (model !== usage) addTokens(model, delta);
+    usage.modelContextWindow = model.modelContextWindow = tokenUsage.modelContextWindow ?? null;
+    return true;
+  }
+
   wait(revision, signal) {
     if (revision !== this.revision || signal.aborted) return Promise.resolve();
     return new Promise(resolve => {
@@ -211,8 +288,8 @@ export class Store {
   }
 
   writeBlockers(task, owners) {
-    if (task.mode !== 'write') return [];
-    return (owners ?? this.writeOwners()).filter(other => other.id !== task.id &&
+    if (task.mode !== 'write' || task.worktree) return [];
+    return (owners ?? this.writeOwners()).filter(other => !other.worktree && other.id !== task.id &&
       (inside(task.cwd, other.cwd) || inside(other.cwd, task.cwd)));
   }
 
@@ -244,11 +321,17 @@ export class Store {
   view(task, detail = false, { discussionLimit = defaultDiscussionLimit, discussionOffset = 0 } = {}, snapshot) {
     const { id, title, cwd, mode, model, effort, status, current, updated, delivery, noticeId, created } = task;
     const summary = { id, title, cwd, mode, model, effort, difficulty:task.difficulty || null,
+      ...(task.template ? { template: task.template } : {}),
       ...sessionPermission({ mode }, task),
       kind: task.kind || 'execution', status, current: clip(current, 400), updated, created, delivery,
       delegateOrigin: task.delegateOrigin || null, awaitingDelegate: !!task.awaitingDelegate, hasHandoff: !!task.handoff?.note,
       graphId: task.graphId ?? null, graphTitle: task.graphTitle ?? null, nodeLabel: task.nodeLabel ?? null,
-      dependsOn: task.dependsOn || [], waitInfo: this.waitInfo(task, snapshot), holdsWriteLock: holdsWriteLock(task) };
+      dependsOn: task.dependsOn || [], waitInfo: this.waitInfo(task, snapshot), holdsWriteLock: holdsWriteLock(task),
+      worktree: !!task.worktree, repoRoot: task.repoRoot ?? null, worktreePath: task.worktreePath ?? null,
+      worktreeBranch: task.worktreeBranch ?? null, worktreeSubdir: task.worktreeSubdir ?? null, baseCommit: task.baseCommit ?? null,
+      mergeStatus: task.mergeStatus ?? null, mergeError: task.mergeError ?? null, conflicts: task.conflicts ?? [],
+      worktreeCleanedAt: task.worktreeCleanedAt ?? null, worktreeCleanupError: task.worktreeCleanupError ?? null,
+      usage: task.usage ?? emptyUsage(), modelUsage: taskModels(task), changedFilesCount: task.changedFiles?.length ?? 0 };
     if (!detail) return summary;
     const isDiscussion = task.kind === 'discussion';
     const discussionTotal = isDiscussion ? this.db.prepare('SELECT COUNT(*) AS total FROM discussion_messages WHERE task_id=?')
@@ -260,10 +343,12 @@ export class Store {
     const upstreams = summary.dependsOn.map(id => this.tasks.get(id)).filter(t => t?.origin === task.origin).map(reference);
     const downstreams = [...this.tasks.values()].filter(t => t.origin === task.origin && t.dependsOn?.includes(id)).map(reference);
     return { ...summary, goal: task.goal, threadId: task.threadId, upstreams, downstreams,
+      ...(task.template ? { acceptanceCriteria: task.acceptanceCriteria } : {}),
       result: task.result, command: task.command, commands: task.commands, events: task.events, noticeId, discussion, discussionTotal, discussionOffset,
       discussionTruncated: discussionOffset + discussion.length < discussionTotal, handoff: task.handoff || null,
       deliveryError: task.deliveryError || '', turnId: task.turnId, turns: task.turns ?? null,
-      startedAt: task.startedAt ?? null, finishedAt: task.finishedAt ?? null, durationMs: task.durationMs ?? null };
+      startedAt: task.startedAt ?? null, finishedAt: task.finishedAt ?? null, durationMs: task.durationMs ?? null,
+      timeouts: task.timeouts ?? {}, diff: task.diff ?? '', diffTruncated: !!task.diffTruncated, changedFiles: task.changedFiles ?? [] };
   }
 
   graphs(snapshot = this.queueSnapshot()) {
@@ -271,10 +356,11 @@ export class Store {
     for (const t of this.tasks.values()) {
       if (!t.graphId) continue;
       const key = JSON.stringify([t.origin, t.graphId]);
-      if (!graphs.has(key)) graphs.set(key, { origin: t.origin, graphId: t.graphId, graphTitle: null, nodes: [] });
+      if (!graphs.has(key)) graphs.set(key, { origin: t.origin, graphId: t.graphId, graphTitle: null, nodes: [], stats: taskStats() });
       const graph = graphs.get(key);
       graph.graphTitle ||= t.graphTitle || null;
       graph.nodes.push(this.view(t, false, undefined, snapshot));
+      addTaskStats(graph.stats, t);
     }
     for (const graph of graphs.values()) {
       const members = new Set(graph.nodes.map(t => t.id));
@@ -298,19 +384,26 @@ export class Store {
     const words = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
     const workspaces = new Set();
     const matches = [];
+    const stats = { global: taskStats(), filtered: taskStats() };
     let hasGraphs = false;
     for (const task of this.tasks.values()) {
       if (task.cwd) workspaces.add(task.cwd);
       hasGraphs ||= !!task.graphId;
+      addTaskStats(stats.global, task);
       if (matchesStatus(task.status, filter) && (!workspace || (task.cwd && inside(workspace, task.cwd))) &&
-          matchesQuery(task, words)) matches.push(task);
+          matchesQuery(task, words)) {
+        matches.push(task);
+        addTaskStats(stats.filtered, task);
+      }
     }
     matches.sort((a, b) =>
       Number(terminal.has(a.status)) - Number(terminal.has(b.status)) || b.updated.localeCompare(a.updated));
     const snapshot = this.queueSnapshot();
     const task = this.tasks.get(selected);
+    let templates = [], templateError;
+    try { templates = listTemplates(); } catch (error) { templateError = error.message; }
     return { revision: this.revision, total: this.tasks.size, filteredTotal: matches.length, offset,
-      workspaces: [...workspaces].sort(), hasGraphs,
+      workspaces: [...workspaces].sort(), hasGraphs, stats, templates, ...(templateError ? { templateError } : {}),
       tasks: matches.slice(offset, offset + limit).map(t => this.view(t, false, undefined, snapshot)),
       graphs: includeGraphs ? this.graphs(snapshot) : [],
       selected: task ? this.view(task, true, { discussionLimit, discussionOffset }, snapshot) : null };

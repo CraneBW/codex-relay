@@ -61,7 +61,7 @@ time, .count { color: var(--muted) }
 .copy { font-weight: 540 }
 .empty-note { color: var(--muted); padding: 18px 2px }
 .section-line { display: flex; align-items: center; justify-content: space-between; gap: 6px 12px; min-width: 0 }
-:where(#list-scroll, #detail-scroll, .graph-scroll, .reader-scroll, .table-scroll, .math-scroll, .math-inline, .code-box pre) {
+:where(#list-scroll, #detail-scroll, .graph-scroll, .graph-stats, .reader-scroll, .table-scroll, .math-scroll, .math-inline, .code-box pre, .diff-code) {
   scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent;
 }
 .app-shell { display: flex; flex-direction: column; height: 100vh; height: 100dvh; overflow: hidden }
@@ -213,6 +213,11 @@ details[open] > .group-heading::before, .round[open] > summary::before { transfo
   color: var(--muted); background: var(--bg-subtle); overflow-wrap: anywhere;
 }
 .delegate-badge.delegate-active { color: var(--model-antigravity); box-shadow: inset 0 0 0 1px currentColor }
+.worktree-badge, .task-usage-badge {
+  padding: 1px 5px; border-radius: 4px; font-size: 11px; font-weight: 620; white-space: nowrap;
+}
+.worktree-badge { color: var(--accent); background: var(--selection) }
+.task-usage-badge { color: var(--muted); background: var(--bg-subtle); font-variant-numeric: tabular-nums }
 .detail { container: detail / inline-size; background: var(--bg-canvas); --gutter: clamp(16px, 3.5cqi, 34px) }
 .task-head { padding: 15px var(--gutter) 6px; flex: none }
 .heading-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 9px; min-width: 0 }
@@ -273,6 +278,11 @@ button.group-badge:hover { color: var(--accent); background: var(--selection) }
   min-width: 0; max-width: 100%; padding: 3px 5px; border: 1px solid var(--line); border-radius: 5px; font-size: 12px;
   background: var(--bg-canvas); color: var(--ink);
 }
+.graph-stats { margin-bottom: 7px; padding: 3px; max-height: 110px; overflow: auto }
+.graph-stats .stats-totals { gap: 4px 12px; margin-bottom: 2px }
+.graph-stats .stats-totals > div { display: flex; align-items: baseline; gap: 4px }
+.graph-stats .stats-totals dd, .graph-stats .stats-totals dt { font-size: 11.5px }
+.graph-stats .stat-distribution { margin-top: 3px }
 .graph-scroll {
   overflow: auto; overscroll-behavior: contain; max-height: min(36vh, 300px);
   background: var(--bg-subtle); border-radius: 7px;
@@ -313,6 +323,8 @@ button.group-badge:hover { color: var(--accent); background: var(--selection) }
 .current-step .section-line, .discussion-progress .section-line { margin-bottom: 4px }
 .attention-block, .queue-block { border-inline-start: 2px solid var(--warning); background: color-mix(in srgb, var(--bg-canvas) 94%, var(--warning)) }
 .attention-block > h3, .queue-block > h3 { color: var(--warning) }
+.attention-block > :is(h4, p + p), .task-usage > h4 { margin-top: 8px }
+.conflict-files { padding-inline-start: 20px; margin-block: 2px 8px; overflow-wrap: anywhere }
 .queue-block h4 { margin-top: 9px }
 .queue-block p { overflow-wrap: anywhere }
 .task-links { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; min-width: 0 }
@@ -461,9 +473,57 @@ button.group-badge:hover { color: var(--accent); background: var(--selection) }
 .reader::backdrop { background: #11182770 }
 .reader-head, .reader-actions { display: flex; align-items: center; justify-content: space-between; gap: 6px }
 .reader-head { flex: none; padding: 8px 12px; border-bottom: 1px solid var(--line) }
-.reader-head h2 { font-size: 14px }
-.reader-scroll { padding: 10px 12px 14px; overflow-y: auto; overscroll-behavior: contain }
+.reader-head h2 { font-size: 14px; min-width: 0; overflow-wrap: anywhere }
+.reader-scroll { padding: 10px 12px 14px; overflow: auto; overscroll-behavior: contain }
 .reader .reader-prose { font: 13.5px/1.68 var(--sans); max-width: 74ch }
+.templates { max-width: min(560px, calc(100% - 22px)) }
+#templates-list { list-style: none; margin: 0; padding: 0 }
+.template { display: grid; gap: 4px; padding: 8px 0; overflow-wrap: anywhere }
+.template + .template { border-top: 1px solid var(--line) }
+.template-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; color: var(--muted); font-size: 12px }
+.template-hint { color: var(--accent); font-size: 12px }
+.template .copy { flex: none }
+.stats { max-width: min(660px, calc(100% - 22px)) }
+.stats-scope { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 12px }
+.stats-scope select { color: var(--ink); background: var(--bg-canvas); border: 1px solid var(--line); border-radius: 5px; padding: 4px }
+.stats-content { display: grid; gap: 12px }
+.stats-totals { display: flex; flex-wrap: wrap; gap: 5px 24px }
+.stats-totals dt, .stat-note { color: var(--muted); font-size: 12px }
+.stats-totals dd { font-size: 15px; font-weight: 680; font-variant-numeric: tabular-nums }
+.stats-models { width: 100%; font-variant-numeric: tabular-nums }
+.stats-models caption { text-align: start; font-weight: 680; padding: 0 3px 4px }
+.stats-models :is(th, td) { font-size: 12px }
+.stats-models tbody th { background: var(--bg-canvas) }
+.stat-distribution, .stat-tags { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 6px }
+.stat-distribution > strong { margin-inline-end: 3px; font-size: 12px }
+.stat-tags { list-style: none; margin: 0; padding: 0 }
+.stat-tags li { background: var(--bg-subtle); padding: 1px 6px; border-radius: 4px; font-size: 11.5px; overflow-wrap: anywhere }
+.model-usage { border-top: 1px solid var(--line); padding: 5px 0 }
+.model-usage > summary { color: var(--accent); font-weight: 620 }
+.model-usage .diagnostic-list { padding-inline-start: 12px }
+.diff-overview { flex-wrap: wrap; justify-content: flex-start }
+.diff-index { list-style: none; padding: 0; margin: 6px 0 0; border-top: 1px solid var(--line) }
+.diff-index li { border-bottom: 1px solid var(--line) }
+.diff-jump { width: 100%; text-align: start; border: 0; background: transparent; padding: 5px 8px }
+.diff-jump:hover { background: var(--selection) }
+.diff-file { border: 1px solid var(--line); border-radius: 7px; background: var(--bg-surface); scroll-margin: 6px }
+.diff-file summary { padding: 6px 8px }
+.diff-file-label { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 2px 7px; max-width: 100%; vertical-align: top }
+.diff-file-label code { overflow-wrap: anywhere; min-width: 0 }
+.diff-status { border-radius: 4px; padding-inline: 4px; background: var(--bg-subtle); color: var(--muted) }
+.diff-status.add, .diff-count-add { color: var(--active) }
+.diff-status.delete, .diff-count-delete { color: var(--failure) }
+.diff-status.rename { color: var(--accent) }
+.diff-file-label span { font-size: 11px; white-space: nowrap }
+.diff-actions { justify-content: flex-end; flex-wrap: wrap; border-block: 1px solid var(--line); padding: 2px 6px }
+pre.diff-code { background: var(--bg-code); padding: 6px 8px; white-space: pre; overflow-wrap: normal }
+.diff-file .diff-code { max-height: min(54vh, 620px); overflow: auto; overscroll-behavior: contain }
+.diff-line.add { color: var(--active); background: color-mix(in srgb, var(--bg-code) 88%, var(--active)) }
+.diff-line.delete { color: var(--failure); background: color-mix(in srgb, var(--bg-code) 88%, var(--failure)) }
+.diff-line.hunk { color: var(--accent); font-weight: 650 }
+.diff-line.header { color: var(--muted); font-weight: 650 }
+.diff-note { padding: 5px 8px; color: var(--muted) }
+.diff-note.warning { color: var(--warning); background: color-mix(in srgb, var(--bg-canvas) 94%, var(--warning)); border-inline-start: 2px solid }
 @container detail (max-width: 510px) {
   .task-meta { gap: 6px; min-height: 24px; overflow: hidden }
   .meta-updated .meta-short { display: inline }
@@ -484,7 +544,7 @@ button.group-badge:hover { color: var(--accent); background: var(--selection) }
   .app-name { gap: 6px }
   .app-name h1 { font-size: 14px }
   #mobile-nav { display: inline-flex }
-  .app-actions { gap: 4px }
+  .app-actions { gap: 4px; flex-wrap: wrap; justify-content: flex-end }
   .app-actions .control { padding-inline: 7px }
   .workspace { grid-template-columns: minmax(0, 1fr) }
   .task-nav, .detail { grid-area: 1 / 1 }
@@ -493,8 +553,13 @@ button.group-badge:hover { color: var(--accent); background: var(--selection) }
   .detail { --gutter: 12px }
   .task-head { padding-top: 9px }
   .detail-content { padding-top: 12px; gap: 14px }
-  .tab { flex: 1; padding-inline: 3px }
+  .tabs { flex-wrap: wrap }
+  .tab { flex: 1 0 auto; padding-inline: 3px }
+  .graph-scroll { max-height: min(28vh, 240px) }
   .nav-head { padding-top: 12px }
+}
+@media (max-width: 360px) {
+  .app-mark { display: none }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; scroll-behavior: auto !important }

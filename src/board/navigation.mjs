@@ -1,6 +1,6 @@
 import {
   $, button, delegateBadge, delegateLabel, el, modelBadge, patch, permissionBadge, plainPreview, queueText, readSetting,
-  setText, stateBadge, statusLabel, taskLabel, writeSetting,
+  setText, stateBadge, statusLabel, taskLabel, worktreeBadge, writeSetting,
 } from './ui.mjs';
 
 const ranks = ['blocked', 'waiting_user', 'host', 'running', 'starting', 'stopping', 'review', 'queued', 'upstream_cancelled', 'done', 'cancelled'];
@@ -35,6 +35,7 @@ function updateTaskRow(row, task) {
   patch(row.querySelector('.task-model'), [
     ['model', [task.model, task.effort], () => modelBadge(task)],
     ['permission', [task.mode, task.sandbox, task.approvalPolicy], () => permissionBadge(task)],
+    ...(task.worktree ? [['worktree', true, worktreeBadge]] : []),
     ...(delegateLabel(task) ? [['delegate', delegateLabel(task), () => delegateBadge(task)]] : []),
   ]);
   const preview = row.querySelector('.task-preview');
@@ -137,9 +138,10 @@ export function createNavigation({ onSelect, onCriteriaChange }) {
       group.node.hidden = !entries.length;
       group.setForced(!!filtered && !!entries.length);
       setText(group.count, `· ${entries.length}`);
-      patch(group.list, entries.map(({ id, title, nodeLabel, status, kind, model, effort, mode, sandbox, approvalPolicy, current,
+      patch(group.list, entries.map(({ id, title, nodeLabel, status, kind, model, effort, mode, sandbox, approvalPolicy, worktree, current,
         waitInfo, delegateOrigin, awaitingDelegate }) => [
-        id, { id, title, nodeLabel, status, kind, model, effort, mode, sandbox, approvalPolicy, current, waitInfo, delegateOrigin, awaitingDelegate },
+        id, { id, title, nodeLabel, status, kind, model, effort, mode, sandbox, approvalPolicy, worktree, current,
+          waitInfo, delegateOrigin, awaitingDelegate },
         value => taskRow(value, onSelect), updateTaskRow,
       ]));
     }

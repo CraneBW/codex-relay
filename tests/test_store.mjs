@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { recordDiff, recordFileChanges } from '../src/diffs.mjs';
 import { Store, defaultRetentionDays, retentionDays } from '../src/store.mjs';
 
 const origin = '11111111-2222-4333-8444-555555555555';
@@ -127,6 +128,96 @@ test('board filters by status, query words and workspace boundary', t => {
   assert.equal(board.tasks.length, 1);
   assert.equal(board.tasks[0].status === 'done', false, 'finished tasks sort last');
   assert.deepEqual(board.workspaces, ['/w/app', '/w/app/api', '/w/application', '/x']);
+});
+
+const usage = (n, modelContextWindow = 100000) => ({ totalTokens: 9 * n, inputTokens: 6 * n, cachedInputTokens: 2 * n,
+  cacheWriteInputTokens: n, outputTokens: 3 * n, reasoningOutputTokens: n, modelContextWindow });
+const tokens = n => { const { modelContextWindow, ...counts } = usage(n); return counts; };
+const sample = (turnId, total, last, modelContextWindow = 100000) => ({ turnId,
+  tokenUsage: { total: tokens(total), last: tokens(last), modelContextWindow } });
+
+test('token usage uses incremental thread totals across replay, resume and legacy counter resets', t => {
+  const f = fixture(t), store = f.open();
+  const record = task({ turns: 0 });
+  const sol = record.model, luna = 'gpt-6-luna';
+  store.recordUsage(record, sample('first', 1, 1), { first: true });
+  store.recordUsage(record, sample('first', 3, 2));
+  store.recordUsage(record, sample('first', 3, 2));
+  assert.equal(store.recordUsage(record, sample('first', 1, 1)), false);
+  store.persist(record);
+  store.close();
+
+  const reopened = f.open(), loaded = reopened.tasks.get(record.id);
+  loaded.model = luna;
+  reopened.recordUsage(loaded, sample('first', 3, 2), { replay: true });
+  reopened.recordUsage(loaded, sample('second', 5, 2, 32000));
+  assert.deepEqual(loaded.usage, usage(5, 32000));
+  assert.deepEqual(loaded.modelUsage[sol].usage, usage(3));
+  assert.deepEqual(loaded.modelUsage[luna].usage, usage(2, 32000));
+  reopened.recordUsage(loaded, sample('third', 7, 7, 32000), { first: true, resumed: true });
+  reopened.recordUsage(loaded, sample('third', 8, 1, 32000));
+  assert.deepEqual(reopened.view(loaded).usage, usage(13, 32000));
+  assert.deepEqual(reopened.view(loaded, true).modelUsage[luna].usage, usage(10, 32000));
+});
+
+test('graph and board stats cover all members and the unpaginated filtered view', t => {
+  const store = fixture(t).open();
+  const sol = 'gpt-6.2-sol', luna = 'gpt-6-luna';
+  const parent = task({ cwd: '/repo', status: 'done', durationMs: 2, turns: 1, difficulty: 'standard' });
+  const first = task({ cwd: '/repo', graphId: 'batch', status: 'done', dependsOn: [parent.id], model: luna,
+    difficulty: 'simple', durationMs: 30, usage: usage(3), modelUsage: {
+      [sol]: { turns: 1, durationMs: 10, usage: usage(1) }, [luna]: { turns: 1, durationMs: 20, usage: usage(2) },
+    } });
+  const second = task({ cwd: '/repo/sub', graphId: 'batch', status: 'blocked', difficulty: 'hard', durationMs: 6 });
+  const foreign = task({ cwd: '/other', origin: 'foreign', graphId: 'batch', status: 'queued' });
+  for (const record of [parent, first, second, foreign]) store.persist(record);
+  const graph = store.graphs().find(g => g.origin === origin);
+  assert.deepEqual(graph.externalNodes.map(n => n.id), [parent.id]);
+  assert.deepEqual(graph.stats, { total: 2, statuses: { done: 1, blocked: 1 }, durationMs: 36, usage: tokens(3),
+    models: { [sol]: { tasks: 2, turns: 1, durationMs: 16, usage: tokens(1) },
+      [luna]: { tasks: 1, turns: 1, durationMs: 20, usage: tokens(2) } }, difficulties: { simple: 1, hard: 1 } });
+  const board = store.board({ workspace: '/repo', filter: 'done', limit: 1, offset: 1, includeGraphs: false });
+  assert.equal(board.tasks.length, 1);
+  assert.equal(board.stats.global.total, 4);
+  assert.equal(board.stats.global.durationMs, 38);
+  assert.deepEqual(board.stats.global.usage, tokens(3));
+  assert.deepEqual(board.stats.global.difficulties, { standard: 1, simple: 1, hard: 1, unknown: 1 });
+  assert.equal(board.stats.filtered.total, 2);
+  assert.equal(board.stats.filtered.durationMs, 32);
+  assert.deepEqual(board.stats.filtered.models[sol], { tasks: 2, turns: 2, durationMs: 12, usage: tokens(1) });
+  assert.deepEqual(store.board({ query: 'missing' }).stats.filtered.usage, tokens(0));
+});
+
+test('diff files and line counts survive truncation, persistence and a new snapshot', t => {
+  const f = fixture(t), store = f.open();
+  const record = task({ cwd: '/repo' });
+  recordFileChanges(record, 'one', [
+    { path: '/repo/missing.txt', kind: { type: 'add' }, diff: 'hello\n+world\n' },
+    { path: '/repo/old name.txt', kind: { type: 'update', move_path: '/repo/new name.txt' }, diff: '@@ -1 +1 @@\n--- a\n+++ b\n' },
+  ]);
+  assert.match(record.diff, /\+\+world/);
+  assert.deepEqual(record.changedFiles, [
+    { path: 'missing.txt', kind: 'add', additions: 2, deletions: 0 },
+    { path: 'new name.txt', kind: 'rename', additions: 1, deletions: 1 },
+  ]);
+  const diff = 'diff --git a/long.txt b/long.txt\n--- /dev/null\n+++ b/long.txt\n@@ -0,0 +1 @@\n+' + 'x'.repeat(131072) + '\n' +
+    'diff --git a/short.txt b/short.txt\n--- a/short.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-text\n';
+  recordDiff(record, 'one', diff);
+  store.persist(record);
+  store.close();
+  const reopened = f.open(), loaded = reopened.tasks.get(record.id);
+  const detail = reopened.view(loaded, true);
+  assert.equal(detail.diff, diff.slice(0, 131072));
+  assert.equal(detail.diffTruncated, true);
+  assert.deepEqual(detail.changedFiles, [
+    { path: 'long.txt', kind: 'add', additions: 1, deletions: 0 },
+    { path: 'short.txt', kind: 'delete', additions: 0, deletions: 1 },
+  ]);
+  const summary = reopened.view(loaded);
+  assert.equal(summary.changedFilesCount, 2);
+  assert.equal(summary.diff, undefined);
+  recordDiff(loaded, 'two', '');
+  assert.deepEqual([loaded.diff, loaded.diffTruncated, loaded.changedFiles], ['', false, []]);
 });
 
 test('retentionDays parses the environment value with a safe default', () => {
