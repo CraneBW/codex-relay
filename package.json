@@ -8,6 +8,8 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "check:dist": "node scripts/check-dist.mjs",
+    "package": "node scripts/package.mjs",
     "doctor": "/bin/sh scripts/run-node.sh --disable-warning=ExperimentalWarning scripts/doctor.mjs",
     "test:unit": "node --test tests/test_*.mjs",
     "test": "npm run test:unit && python3 -B tests/regress.py"

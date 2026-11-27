@@ -54,10 +54,21 @@ const server = net.createServer(socket => {
   socket.on('data', receive);
 });
 
+const pruneIntervalMs = 6 * 3600000;
+function prune() {
+  try {
+    const removed = store.prune();
+    if (removed) console.error(`[codex-relay] 已清理 ${removed} 项超过保留期的已结束任务`);
+  } catch (error) { console.error('[codex-relay] 清理已结束任务失败', error); }
+}
+const pruneTimer = setInterval(prune, pruneIntervalMs);
+pruneTimer.unref();
+
 let quitting = false;
 async function quit() {
   if (quitting) return;
   quitting = true;
+  clearInterval(pruneTimer);
   notices.close(); supervisor.closing = true;
   if (server.listening) server.close();
   for (const socket of sockets) socket.destroy();
@@ -69,4 +80,5 @@ async function quit() {
 process.on('SIGTERM', () => void quit());
 process.on('SIGINT', () => void quit());
 await supervisor.recover();
+prune();
 if (!quitting) server.listen(socketPath, () => { chmodSync(socketPath, 0o600); notices.signal(); });

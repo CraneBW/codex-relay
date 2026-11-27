@@ -57,7 +57,7 @@ function installedHash(name) {
 }
 const localChange = path => Error('检测到本地修改，请先保存 ' + path);
 for (const name of [...entries, launcher]) if (!existsSync(join(root,name))) throw Error('安装包缺少 ' + name);
-if (existsSync(join(root, 'docs', 'demo'))) entries.push('docs/demo');
+for (const name of ['README.en.md', 'docs/demo']) if (existsSync(join(root, name))) entries.push(name);
 const hashes = Object.fromEntries(entries.flatMap(e => files(join(root,e))).map(f => [f,fingerprint(join(root,f))]));
 mkdirSync(plugins,{recursive:true});
 const receiptName = '.codex-relay-installed.json';

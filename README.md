@@ -1,5 +1,7 @@
 # Codex 调度台
 
+[English](README.en.md)
+
 日常工作只和反重力交互。直接在 Antigravity 对话里描述目标、补充信息、询问进度或叫停任务。反重力自行选择执行模型、邀请 Astra 讨论、处理阻塞，并在原对话给出验收结果。Codex 在当前工作目录执行。Codex 交付或遇阻时，插件向原对话发送事件。平时可以继续聊天、切换项目或关闭任务面板。
 
 ## Mac 实拍演示
@@ -80,6 +82,8 @@ SQLite 的 `tasks.sqlite` 位于 Antigravity 分配给该后台组件的持久�
 
 任务转入“等待反重力”或“等待验收”时，状态和通知一起提交到 SQLite。后台组件通过 `agentapi send-message` 串行投递同一对话的通知，最多并行投递 4 个不同对话。失败后退避重试，主对话默认最多尝试 12 次，可通过环境变量 `CODEX_RELAY_NOTICE_MAX_ATTEMPTS` 设置。达到上限后任务的 `delivery` 为 `failed`，详情保留错误及活动记录。已失效的通知记录会被清理。极端情况下，宿主已收件但插件尚未来得及记录回执，重开会重送同一个事件 ID。接收方按事件 ID 和任务当前状态核对。外部命令的副作用由续跑时的现场检查确认。
 
+已结束（`done` 或 `cancelled`）且超过保留期的任务连同其讨论发言和通知记录，会在后台组件启动时和此后每 6 小时清理一次。保留期默认 30 天，通过环境变量 `CODEX_RELAY_RETENTION_DAYS` 设置，`0` 表示不清理。仍被未结束下游依赖的上游任务会保留，以便调度和上游上下文继续引用。
+
 面板使用 Antigravity 的 MCP Apps 侧栏接口。工作区和原对话由宿主钩子注入，后台组件通过仅本机当前用户可访问的 Unix 套接字与 MCP 服务通信。[MCP Apps 面板](https://antigravity.google/docs/mcp-apps/) · [宿主钩子](https://antigravity.google/docs/hooks)
 
 ## 从源码构建
@@ -93,6 +97,14 @@ MCP 服务与面板在 `dist/`。后台组件和 Codex 协议处理在 `sidecars
 
 输入 `/codex-playbook` 查看随插件安装的中文提示词，涵盖编码派单、并行拆解与依赖图、阻塞交接、实验设计、结果复核、方案比较和同一会话追问。[提示词全文](skills/codex-playbook/SKILL.md)
 
-运行 `npm run doctor` 检查 Node.js、Codex CLI、agentapi、构建清单、后台套接字和锁，以及 SQLite 可读性和各表行数。Antigravity 启动后台组件时会提供 `agentapi`，普通终端找不到它时诊断会显示提示。后台尚未启动或数据库尚未创建时也会显示警告。
+运行 `npm run doctor` 检查 Node.js、Codex CLI、agentapi、构建清单、后台套接字和锁，以及 SQLite 可读性和各表行数。Antigravity 启动后台组件时会提供 `agentapi`，普通终端找不到它时诊断会显示提示。后台尚未启动或数据库尚未创建时也会显示警告。诊断同时显示数据库大小，以及超过保留期、可以清理的已结束任务数。
 
-运行 `npm test` 执行单元测试和全部模拟回归，覆盖面板、安装升级、派单续跑、依赖图、通知及恢复。只运行单元测试可用 `npm run test:unit`。测试使用临时目录与可控的 Codex 进程。运行 `python3 -B tests/probe.py` 或 `python3 -B tests/discussion.py` 会分别调用真实编码模型或 Astra Max，使用本机 Codex 账户，并把测试通知送到临时接收器。
+运行 `npm run doctor -- --fix` 修复可安全处理的问题：构建清单不符且源码目录装有开发依赖时重新构建 `dist/`；后台组件未运行时删除残留的套接字文件；后台组件未运行时清理超过保留期的已结束任务并压缩数据库。后台组件运行中时不改动数据，由它自行定期清理。
+
+运行 `npm test` 执行单元测试和全部模拟回归，覆盖面板、安装升级、派单续跑、依赖图、通知及恢复。单元测试另外直接覆盖调度器（写锁、并发上限、依赖图、状态机、讨论规则、恢复）、存储（持久化、排队原因、筛选、保留期清理）、模型与权限解析、诊断修复和发布打包。只运行单元测试可用 `npm run test:unit`。测试使用临时目录与可控的 Codex 进程。运行 `python3 -B tests/probe.py` 或 `python3 -B tests/discussion.py` 会分别调用真实编码模型或 Astra Max，使用本机 Codex 账户，并把测试通知送到临时接收器。
+
+## 持续集成与发布
+
+每次推送到 `main` 和每个拉取请求都会在 GitHub Actions 上以 Linux、macOS 与 Node.js 22.13、24 的组合运行：校验提交的 `dist/` 与源码一致（`npm run check:dist`），重新构建并确认产物无差异，执行 `npm test`，再试生成发布包。
+
+推送 `v*` 标签时，发布工作流在测试通过后运行 `npm run package -- --tag <标签>`，生成 `codex-relay-v<版本>.tar.gz` 及其 `.sha256` 校验文件，并创建 GitHub Release。标签必须与 `package.json`、`plugin.json` 的版本一致。本地可用 `npm run package` 在 `release/` 下生成同样的发布包。

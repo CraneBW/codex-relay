@@ -13,6 +13,14 @@ export const clip = (value, size = 2400) => String(value ?? '').slice(0, size);
 export const tail = (value, size = 2400) => String(value ?? '').slice(-size);
 export const now = () => new Date().toISOString();
 export const taskLabel = task => task.nodeLabel || task.title;
+export const defaultRetentionDays = 30;
+const dayMs = 86400000;
+// Days to keep finished tasks. 0 disables pruning; an unset or invalid value uses the default.
+export function retentionDays(value = process.env.CODEX_RELAY_RETENTION_DAYS) {
+  if (value === undefined || String(value).trim() === '') return defaultRetentionDays;
+  const days = Number(value);
+  return Number.isFinite(days) && days >= 0 ? days : defaultRetentionDays;
+}
 const reference = task => ({ id: task.id, label: taskLabel(task), status: task.status });
 const holdsWriteLock = task => task.mode === 'write' && !!task.lease;
 const blocked = new Set(['blocked', 'waiting_user', 'host']);
@@ -79,6 +87,49 @@ export class Store {
   }
 
   get revision() { return this.run + '/' + this.sequence; }
+
+  // Finished tasks that may be removed. A finished upstream of an unfinished task stays so that
+  // the scheduler and the dependency context can still read its result.
+  pruneCandidates(days = retentionDays(), at = Date.now()) {
+    if (!(days > 0)) return [];
+    const cutoff = at - days * dayMs;
+    const referenced = new Set();
+    for (const task of this.tasks.values())
+      if (!terminal.has(task.status)) for (const id of task.dependsOn || []) referenced.add(id);
+    return [...this.tasks.values()].filter(task => terminal.has(task.status) && !referenced.has(task.id) &&
+      Date.parse(task.updated) < cutoff);
+  }
+
+  prune(days = retentionDays(), at = Date.now()) {
+    const removed = this.pruneCandidates(days, at);
+    if (!removed.length) return 0;
+    let inTransaction = false;
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      inTransaction = true;
+      const statements = ['tasks WHERE id', 'notices WHERE task_id', 'discussion_messages WHERE task_id']
+        .map(target => this.db.prepare('DELETE FROM ' + target + '=?'));
+      for (const task of removed) for (const statement of statements) statement.run(task.id);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      if (inTransaction) { try { this.db.exec('ROLLBACK'); } catch { /* Preserve the delete error. */ } }
+      throw error;
+    }
+    for (const task of removed) {
+      clearTimeout(this.previewTimers.get(task.id));
+      this.previewTimers.delete(task.id);
+      this.tasks.delete(task.id);
+    }
+    this.sequence++;
+    this.changes.emit('change');
+    return removed.length;
+  }
+
+  close() {
+    for (const timer of this.previewTimers.values()) clearTimeout(timer);
+    this.previewTimers.clear();
+    this.db.close();
+  }
 
   persist(task, notice = false, message = null, noticeState = null) {
     const snapshot = ['updated', 'noticeId', 'delivery'].map(key => [key, Object.getOwnPropertyDescriptor(task, key)]);

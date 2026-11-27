@@ -34,7 +34,7 @@ for (const { metafile } of [server, ui]) {
 const notices = [];
 for (const dir of [...bundled].sort()) {
   const pkg = JSON.parse(await readFile(dir + '/package.json', 'utf8'));
-  const files = (await readdir(dir)).filter(f => /^(license|licence|copying|notice)([.-].*)?$/i.test(f));
+  const files = (await readdir(dir)).filter(f => /^(license|licence|copying|notice)([.-].*)?$/i.test(f)).sort();
   const texts = await Promise.all(files.map(f => readFile(dir + '/' + f, 'utf8')));
   notices.push(pkg.name + ' ' + pkg.version + ' · ' + (pkg.license || '') + '\n' + texts.join('\n'));
 }

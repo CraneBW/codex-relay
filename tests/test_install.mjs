@@ -197,7 +197,7 @@ test('a concurrent host config update is preserved and retry merges it', t => {
 test('doctor reads the worker database and confirms its lock survives garbage collection', async t => {
   const f = fixture(t);
   f.put(f.source, 'package.json', '{"version":"0.1.1","engines":{"node":">=22.13.0"}}');
-  for (const name of ['scripts/doctor.mjs', 'src/paths.mjs']) {
+  for (const name of ['scripts/doctor.mjs', 'src/paths.mjs', 'src/store.mjs', 'src/models.mjs']) {
     const dest = join(f.source, name);
     cpSync(fileURLToPath(new URL('../' + name, import.meta.url)), dest);
   }
