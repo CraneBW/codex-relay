@@ -11,6 +11,8 @@ import { recordDiff, recordFileChanges } from './diffs.mjs';
 import { requireDirectChild } from './lineage.mjs';
 import { renderTemplate } from './templates.mjs';
 import { captureWorktreeDiff, createWorktree, mergeWorktree, planWorktree, removeWorktree, worktreeCwd, worktreeRepo } from './worktrees.mjs';
+import { executionHost, executionLocation, remoteCwd, sessionTitle } from './execution.mjs';
+import { readReviewPrompt, withoutReview } from './review.mjs';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const dependencyHeader = '\n\n已验收的上游产出。以下内容供本任务引用。\n';
@@ -144,7 +146,9 @@ export class Supervisor {
   }
 
   async dispatch(a, discussion = false) {
-    const origin = owner(a), cwd = checkedCwd(a.cwd, a.roots);
+    const dispatched = new Date();
+    const origin = owner(a), host = executionHost(a.host);
+    const cwd = host ? remoteCwd(host, a.cwd) : checkedCwd(a.cwd, a.roots);
     const templated = !discussion && a.template !== undefined;
     if (templated) a = renderTemplate(a);
     const template = templated ? a.template : null;
@@ -152,9 +156,10 @@ export class Supervisor {
       : codingProfile(a.difficulty, a.effort, undefined, a.model);
     const mode = discussion ? 'read' : a.mode || 'write';
     const kind = discussion ? 'discussion' : 'execution';
-    const goal = discussion ? [a.question, '反重力的初步判断或疑点', a.position,
-      ...(a.materials ? ['可核对的材料', a.materials] : [])].join('\n') : a.goal;
-    if (discussion && (!a.question?.trim() || !a.position?.trim())) throw Error('讨论需要明确的问题和反重力自己的判断或疑点。');
+    const question = withoutReview(a.question), position = withoutReview(a.position), materials = withoutReview(a.materials);
+    const goal = discussion ? [question, '反重力的初步判断或疑点', position,
+      ...(materials ? ['可核对的材料', materials] : [])].join('\n') : withoutReview(a.goal);
+    if (discussion && (!question?.trim() || !position?.trim())) throw Error('讨论需要明确的问题和反重力自己的判断或疑点。');
     if (!a.title?.trim() || !goal?.trim() || !a.requestKey?.trim())
       throw Error('派单需要标题、任务和唯一 requestKey。');
     const title = clip(a.title, 160);
@@ -162,6 +167,7 @@ export class Supervisor {
     if (a.worktree !== undefined && typeof a.worktree !== 'boolean') throw Error('worktree 必须是布尔值。');
     const worktree = a.worktree === true;
     if (worktree && (discussion || mode !== 'write')) throw Error('worktree: true 仅用于 relay_dispatch 的 write 任务。');
+    if (worktree && host) throw Error('SSH 派单使用目标机的指定目录。请省略 worktree。');
     const access = taskPermission(a, mode, discussion);
     const timeouts = timeoutOptions(a);
     const initialDelegate = discussion ? a.delegate ?? null : null;
@@ -190,26 +196,27 @@ export class Supervisor {
         throw Error('这个 requestKey 的首次超时配置不同。变更派单超时需要新的 requestKey。');
       if ((known.template ?? null) !== template ||
           (templated && (known.title !== title || known.initialDifficulty !== difficulty)) ||
-          known.cwd !== cwd || known.goal !== goal || known.mode !== mode || (known.initialModel ?? known.model) !== model ||
+          (known.host ?? null) !== host || known.cwd !== cwd || known.goal !== goal || known.mode !== mode || (known.initialModel ?? known.model) !== model ||
           (known.initialEffort ?? known.effort) !== effort || (known.graphId ?? null) !== graphId ||
           (known.graphTitle ?? null) !== graphTitle || (known.nodeLabel ?? null) !== nodeLabel ||
           originalParents.length !== dependsOn.length || dependsOn.some(parent => !originalParents.includes(parent)))
         throw Error('这个 requestKey 已用于另一个任务。变更任务参数需要新的 requestKey。');
       return this.store.view(known);
     }
-    const t = { id, origin, cwd, title, goal, requestKey: a.requestKey, graphId, graphTitle, nodeLabel, dependsOn,
+    const t = { id, origin, host, cwd, title, goal, requestKey: a.requestKey, graphId, graphTitle, nodeLabel, dependsOn,
       ...(templated ? { template, acceptanceCriteria: a.acceptanceCriteria, initialDifficulty: difficulty } : {}),
       kind, mode, worktree, ...(worktree ? { repoRoot: worktreeRepo(cwd) } : {}),
       model, effort, difficulty, initialModel:model, initialEffort:effort,
       ...access, initialSandbox:access.sandbox, initialApprovalPolicy:access.approvalPolicy,
       timeouts, initialTimeouts: timeouts, modelUsage: {},
-      status: 'queued', current: '等待执行', created: now(), updated: now(),
+      status: 'queued', current: '等待执行', created: dispatched.toISOString(), updated: now(),
+      sessionName: sessionTitle(title, dispatched),
       startedAt: null, finishedAt: null, turns: 0,
       lease: false, threadId: null, turnId: null, runKey: randomUUID(), prompt: goal, events: [], command: null, commands: [],
       result: null, savedOutcome: null, intent: null, delivery: null, noticeId: null };
     if (discussion) {
       Object.assign(t, { initialDelegate, initialDelegateOrigin, delegateOrigin: initialDelegateOrigin,
-        awaitingDelegate: initialDelegate === 'subagent' });
+        awaitingDelegate: initialDelegate === 'subagent', reviewRequired: true });
       if (t.awaitingDelegate) this.store.log(t, 'delegate', '等待子代理认领');
       if (t.delegateOrigin) this.store.log(t, 'delegate', '已绑定直系子代理 ' + t.delegateOrigin);
     }
@@ -224,8 +231,20 @@ export class Supervisor {
     if (a.id) {
       const t = this.store.tasks.get(a.id);
       if (!visible(t)) throw Error('当前反重力对话没有这项派单。');
+      if (a.expectedNotice && a.expectedNotice !== t.noticeId) throw Error('这条通知已过期，请检查任务的最新状态。');
+      if (a.review) {
+        if (caller !== t.origin || t.kind !== 'discussion' || t.status !== 'review' || t.delegateOrigin || t.awaitingDelegate)
+          throw Error('讨论完成并交回控制权后，由发起派单的主对话开始审核。');
+        const reviewPrompt = readReviewPrompt();
+        if (t.reviewedRunKey !== t.runKey) {
+          t.reviewedRunKey = t.runKey;
+          this.store.persist(t);
+        }
+        return { ...this.store.view(t, true, a), reviewPrompt };
+      }
       return this.store.view(t, true, a);
     }
+    if (a.review) throw Error('开始审核需要指定讨论任务 ID。');
     const all = [...this.store.tasks.values()].filter(visible)
       .sort((a,b) => Number(terminal.has(a.status)) - Number(terminal.has(b.status)) || b.updated.localeCompare(a.updated));
     const offset = a.offset || 0;
@@ -253,11 +272,12 @@ export class Supervisor {
     if (!t.dependsOn?.length) return '';
     const sources = t.dependsOn.map(id => {
       const upstream = this.store.tasks.get(id);
-      const source = { 节点: taskLabel(upstream), 结论: clip(upstream.result?.summary, 1200),
-        证据: clip(upstream.result?.evidence, 1600), 反重力验收备注: clip(upstream.current, 1000) };
+      const source = { 节点: taskLabel(upstream), 结论: clip(withoutReview(upstream.result?.summary), 1200),
+        证据: clip(withoutReview(upstream.result?.evidence), 1600), 反重力验收备注: clip(withoutReview(upstream.current), 1000) };
+      if (upstream.host) source.执行位置 = executionLocation(upstream);
       if (upstream.kind === 'discussion') {
-        source.分歧与限制 = clip(upstream.result?.disagreement, 1000);
-        if (upstream.handoff?.note) source.子代理交接纪要 = clip(upstream.handoff.note, 1000);
+        source.分歧与限制 = clip(withoutReview(upstream.result?.disagreement), 1000);
+        if (upstream.handoff?.note) source.子代理交接纪要 = clip(withoutReview(upstream.handoff.note), 1000);
       }
       return source;
     });
@@ -280,7 +300,7 @@ export class Supervisor {
       commandIds: new Set(), activeCommands: new Map(), fileChangeIds: new Set() };
     this.runs.set(t.id, run);
     try {
-      let cwd = t.cwd;
+      let cwd = t.host ? t.executionCwd || t.cwd : t.cwd;
       if (t.worktree) {
         try {
           if (!t.worktreePath) {
@@ -294,12 +314,13 @@ export class Supervisor {
         }
       }
       const rpc = new Codex(cwd, packet => this.message(t, run, packet), reason => end({ error: reason }),
-        () => { if (!t.intent) run.idleTimer?.refresh(); });
+        () => { if (!t.intent) run.idleTimer?.refresh(); }, t.host);
       run.rpc = rpc;
       t.pid = rpc.child.pid || null; t.birth = t.pid ? birth(t.pid) : null;
       this.store.persist(t);
       await rpc.init();
       if (t.intent) return;
+      if (t.host) cwd = t.executionCwd = rpc.cwd;
       const discussion = t.kind === 'discussion';
       const model = t.model = discussion ? astra : t.model || sol;
       if (discussion || (model !== terra && t.effort === 'ultra')) t.effort = 'max';
@@ -311,11 +332,20 @@ export class Supervisor {
       const initialPrompt = !t.threadId || (t.recovering && (t.prompt === t.goal || t.runKey === t.initialRunKey));
       const method = t.threadId ? 'thread/resume' : 'thread/start';
       run.resuming = !!t.threadId;
+      run.startingThread = !t.threadId;
       const data = await rpc.request(method, t.threadId ? { ...opts, threadId: t.threadId, excludeTurns: true } : { ...opts, ephemeral: false });
+      run.startingThread = false;
       if (t.threadId && t.threadId !== data.thread.id) throw Error('Codex 返回了不同的会话。原任务已保留。');
       t.threadId = data.thread.id;
+      t.executionCwd = data.thread.cwd || cwd;
       this.store.log(t, 'permission', `${permission} · ${sandbox} · ${approvalPolicy}`);
       this.store.persist(t);
+      if (t.intent) return;
+      if (t.sessionName && !t.namedSession) {
+        await rpc.request('thread/name/set', { threadId: t.threadId, name: t.sessionName });
+        t.namedSession = true;
+        this.store.persist(t);
+      }
       if (t.intent) return;
       const marker = '[codex-relay:' + t.runKey + ']';
       let live;
@@ -327,6 +357,8 @@ export class Supervisor {
         if (prior?.status === 'completed') {
           const text = prior.items.filter(i => i.type === 'agentMessage').at(-1)?.text;
           t.savedOutcome = outcome(text) || stoppedResult('已找到结束的执行轮次，需要反重力核对结果。', text);
+          t.turnPending = false;
+          delete t.retryNote;
           this.store.persist(t); return;
         }
         if (prior?.status === 'inProgress' && data.thread.status?.type === 'active') {
@@ -336,14 +368,20 @@ export class Supervisor {
       if (t.intent) return;
       this.watchTurn(t, run);
       if (!live) {
-        const recovery = t.recovering ? '\n上次应用退出中断了执行。先核对已有改动、进程和测试结果，再继续未完成的步骤。' : '';
+        const recovery = t.recovering ? (t.host ? '\n上次执行连接中断。' : '\n上次应用退出中断了执行。') +
+          '先核对已有改动、进程和测试结果，再继续未完成的步骤。' : '';
         const context = initialPrompt ? this.dependencyContext(t) : '';
+        const retry = t.retryNote ? '\n本次重连补充：\n' + t.retryNote : '';
         this.store.log(t, 'model', model + ' · ' + t.effort);
         // Keep workspace-write's writable roots and network access from the thread configuration.
         const sandboxOverride = sandbox === 'danger-full-access' ? { sandboxPolicy:{ type:'dangerFullAccess' } } : {};
+        if (t.host) {
+          t.turnPending = true;
+          this.store.persist(t);
+        }
         const start = await rpc.request('turn/start', { threadId: t.threadId, model, effort: t.effort,
           approvalPolicy, ...sandboxOverride,
-          input: [{ type: 'text', text: marker + '\n' + t.prompt + context + recovery }], outputSchema: discussion ? discussionSchema : resultSchema });
+          input: [{ type: 'text', text: marker + '\n' + withoutReview(t.prompt) + context + recovery + retry }], outputSchema: discussion ? discussionSchema : resultSchema });
         this.recordTurn(t, run, start.turn.id);
       } else {
         for (const item of live.items || []) {
@@ -351,6 +389,7 @@ export class Supervisor {
             this.message(t, run, { method: 'item/started', params: { turnId: live.id, item } });
         }
       }
+      delete t.retryNote;
       t.recovering = false;
       if (!t.intent) { t.status = 'running'; if (t.current === '正在连接 Codex' || t.current === '核对退出前的执行记录') t.current = 'Codex 正在执行'; }
       this.store.persist(t);
@@ -361,7 +400,11 @@ export class Supervisor {
         this.store.persist(t);
       }
     } catch (e) {
-      if (!t.intent && !t.savedOutcome) t.savedOutcome = stoppedResult('Codex 需要反重力处理。', e.message, '检查错误后继续原任务。');
+      if (!t.intent && !t.savedOutcome) {
+        if (t.host && !t.turnPending) t.lease = false;
+        t.savedOutcome = stoppedResult(t.host ? t.host + ' 上的执行需要处理。' : 'Codex 需要反重力处理。', e.message,
+          '检查错误后继续原任务。');
+      }
     } finally {
       clearWatchdogs(run);
       if (run.rpc) await run.rpc.close();
@@ -412,6 +455,11 @@ export class Supervisor {
 
   message(t, run, { method, id, params: p = {} }) {
     if (p.threadId && t.threadId && p.threadId !== t.threadId) return;
+    if (method === 'thread/started' && run.startingThread && !t.threadId && p.thread?.id) {
+      t.threadId = p.thread.id;
+      this.store.persist(t);
+      return;
+    }
     if (id != null) {
       // Native input/approval requests transfer ownership without granting new privileges.
       const detail = [p.reason, p.command, p.message, p.questions?.map(q =>
@@ -442,6 +490,7 @@ export class Supervisor {
       if (t.turnId && p.turn.id !== t.turnId) return;
       this.recordTurn(t, run, p.turn.id);
       run.finished = true;
+      t.turnPending = false;
       clearWatchdogs(run);
       if (!t.intent) {
         const text = p.turn.items?.filter(i => i.type === 'agentMessage').at(-1)?.text || run.final;
@@ -604,7 +653,7 @@ export class Supervisor {
   acceptWorktree(t, strategy) {
     if (strategy !== 'skip') {
       try {
-        const writers = this.store.writeOwners().filter(other => (active.has(other.status) || other.status === 'host') &&
+        const writers = this.store.writeOwners().filter(other => !other.host && (active.has(other.status) || other.status === 'host') &&
           (inside(t.repoRoot, other.cwd) || inside(other.cwd, t.repoRoot)));
         if (writers.length) {
           throw Object.assign(Error('主工作区有共享写任务正在执行或由反重力接手，请等写入停止后重新验收。'), { mergeStatus: 'blocked' });
@@ -660,6 +709,11 @@ export class Supervisor {
     if (a.action !== 'claim' && !main && t.delegateOrigin !== caller) throw Error('当前反重力对话没有这项派单。');
     if ((a.action === 'claim' || a.action === 'handover') && !discussion) throw Error('只有讨论任务支持认领和交接。');
     if (!main && !['claim', 'handover', 'resume'].includes(a.action)) throw Error('此操作仅限主对话。');
+    if (a.delegate !== undefined && (a.delegate !== 'subagent' || !main || !discussion || a.action !== 'resume'))
+      throw Error('delegate: subagent 仅用于主对话重新委托讨论续跑。');
+    if (main && t.reviewRequired && t.status === 'review' && ['accept', 'resume'].includes(a.action) && t.reviewedRunKey !== t.runKey)
+      throw Error('请先用 relay_inspect(id, review: true) 开始本轮主对话审核。');
+    if (a.note !== undefined) a = { ...a, note: withoutReview(a.note) };
     if (a.action !== 'resume' && (a.permission !== undefined || a.sandbox !== undefined || a.approvalPolicy !== undefined))
       throw Error('会话权限参数仅用于 resume。');
     if (a.action !== 'resume' && timeoutKeys.some(key => a[key] !== undefined)) throw Error('超时参数仅用于 resume。');
@@ -679,8 +733,8 @@ export class Supervisor {
       t.delegateOrigin = caller; t.awaitingDelegate = false;
       const note = a.note?.trim();
       if (note) {
-        t.initialRunKey = t.runKey;
-        t.prompt = t.goal + '\n\n反重力子代理认领时补充的材料\n' + note;
+        if (!t.threadId) t.initialRunKey = t.runKey;
+        t.prompt += '\n\n反重力子代理认领时补充的材料\n' + note;
       }
       this.store.log(t, 'delegate', '直系子代理已认领讨论 ' + caller);
       this.store.persist(t, false, note ? { key:t.runKey+'/question', speaker:'反重力', actor:'main', text:t.prompt, amend:true } : null);
@@ -692,7 +746,7 @@ export class Supervisor {
       const note = a.note?.trim();
       if (note) t.handoff = { note, by: caller, at: now() };
       this.store.log(t, 'handover', main ? '主对话已收回讨论控制权' : '子代理已交还讨论控制权');
-      this.store.persist(t);
+      this.store.persist(t, !main && ['review', 'blocked'].includes(t.status));
       if (t.status === 'queued') this.schedule();
     } else if (a.action === 'steer') {
       if (t.status !== 'running' || !run || !a.note?.trim()) throw Error('补充指令需要运行中的 Codex 和指令内容。');
@@ -714,13 +768,15 @@ export class Supervisor {
       if (cascade) this.cancelQueuedDownstreams(t);
       this.schedule();
     } else if (a.action === 'resume') {
-      if (!['host', 'blocked', 'waiting_user', 'review'].includes(t.status) || !a.note?.trim()) throw Error('交还任务需要待处理的任务和具体的新线索或用户答复。');
+      const reopening = t.status === 'done';
+      if (!(['host', 'blocked', 'waiting_user', 'review'].includes(t.status) || reopening && t.threadId) || !a.note?.trim())
+        throw Error('继续任务需要原任务和具体的新线索或用户答复。');
       const access = taskPermission(a, t.mode, discussion, t);
       const timeouts = timeoutOptions(a, t.timeouts);
       if (discussion) {
         if (a.difficulty !== undefined || (a.model !== undefined && a.model !== astra) ||
             (a.effort !== undefined && a.effort !== 'max')) throw Error('讨论固定使用 Astra/max，且不接受编码难度。');
-        if (main) { t.delegateOrigin = null; t.awaitingDelegate = false; }
+        if (main) { t.delegateOrigin = null; t.awaitingDelegate = a.delegate === 'subagent'; }
       } else {
         const profile = codingProfile(a.difficulty, a.effort, t, a.model);
         if (!t.modelUsage && (t.turns || t.durationMs)) this.store.modelBucket(t);
@@ -731,9 +787,21 @@ export class Supervisor {
       t.initialApprovalPolicy ??= legacyAccess.approvalPolicy;
       Object.assign(t, access);
       t.timeouts = timeouts;
-      t.prompt = discussion ? `反重力${main ? '主对话' : '子代理'}对上一轮的追问或新证据：\n` + a.note
-        : '反重力已处理上一阶段。原目标：' + t.goal + '\n继续指令：' + a.note;
-      t.runKey = randomUUID(); t.turnId = null; t.intent = null; t.recovering = false; t.status = 'queued';
+      if (reopening && t.worktree) {
+        t.mergeStatus = null; t.mergeError = null; t.conflicts = [];
+        // An accepted worktree can be recreated at the same location from the current HEAD.
+        if (t.worktreeCleanedAt) {
+          t.worktreePath = null; t.worktreeCleanedAt = null; t.worktreeCleanupError = null;
+        }
+      }
+      const reconciling = !!(t.host && t.turnPending);
+      if (reconciling) t.retryNote = a.note;
+      else {
+        t.prompt = discussion ? `反重力${main ? '主对话' : '子代理'}对上一轮的追问或新证据：\n` + a.note
+          : '反重力已处理上一阶段。原目标：' + t.goal + '\n继续指令：' + a.note;
+        t.runKey = randomUUID(); t.turnId = null;
+      }
+      t.intent = null; t.recovering = reconciling; t.status = 'queued';
       t.result = null; t.noticeId = null; t.delivery = null; t.deliveryError = '';
       this.store.log(t, 'host', a.note);
       this.store.persist(t, false, discussion ? { key:t.runKey+'/question', speaker:'反重力', actor:main ? 'main' : 'subagent', text:a.note } : null);

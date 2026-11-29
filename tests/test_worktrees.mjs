@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -78,6 +78,43 @@ test('accept preserves ignored files in the destination and leaves HEAD alone fo
   assert.equal(git(repo, 'rev-parse', 'HEAD'), before);
   assert.equal(changed.changedFiles[0].path, 'ignored.txt');
   assert.equal(git(changed.worktreePath, 'show', ':ignored.txt'), 'add by task');
+});
+
+test('accept protects a case-insensitive Mac checkout from colliding paths', t => {
+  const { checkout, repo } = fixture(t);
+  const guardApplies = process.platform === 'darwin' && existsSync(join(repo, 'OLD.txt'));
+  // Keep the original Unicode spellings in the Git trees.
+  git(repo, 'config', 'core.precomposeUnicode', 'false');
+  const record = checkout();
+  mkdirSync(join(repo, 'logs'));
+  mkdirSync(join(record.worktreePath, 'Logs'));
+  const names = [['notes.txt', 'Notes.txt'], ['logs/main.txt', 'Logs/task.txt']];
+  if (guardApplies) names.push(['Straße.txt', 'STRASSE.txt'], ['café.txt', 'cafe\u0301.txt']);
+  for (const [main, task] of names) {
+    writeFileSync(join(repo, main), 'main\n');
+    writeFileSync(join(record.worktreePath, task), 'task\n');
+  }
+  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'destination changes');
+  const head = git(repo, 'rev-parse', 'HEAD');
+
+  if (guardApplies) {
+    const conflicts = ['notes.txt', 'Notes.txt', 'logs', 'Logs', 'Straße.txt', 'STRASSE.txt', 'café.txt', 'cafe\u0301.txt'];
+    assert.throws(() => mergeWorktree(record), error => {
+      assert.equal(error.mergeStatus, 'conflict');
+      assert.deepEqual(error.conflicts.sort(), conflicts.sort());
+      return true;
+    });
+    assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
+  } else {
+    mergeWorktree(record);
+    assert.notEqual(git(repo, 'rev-parse', 'HEAD'), head);
+    for (const [, task] of names) assert.equal(readFileSync(join(repo, task), 'utf8'), 'task\n');
+  }
+  assert.equal(git(repo, 'status', '--porcelain'), '');
+  for (const [main, task] of names) {
+    assert.equal(readFileSync(join(repo, main), 'utf8'), 'main\n');
+    assert.equal(readFileSync(join(record.worktreePath, task), 'utf8'), 'task\n');
+  }
 });
 
 test('prune cleans expired retained worktrees and tolerates an already removed checkout', t => {

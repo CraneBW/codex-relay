@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { clip } from './store.mjs';
+import { executionLocation } from './execution.mjs';
 
 const exec = promisify(execFile);
 const targetOf = task => task.delegateOrigin || task.origin;
@@ -72,9 +73,12 @@ export class Notices {
       '请子代理核对并用 resume 继续，或调用 handover 交还主对话。'
       : notice.status !== 'review' ? speaker + ' 遇到阻塞，请接手。'
       : task.kind === 'discussion' ? 'Astra Max 已回应，请主对话核对、追问或独立定论。' : 'Codex 已交付，请验收。';
+    const review = !delegated && notice.status === 'review' && task.kind === 'discussion';
+    const inspect = review ? '调用 relay_inspect，传入任务 id、review: true 和 expectedNotice，开始主对话审核。'
+      : '调用 relay_inspect 读取任务与证据。';
     const text = 'Codex 调度台 · ' + subject +
       '\n任务 ' + task.id + '\n事件 ' + notice.id +
-      '\n调用 relay_inspect 读取任务与证据。如果事件已处理，直接结束本次通知。';
+      (task.host ? '\n执行位置 ' + executionLocation(task) : '') + '\n' + inspect + '如果事件已处理，直接结束本次通知。';
     let failure;
     try {
       const helper = process.env.CODEX_RELAY_AGENTAPI || 'agentapi';

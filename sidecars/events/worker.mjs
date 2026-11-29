@@ -37,7 +37,8 @@ const server = net.createServer(socket => {
     socket.off('data', receive);
     let response;
     try {
-      const { method, args = {} } = JSON.parse(input.trim());
+      const { method: wireMethod, args = {} } = JSON.parse(input.trim());
+      const method = typeof wireMethod === 'string' && wireMethod.startsWith('v2/') ? wireMethod.slice(3) : wireMethod;
       let result;
       if (supervisor.closing) throw Error('反重力正在关闭，进度已保存。');
       if (method === 'dispatch') result = await supervisor.dispatch(args);

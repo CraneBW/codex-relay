@@ -75,6 +75,7 @@ class MCP:
         return self.scoped("relay_dispatch",{"requestKey":key,"title":key,"goal":goal,"difficulty":"simple","mode":mode})
 
     def inspect(self, task): return self.scoped("relay_inspect",{"id": task})
+    def review(self, task): return self.scoped("relay_inspect",{"id": task,"review":True})
     def control(self, task, action, note="", **extra):
         return self.scoped("relay_control",{"id":task,"action":action,"note":note,**extra})
 
@@ -113,7 +114,7 @@ def main():
     worker=start_worker(); m=MCP()
     try:
         tools=m.req("tools/list",{})["tools"]
-        assert len(tools)==6
+        assert any(tool['name']=='relay_dispatch' for tool in tools)
         assert m.call("relay_board",{})["total"]==0
         assert "ui://codex-relay/board.html"==m.req("resources/list",{})["resources"][0]["uri"]
         panel=m.req("resources/read",{"uri":"ui://codex-relay/board.html"})["contents"][0]

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readSync, rmSync, statSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import { maxDiffSize, storeDiff } from './diffs.mjs';
 import { inside, realWorkspacePath } from './paths.mjs';
@@ -136,6 +136,26 @@ function mergeError(status, message, conflicts = []) {
   return Object.assign(Error(message), { mergeStatus: status, conflicts });
 }
 
+function checkDestinationPaths(cwd, tree) {
+  if (process.platform !== 'darwin') return;
+  const marker = lstatSync(join(cwd, '.git'), { throwIfNoEntry: false });
+  const alias = lstatSync(join(cwd, '.GIT'), { throwIfNoEntry: false });
+  if (!marker || !alias || marker.dev !== alias.dev || marker.ino !== alias.ino) return;
+
+  // Include directories: distinct Git subtrees can also collapse to one path on disk.
+  const paths = gitText(cwd, ['ls-tree', '-r', '-t', '--name-only', '-z', tree]).split('\0').filter(Boolean);
+  const seen = new Map(), conflicts = new Set();
+  for (const path of paths) {
+    // Normalize composed spellings and fold case variants such as ß/SS while keeping dotless i distinct.
+    const key = path.normalize('NFD').toLowerCase().replace(/[^\u0131]+/gu, part => part.toUpperCase()).normalize('NFD');
+    const existing = seen.get(key);
+    if (existing === undefined) seen.set(key, path);
+    else { conflicts.add(existing); conflicts.add(path); }
+  }
+  if (conflicts.size)
+    throw mergeError('conflict', '合并结果包含在主工作区重叠的文件或目录名称。请调整名称后重新验收。', [...conflicts]);
+}
+
 export function mergeWorktree(task) {
   const cwd = task.repoRoot;
   const dirty = gitText(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'])
@@ -158,6 +178,7 @@ export function mergeWorktree(task) {
     throw mergeError('conflict', 'Worktree 合并冲突，请由反重力处理冲突文件后重新验收，或已在主工作区手工合入后用 skip 验收。', conflicts);
   }
   if (mergedTree === headTree) return;
+  checkDestinationPaths(cwd, mergedTree);
   const changes = gitText(cwd, ['diff', '--name-only', '--no-renames', '-z', headTree, mergedTree]).split('\0').filter(Boolean);
   const overlaps = dirty.filter(path => changes.some(change => inside(path, change) || inside(change, path)));
   if (overlaps.length)

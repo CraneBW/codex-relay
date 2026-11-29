@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { tail } from './store.mjs';
 import { version } from './version.mjs';
+import { sshCommand, sshCwdPrefix } from './execution.mjs';
 
 export const resultSchema = {
   type: 'object', additionalProperties: false,
@@ -29,26 +30,35 @@ Use the existing thread and workspace. For a recoverable error with a concrete n
 Only report blocked when you need the supervisor to intervene. Give the failing observation, failed attempts,
 and the precise next decision. Report done only after checking the user's requested outcome.
 Report your final result using the supplied JSON schema. Keep the summary, evidence and next step concise and in Chinese.
+Include the absolute paths to any deliverables in evidence. Large files stay in the execution workspace.
 Only the delegated scope is authorized. Keep commands bound to this run and avoid detached/background processes.
 When recovering an interrupted run, inspect existing files, processes and test output before repeating a step.`;
 
 export class Codex {
-  constructor(cwd, onMessage, onExit, onActivity) {
+  constructor(cwd, onMessage, onExit, onActivity, host = null) {
     this.id = 0;
     this.pending = new Map();
     this.stderr = '';
-    const codex = process.env.CODEX_RELAY_CODEX || 'codex';
-    const args = ['app-server', '--listen', 'stdio://'];
+    this.host = host;
+    const command = host ? sshCommand(host, cwd) : {
+      file: process.env.CODEX_RELAY_CODEX || 'codex', args: ['app-server', '--listen', 'stdio://'],
+    };
     // Linux clears the worker's pipes on exit. The parent-death signal also covers an active CLI
     // that has not yet returned to reading stdin when Antigravity or the worker is killed.
     const guard = process.platform === 'linux' && existsSync('/usr/bin/setpriv');
-    this.child = spawn(guard ? '/usr/bin/setpriv' : codex, guard ? ['--pdeathsig', 'TERM', '--', codex, ...args] : args, {
-      cwd, stdio: ['pipe', 'pipe', 'pipe'], detached: true,
+    this.child = spawn(guard ? '/usr/bin/setpriv' : command.file,
+      guard ? ['--pdeathsig', 'TERM', '--', command.file, ...command.args] : command.args, {
+      cwd: host ? undefined : cwd, stdio: ['pipe', 'pipe', 'pipe'], detached: true,
     });
     this.child.stderr.on('data', data => { this.stderr = tail(this.stderr + data); });
     this.child.stdin.on('error', () => {});
     this.lines = createInterface({ input: this.child.stdout });
     this.lines.on('line', line => {
+      if (host && !this.cwd && line.startsWith(sshCwdPrefix)) {
+        const path = Buffer.from(line.slice(sshCwdPrefix.length), 'base64').toString('utf8').replace(/\n$/, '');
+        if (path.startsWith('/')) this.cwd = path;
+        return;
+      }
       let packet;
       try { packet = JSON.parse(line); } catch { return; }
       onActivity?.();
@@ -56,7 +66,7 @@ export class Codex {
       if (!packet.method && pending) {
         clearTimeout(pending.timer);
         this.pending.delete(packet.id);
-        if (packet.error) pending.reject(new Error(packet.error.message));
+        if (packet.error) pending.reject(this.error(pending.method, packet.error.message));
         else pending.resolve(packet.result);
       } else if (packet.method) {
         onMessage(packet);
@@ -66,16 +76,21 @@ export class Codex {
     const finish = reason => {
       if (this.dead) return;
       this.dead = true;
+      this.exitReason = reason;
       for (const request of this.pending.values()) {
         clearTimeout(request.timer);
-        request.reject(new Error(reason));
+        request.reject(this.error(request.method, reason));
       }
       this.pending.clear();
       this.finish();
-      onExit(reason);
+      onExit(this.error('连接', reason).message);
     };
     this.child.once('error', e => finish(e.message));
-    this.child.once('exit', (code, signal) => finish(this.stderr.trim() || 'Codex 退出 ' + (signal || code)));
+    this.child.once('close', (code, signal) => finish(this.stderr.trim() || (host ? 'SSH 退出 ' : 'Codex 退出 ') + (signal || code)));
+  }
+
+  error(step, message) {
+    return new Error(this.host ? `SSH ${this.host} · ${step} · ${message}` : message);
   }
 
   send(packet) {
@@ -83,14 +98,14 @@ export class Codex {
   }
 
   request(method, params) {
-    if (this.dead) return Promise.reject(new Error('Codex 进程已退出。'));
+    if (this.dead) return Promise.reject(this.error(method, this.exitReason || 'Codex 进程已退出。'));
     const id = ++this.id;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error('Codex 接口超时 ' + method));
-      }, 90000);
-      this.pending.set(id, { resolve, reject, timer });
+        reject(this.error(method, 'Codex 接口超时 ' + method));
+      }, this.host && method === 'initialize' ? 20000 : 90000);
+      this.pending.set(id, { resolve, reject, timer, method });
       this.send({ id, method, params });
     });
   }
@@ -98,6 +113,7 @@ export class Codex {
   async init() {
     await this.request('initialize', { clientInfo: { name: 'antigravity_codex_relay', version },
       capabilities: { experimentalApi: true } });
+    if (this.host && !this.cwd) throw this.error('工作目录', '目标机没有返回实际工作目录。');
     this.send({ method: 'initialized' });
   }
 

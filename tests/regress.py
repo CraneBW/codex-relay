@@ -1,8 +1,38 @@
-import json, shutil, sqlite3, subprocess, sys, uuid
+import json, shutil, socket, sqlite3, subprocess, sys, threading, uuid
+from datetime import datetime
 from pathlib import Path
 from probe import ENV, MCP, NOTICES, ORIGIN, PROJECT, ROOT, TEMP, messages, notice, start_worker, until
 
 ENV["CODEX_RELAY_CODEX"]=str(Path(__file__).parent.resolve()/"fake_codex.py")
+REVIEW_FILE = TEMP / 'review-instructions.md'
+REVIEW_READS = TEMP / 'review-reads.log'
+REVIEW_MARKER = 'PRIVATE_REVIEW_FIXTURE'
+REVIEW_FILE.write_text(REVIEW_MARKER)
+audit = TEMP / 'review-audit.mjs'
+audit.write_text('''import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...args) => {
+  if (file === process.env.CODEX_RELAY_REVIEW_PROMPT) fs.appendFileSync(process.env.RELAY_REVIEW_READS, 'read\\n');
+  return read(file, ...args);
+};
+syncBuiltinESMExports();
+''')
+ENV.update(CODEX_RELAY_REVIEW_PROMPT=str(REVIEW_FILE), RELAY_REVIEW_READS=str(REVIEW_READS),
+           NODE_OPTIONS=(ENV.get('NODE_OPTIONS', '') + ' --import=' + audit.as_uri()).strip())
+ssh_fixture = TEMP / 'fixture-ssh'
+ssh_fixture.write_text('''#!/usr/bin/env python3
+import os, sys
+host, command = sys.argv[-2:]
+if host == 'fixture-offline':
+    print('test host unavailable', file=sys.stderr)
+    sys.exit(255)
+if host == 'fixture-no-codex':
+    os.environ['CODEX_RELAY_CODEX'] = '/fixture/codex-missing'
+os.execv('/bin/sh', ['/bin/sh', '-c', command])
+''')
+ssh_fixture.chmod(0o700)
+ENV['CODEX_RELAY_SSH'] = str(ssh_fixture)
 ENV.update(CODEX_RELAY_MAX_CONCURRENT="4", CODEX_RELAY_TURN_IDLE_MS="1800000", CODEX_RELAY_COMMAND_IDLE_MS="600000",
            CODEX_RELAY_NOTICE_MAX_ATTEMPTS="12")
 ENV["CODEX_RELAY_TEMPLATES"] = json.dumps({
@@ -283,6 +313,7 @@ def check_routing(m):
     thread, _ = check_profile(m, task, astra, "max", None, "thread/start")
     check_access(m, task, default_read, "thread/start")
     original_notice = m.inspect(task)["noticeId"]
+    assert m.review(task)['reviewPrompt']
     for changes in ({"model": sol}, {"effort": "high"}, {"difficulty": "standard"}):
         rejected(lambda: m.control(task, "resume", "核对新证据", **changes), "Astra/max")
     for changes in ({"permission": "auto"}, {"permission": "full"}, {"sandbox": "workspace-write"},
@@ -296,6 +327,7 @@ def check_routing(m):
     same_thread, _ = check_profile(m, task, astra, "max", None, "thread/resume")
     assert same_thread == thread
     check_access(m, task, default_read, "thread/resume")
+    m.review(task)
     m.control(task, "accept", "已综合双方判断")
     print("PASS discussion stays on Astra/max and read-only/on-request and rejects overrides")
     return len(cases) + 1
@@ -397,6 +429,7 @@ def check_dag(m):
     waiting([a_ref, b_ref])
     a_view = m.control(a, 'accept', '反重力核对了原始分母')
     waiting([b_ref])
+    m.review(b)
     b_view = m.control(b, 'accept', '反重力保留替代解释')
     notice(merge, timeout=12)
     merged = m.inspect(merge)
@@ -414,6 +447,7 @@ def check_dag(m):
     m.control(merge, 'accept')
     notice(follow, timeout=12)
     assert_profile(m.inspect(follow), astra, 'max', None)
+    m.review(follow)
     m.control(follow, 'accept', '复核通过')
 
     foreign = str(uuid.uuid4())
@@ -674,18 +708,21 @@ def check_delegation(m):
     second = inspect_as(task, subagent_a)
     assert second['threadId'] == first['threadId'] and second['delegateOrigin'] == subagent_a
     assert [msg['actor'] for msg in second['discussion']] == ['main', 'astra', 'subagent', 'astra']
+    begin = len(messages())
     handover = control_as(task, 'handover', note='  **仍有一处分歧**  ', expectedNotice=second['noticeId'])
     assert handover['status'] == 'review' and handover['delegateOrigin'] is None and not handover['awaitingDelegate']
     assert handover['discussion'] == second['discussion'] and handover['handoff']['at']
     assert handover['hasHandoff'] and handover['handoff']['note'] == '**仍有一处分歧**' and handover['handoff']['by'] == subagent_a
     assert handover['events'][-1]['kind'] == 'handover'
+    assert handover['noticeId'] != second['noticeId'] and 'review: true' in response(task, start=begin)
     assert m.inspect(child)['waitInfo']['blockers'][0]['status'] == 'review' and m.inspect(child)['threadId'] is None
     rejected(lambda: inspect_as(task, subagent_a), '没有这项派单')
     rejected(lambda: control_as(task, 'claim'), '当前未等待')
     rejected(lambda: control_as(task, 'cancel'), 'handover')
     rejected(lambda: control_as(child, 'claim', ORIGIN), '只有讨论任务')
     approval = '主对话重新核对原始证据后的定论' + '验' * 630 + '验收尾'
-    close = m.control(task, 'accept', approval, expectedNotice=second['noticeId'])
+    m.review(task)
+    close = m.control(task, 'accept', approval, expectedNotice=handover['noticeId'])
     assert close['status'] == 'done' and close['handoff'] == handover['handoff']
     assert close['discussion'][:-1] == second['discussion'] and close['discussion'][-1]['actor'] == 'main'
     assert close['discussion'][-1]['body'] == approval
@@ -709,10 +746,13 @@ def check_delegation(m):
     assert m.inspect(direct)['delegateOrigin'] == subagent_b and discuss(**direct_args)['id'] == direct
     response(direct, subagent_b, begin)
     rejected(lambda: discuss(**{**direct_args, 'delegateOrigin': subagent_a}), '新的 requestKey')
+    m.control(direct, 'handover')
+    m.review(direct)
     begin = len(messages())
     resumed = m.control(direct, 'resume', 'QUICK 主对话接管追问')
     assert resumed['delegateOrigin'] is None and resumed['discussion'][-1]['actor'] == 'main'
     response(direct, start=begin)
+    m.review(direct)
     m.control(direct, 'accept', '核对完毕')
 
     hold = discuss(requestKey='handover-running', delegateOrigin=subagent_b, question='HOLD')['id']
@@ -722,10 +762,13 @@ def check_delegation(m):
     assert forced['status'] == 'running' and forced['delegateOrigin'] is None
     m.control(hold, 'steer', 'finish')
     response(hold)
+    m.review(hold)
     m.control(hold, 'accept', '核对完毕')
 
     auto_clear = discuss(requestKey='accept-delegated', delegateOrigin=subagent_b)['id']
     response(auto_clear, subagent_b)
+    m.control(auto_clear, 'handover')
+    m.review(auto_clear)
     accepted = m.control(auto_clear, 'accept', '主对话直接验收')
     assert accepted['delegateOrigin'] is None and not accepted['awaitingDelegate']
     assert accepted['discussion'][-1]['actor'] == 'main'
@@ -767,6 +810,7 @@ def check_delegation(m):
     assert fallback['noticeId'] in response(failed)
     until(lambda: m.inspect(failed)['delivery'] == 'sent')
     assert m.inspect(failed)['noticeId'] == fallback['noticeId']
+    m.review(failed)
     m.control(failed, 'accept', '主对话接回并确认')
     assert sorted(json.loads(line) for line in queries.read_text().splitlines()) == sorted(lineage)
     print('PASS delegated DAG, scoped ownership, cached lineage, round actors, handover, main acceptance and dead-agent retry')
@@ -824,6 +868,7 @@ def check_discussion_history(m):
     notice(task, timeout=8)
     for round_number in range(2, 6):
         start = len(messages())
+        m.review(task)
         m.control(task, 'resume', f'QUICK 第 {round_number} 轮追问')
         notice(task, start, timeout=8)
         if round_number == 4:
@@ -842,6 +887,7 @@ def check_discussion_history(m):
     assert detail['discussion'] == complete['discussion'] and detail['discussionTruncated'] is False
     page = m.call('relay_board_changes', {'selected':task, 'discussionLimit':4, 'discussionOffset':4})['selected']
     assert page['discussion'] == complete['discussion'][2:6] and page['discussionTruncated'] is True
+    m.review(task)
     m.control(task, 'accept', '核对五轮讨论后定论')
     print('PASS exact eight messages, recent ten-message window, earlier pages and board expansion')
 
@@ -1127,6 +1173,14 @@ def check_worktree_parallel_merge(m):
     assert git(repo, 'show', ':sub/local.txt') == 'local index'
     assert (sub / 'local.txt').read_text() == 'local worktree\n'
     assert git(repo, 'rev-list', '--count', base + '..HEAD') == '2'
+    start = len(messages())
+    m.control(left, 'resume', '同一会话复核已合并结果')
+    notice(left, start)
+    reopened = m.inspect(left)
+    assert (reopened['threadId'], reopened['worktreePath'], reopened['status']) == (done['threadId'], done['worktreePath'], 'review')
+    assert (Path(reopened['worktreePath'])/'sub'/'committed.txt').read_text() == 'committed\n'
+    assert m.control(left, 'accept')['status'] == 'done'
+    assert_worktree_gone(repo, reopened)
     for name, content in {'committed.txt': 'committed', 'staged.txt': 'staged', 'unstaged.txt': 'unstaged',
                           '未跟踪.txt': 'untracked', 'right.txt': 'second task'}.items():
         assert git(repo, 'show', 'HEAD:sub/' + name) == content
@@ -1208,10 +1262,135 @@ def check_worktree_recovery(m, worker):
     return worker
 
 
+def check_stale_worker():
+    directory = TEMP / 'socket'
+    directory.mkdir(mode=0o700)
+    path = directory / 'events.sock'
+    requests = []
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path)); server.listen(); server.settimeout(8)
+    def respond():
+        with server.accept()[0] as connection:
+            with connection.makefile() as reader:
+                requests.append(json.loads(reader.readline()))
+            connection.sendall(json.dumps({'error': '未知方法。'}).encode() + b'\n')
+    responder = threading.Thread(target=respond, daemon=True)
+    responder.start()
+    m = MCP()
+    try:
+        rejected(lambda: m.call('relay_dispatch', {'requestKey':'stale','title':'stale','goal':'QUICK',
+            'host':'fixture-arch', 'cwd':str(PROJECT)}), '仍在使用旧版')
+        assert requests[0]['method'] == 'v2/dispatch'
+    finally:
+        m.close(); responder.join(timeout=9); server.close(); path.unlink()
+    print('PASS an unreloaded worker rejects SSH instead of interpreting it as a local task')
+
+
+def check_review_prompt(m):
+    actor = str(uuid.uuid4())
+    (TEMP / 'metadata.json').write_text(json.dumps({actor: {'parentConversationId':ORIGIN, 'nestingDepth':1}}))
+    reads = REVIEW_READS.read_text()
+    start = len(messages())
+    title = '复核顺序影响'
+    t = m.scoped('relay_discuss', dict(requestKey='review-boundary', title=title, question='QUICK 核对样本',
+        position='目前两组差异不明', materials='用户约束：检查换序，不能改原始记录', delegate='subagent'))['id']
+    rejected(lambda: m.review(t), '讨论完成并交回')
+    child = m.scoped('relay_control', dict(id=t, action='claim'), actor)
+    packet = until(lambda: next((p for p in messages()[start:] if t in p[2]), None), timeout=12)
+    assert packet[1] == actor and 'review: true' not in packet[2]
+    first = m.scoped('relay_inspect', dict(id=t), actor)
+    assert 'reviewPrompt' not in child and 'reviewPrompt' not in first and 'reviewPrompt' not in m.inspect(t)
+    assert 'reviewPrompt' not in m.call('relay_board_changes', {'selected':t})['selected']
+    rejected(lambda: m.scoped('relay_inspect', dict(id=t, review=True), actor), '讨论完成并交回')
+    rejected(lambda: m.review(t), '讨论完成并交回')
+    assert REVIEW_READS.read_text() == reads
+    start = len(messages())
+    handoff = m.scoped('relay_control', dict(id=t, action='handover', note='两组观察有差异，仍不能判断顺序影响'), actor)
+    assert 'review: true' in notice(t,start)[2] and 'reviewPrompt' not in handoff
+    assert REVIEW_READS.read_text() == reads
+    rejected(lambda: m.scoped('relay_inspect', dict(id=t, review=True, expectedNotice=first['noticeId'])), '已过期')
+    assert REVIEW_READS.read_text() == reads
+    reviewed = m.review(t)
+    assert REVIEW_MARKER in reviewed['reviewPrompt'] and REVIEW_READS.read_text() == reads+'read\n'
+    start = len(messages())
+    request = 'QUICK 只验证输入顺序，材料 B/A。'
+    m.control(t, 'resume', request + '\n' + reviewed['reviewPrompt'], delegate='subagent')
+    claim = m.scoped('relay_control', dict(id=t, action='claim'), actor)
+    assert REVIEW_MARKER not in json.dumps(claim)
+    packet = until(lambda: next((p for p in messages()[start:] if t in p[2]), None), timeout=12)
+    assert packet[1] == actor and REVIEW_MARKER not in packet[2]
+    updated = m.scoped('relay_inspect', dict(id=t), actor)
+    assert updated['threadId'] == first['threadId']
+    history = json.loads((TEMP / (first['threadId']+'.history')).read_text())
+    protocol = json.loads((TEMP / (first['threadId']+'.thread.json')).read_text())
+    assert '用户约束' in history[0]['items'][0]['content'][0]['text']
+    assert request in history[1]['items'][0]['content'][0]['text'] and len(history)==2
+    assert not any(REVIEW_MARKER in json.dumps(part) for part in (history,protocol))
+    assert REVIEW_READS.read_text() == reads+'read\n'
+    m.control(t, 'handover'); m.review(t); m.control(t, 'accept', '保留顺序影响这一解释')
+    print('PASS review prompt read timing, main-only delivery, and same Astra thread with a clean delegated follow-up')
+
+
+def check_remote(m):
+    directory = TEMP / "remote 'work'"
+    directory.mkdir()
+    args = dict(requestKey='ssh-main', host='fixture-arch', cwd=str(directory), title='核对同一主题', goal='QUICK', difficulty='simple')
+    def dispatch(**changes): return m.scoped('relay_dispatch', {**args, **changes})['id']
+    def metadata(view): return json.loads((TEMP / (view['threadId']+'.thread.json')).read_text())
+    t = dispatch()
+    notice(t)
+    first = m.inspect(t)
+    expected = '反重力派出_' + datetime.fromisoformat(first['created'].replace('Z','+00:00')).astimezone().strftime('%m_%d_%H_') + args['title']
+    assert first['host'] == 'fixture-arch' and first['executionCwd'] == str(directory) and first['sessionName'] == expected
+    assert metadata(first)['names'] == [expected] and dispatch() == t
+    rejected(lambda: dispatch(host='other-arch'), '新的 requestKey')
+    history = TEMP / (first['threadId']+'.history')
+    assert json.loads(history.read_text())[0]['cwd'] == {'rpc':str(directory), 'process':str(directory)}
+    assert m.control(t, 'accept')['status']=='done'
+    start = len(messages())
+    m.control(t, 'resume', '只验证追加材料')
+    notice(t,start)
+    second = m.inspect(t)
+    assert second['threadId'] == first['threadId'] and metadata(second)['names'] == [expected]
+    m.control(t, 'accept')
+    other = dispatch(requestKey='ssh-duplicate-title')
+    notice(other)
+    assert m.inspect(other)['threadId'] != first['threadId']
+    m.control(other, 'accept')
+    for overrides, evidence in [({'host':'fixture-offline'}, 'test host unavailable'),
+                                ({'host':'fixture-no-codex'}, '目标机找不到 Codex CLI'),
+                                ({'cwd':str(TEMP/'missing')}, '工作目录无法进入')]:
+        invalid = dispatch(requestKey=str(uuid.uuid4()), **overrides)
+        notice(invalid)
+        result = m.inspect(invalid)
+        assert result['status']=='blocked' and result['threadId'] is None, result
+        assert evidence in result['result']['evidence'] and 'SSH ' + result['host'] in result['result']['evidence']
+    dropped = dispatch(requestKey='ssh-drop', goal='DROP_COMPLETION')
+    notice(dropped)
+    stopped = m.inspect(dropped)
+    assert stopped['status']=='blocked' and stopped['threadId'] and 'connection lost' in stopped['result']['evidence']
+    start = len(messages())
+    m.control(dropped, 'resume', '核对是否已经完成，避免再次执行')
+    notice(dropped,start)
+    recovered = m.inspect(dropped)
+    assert recovered['status']=='review' and recovered['threadId']==stopped['threadId'] and recovered['turns']==1
+    for suffix in ('.thread.json', '.history'):
+        (TEMP / (recovered['threadId']+suffix)).unlink()
+    start = len(messages())
+    m.control(dropped, 'resume', '原会话若存在就继续')
+    notice(dropped,start)
+    missing = m.inspect(dropped)
+    assert missing['status']=='blocked' and missing['threadId']==stopped['threadId']
+    assert 'SSH fixture-arch · thread/resume' in missing['result']['evidence']
+    m.control(dropped,'cancel')
+    print('PASS SSH transport, target path quoting, native name once, stable resume and no fallback on failure')
+
+
 def check():
     print("Regression workspace",TEMP,flush=True)
     check_sqlite_persist()
     check_context_budget()
+    check_stale_worker()
     worker=start_worker();m=MCP()
     try:
         try: m.call("relay_dispatch",{"requestKey":"bad","title":"bad","goal":"bad","effort":"low"})
@@ -1358,6 +1537,8 @@ def check():
         print('PASS graph, blocked dependency, legacy task records and SQLite actor migration on restart')
         check_delegation(m)
         check_discussion_history(m)
+        check_review_prompt(m)
+        check_remote(m)
         worker.terminate(); worker.wait(timeout=10)
         ENV.update(CODEX_RELAY_MAX_CONCURRENT='2', CODEX_RELAY_NOTICE_MAX_ATTEMPTS='2')
         worker = start_worker()

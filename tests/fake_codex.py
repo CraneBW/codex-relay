@@ -64,31 +64,42 @@ def report_changes(large=False):
     event('turn/diff/updated', dict(threadId=thread, turnId=turn['id'], diff=diff))
 
 
-def finish(kind):
+def finish(kind, deliver=True):
     data={"outcome":kind,"summary":"验证交付" if kind=="done" else "缺输入","evidence":"测试证据","next":"由反重力补输入" if kind=="blocked" else ""}
     if discussion:
         data["disagreement"] = ""
         if "WIDE_CONTEXT" in turn["items"][0]["content"][0]["text"]:
             data.update(summary="摘要" * 700, evidence="证据" * 900, disagreement="替代解释仍需源数据")
     i={"type":"agentMessage","text":json.dumps(data),"id":"message","phase":"final_answer"}
-    event("item/completed", dict(threadId=thread,turnId=turn["id"],item=i))
+    if deliver: event("item/completed", dict(threadId=thread,turnId=turn["id"],item=i))
     turn["items"].append(i); turn["status"]="completed"; save_thread(thread,records)
-    event("turn/completed",dict(threadId=thread,turn=turn))
+    if deliver: event("turn/completed",dict(threadId=thread,turn=turn))
 
 for raw in sys.stdin:
     x=json.loads(raw); m=x.get("method"); p=x.get("params",{})
     if m=="initialize": reply(x,{"userAgent":"fixture","platformOs":"linux"})
     elif m in ["thread/start","thread/resume"]:
         thread=p.get("threadId") or str(uuid.uuid4()); records=turns(thread)
+        metadata=root/(thread+".thread.json")
+        if m=="thread/start":
+            metadata.write_text(json.dumps({"developerInstructions":p["developerInstructions"], "names":[]}))
+            event("thread/started", {"thread":{"id":thread}})
+        elif not metadata.exists() and not records:
+            send({"id":x["id"],"error":{"message":"fixture session missing"}})
+            continue
         selected_model=p.get("model")
         if selected_model not in ("gpt-6-luna","gpt-6.1-terra","gpt-6.2-sol","gpt-6.2-astra"): sys.exit(3)
         selected_effort=p["config"]["model_reasoning_effort"]
         thread_method=m
         thread_permissions=permissions(p)
         thread_cwd=p["cwd"]
-        reply(x,{"thread":{"id":thread,"status":{"type":"idle"}}})
+        reply(x,{"thread":{"id":thread,"cwd":str(Path(thread_cwd).resolve()),"status":{"type":"idle"}}})
         if records and 'fixtureUsage' in records[-1]:
             event('thread/tokenUsage/updated', dict(threadId=thread, turnId=records[-1]['id'], tokenUsage=records[-1]['fixtureUsage']))
+    elif m=="thread/name/set":
+        assert p['threadId']==thread
+        info=json.loads(metadata.read_text()); info["names"].append(p["name"])
+        metadata.write_text(json.dumps(info)); reply(x,{})
     elif m=="thread/turns/list": reply(x,{"data":list(reversed(records)),"nextCursor":None})
     elif m=="turn/start":
         assert (p["model"],p["effort"])==(selected_model,selected_effort)
@@ -128,7 +139,11 @@ for raw in sys.stdin:
                 event("item/commandExecution/outputDelta", dict(threadId=thread, turnId=turn["id"], itemId=item["id"], delta=f"output-{step}\n"))
                 item.update(status="failed" if step == 1 else "completed", exitCode=7 if step == 1 else 0)
                 event("item/completed", dict(threadId=thread, turnId=turn["id"], item=item))
-        if survives_worker: time.sleep(60)
+        if 'DROP_COMPLETION' in text:
+            finish('done', deliver=False)
+            print('fixture SSH connection lost after remote completion', file=sys.stderr, flush=True)
+            sys.exit(255)
+        elif survives_worker: time.sleep(60)
         elif "原目标" in text or "上次应用退出" in text or "QUICK" in text: finish("done")
         elif "NATIVE" in text:
             send({"id":890,"method":"item/commandExecution/requestApproval","params":{"threadId":thread,"turnId":turn["id"],"command":"example","reason":"needs host"}})

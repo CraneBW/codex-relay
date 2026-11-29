@@ -122,7 +122,7 @@ export function taskLinks(refs, onSelect) {
     const item = button(null, 'task-link');
     item.append(stateBadge(ref, true), el('span', ref.label), el('span', statusLabel(ref), 'link-state'));
     item.disabled = ref.status === 'missing';
-    if (ref.cwd) item.title = ref.cwd;
+    if (ref.cwd) item.title = (ref.host ? ref.host + ':' : '') + ref.cwd;
     item.onclick = () => onSelect(ref.id);
     list.append(item);
   }

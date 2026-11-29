@@ -5,6 +5,7 @@ import {
 import { diagnosticEntries, goalEntry, overviewEntries, recordEntries } from './content.mjs';
 import { discussionEntries } from './discussion.mjs';
 import { diffEntries, hasDiff } from './diff.mjs';
+import { executionLocation } from '../execution.mjs';
 
 const tabsFor = {
   execution: [['overview', '概览'], ['goal', '目标'], ['records', '执行记录'], ['diagnostic', '详细信息']],
@@ -57,9 +58,9 @@ function showHeader(task, group, canOpenGraph, onOpenGraph) {
     update.append(wide, short);
     return update;
   }]);
-  if (task.cwd) fields.push(['cwd', task.cwd, value => {
+  if (task.cwd) fields.push(['cwd', [executionLocation(task), task.host, task.executionCwd || task.cwd], ([value, host, cwd]) => {
     const path = el('span', null, 'meta-path');
-    const code = el('code', shortPath(value));
+    const code = el('code', (host ? host + ':' : '') + shortPath(cwd));
     code.title = value;
     path.append(code, copyButton(value, '工作目录'));
     return path;

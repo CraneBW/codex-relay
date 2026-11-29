@@ -14,10 +14,12 @@ def main():
         assert a["status"]=="review" and a["result"]["disagreement"],a["result"]
         print("Astra round 1",a["result"]["summary"],flush=True)
         assert [v["speaker"] for v in a["discussion"]]==["反重力","Astra Max"]
+        assert m.review(task)['reviewPrompt']
         n=len(messages())
         m.control(task,"resume","反重力追问：如果同一批材料在 A 和 B 下各测一次，首要比较什么？一句话回答。")
         notice(task,n,timeout=260); b=m.inspect(task)
         assert a["threadId"]==b["threadId"] and b["status"]=="review",b["result"]
+        m.review(task)
         c=m.control(task,"accept","综合结论：对同一材料做配对比较，并保留改变方向的样例。")
         assert len(c["discussion"])==5 and set(PROJECT.iterdir())=={source}
         print("Astra round 2",b["result"]["summary"],flush=True)

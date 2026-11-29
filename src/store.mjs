@@ -35,7 +35,7 @@ function matchesQuery(task, words) {
   if (!words.length) return true;
   const { id, title, nodeLabel, graphTitle, graphId, model, effort, cwd, mode, status, template } = task;
   const { permission, sandbox, approvalPolicy } = sessionPermission({ mode }, task);
-  const text = [id, title, nodeLabel, graphTitle, graphId, model, modelName(model), effort, cwd, template,
+  const text = [id, title, nodeLabel, graphTitle, graphId, model, modelName(model), effort, cwd, task.host, task.sessionName, template,
     permission, sandbox, approvalPolicy, status].join(' ').toLowerCase();
   return words.every(word => text.includes(word));
 }
@@ -110,7 +110,7 @@ export class Store {
     )`);
     this.tasks = new Map(this.db.prepare('SELECT body FROM tasks ORDER BY rowid').all().map(row => {
       const task = JSON.parse(row.body);
-      if (process.platform === 'darwin') {
+      if (process.platform === 'darwin' && !task.host) {
         try { task.cwd = realWorkspacePath(task.cwd); } catch { /* The workspace may have been removed. */ }
       }
       task.commands ??= task.command ? [task.command] : [];
@@ -290,7 +290,7 @@ export class Store {
   writeBlockers(task, owners) {
     if (task.mode !== 'write' || task.worktree) return [];
     return (owners ?? this.writeOwners()).filter(other => !other.worktree && other.id !== task.id &&
-      (inside(task.cwd, other.cwd) || inside(other.cwd, task.cwd)));
+      (other.host ?? null) === (task.host ?? null) && (task.host || inside(task.cwd, other.cwd) || inside(other.cwd, task.cwd)));
   }
 
   queueSnapshot() {
@@ -313,7 +313,7 @@ export class Store {
     }
     snapshot ??= this.queueSnapshot();
     const conflicts = this.writeBlockers(task, snapshot.owners);
-    if (conflicts.length) return { kind: 'write_lock', blockers: conflicts.map(t => ({ ...reference(t), cwd: t.cwd })) };
+    if (conflicts.length) return { kind: 'write_lock', blockers: conflicts.map(t => ({ ...reference(t), cwd: t.cwd, ...(t.host ? { host: t.host } : {}) })) };
     if (task.awaitingDelegate) return { kind: 'awaiting_delegate', blockers: [] };
     return snapshot.concurrency;
   }
@@ -321,6 +321,7 @@ export class Store {
   view(task, detail = false, { discussionLimit = defaultDiscussionLimit, discussionOffset = 0 } = {}, snapshot) {
     const { id, title, cwd, mode, model, effort, status, current, updated, delivery, noticeId, created } = task;
     const summary = { id, title, cwd, mode, model, effort, difficulty:task.difficulty || null,
+      host: task.host ?? null, executionCwd: task.executionCwd || cwd, sessionName: task.sessionName ?? null,
       ...(task.template ? { template: task.template } : {}),
       ...sessionPermission({ mode }, task),
       kind: task.kind || 'execution', status, current: clip(current, 400), updated, created, delivery,

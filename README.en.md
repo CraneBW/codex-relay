@@ -2,7 +2,7 @@
 
 [中文](README.md)
 
-Codex Relay is an Antigravity plugin that lets the Antigravity agent delegate coding work to the Codex CLI and discuss plans with Astra Max, while you keep talking only to Antigravity. Describe a goal, add information, ask for progress or stop a task in the Antigravity conversation. Antigravity picks the model, invites Astra Max when a second opinion helps, handles blockers and reports the verified result back in the same conversation. Codex runs in the current workspace. When Codex delivers or gets stuck, the plugin wakes the conversation that dispatched the task, so you can keep chatting, switch projects or close the task panel in the meantime.
+Codex Relay is an Antigravity plugin that lets the Antigravity agent delegate coding work to the Codex CLI and discuss plans with Astra Max, while you keep talking only to Antigravity. Describe a goal, add information, ask for progress or stop a task in the Antigravity conversation. Antigravity picks the model, invites Astra Max when a second opinion helps, handles blockers and reports the verified result back in the same conversation. Codex runs in the selected workspace on the execution host. When Codex delivers or gets stuck, the plugin wakes the conversation that dispatched the task, so you can keep chatting, switch projects or close the task panel in the meantime.
 
 ## Demo on macOS
 
@@ -29,6 +29,12 @@ The installer copies the plugin to `~/.gemini/config/plugins/codex-relay/` and e
 
 Open an Antigravity project and say something like "fix the login tests and tell me when they pass". Open the panel from **+ → Plugins → Codex tasks** in the side pane, or ask "open the Codex task panel". If the app was already running before installation and has not discovered the new sidecar, restart the desktop app; it starts and stops the sidecar. [Plugin docs](https://antigravity.google/docs/build-plugins/) · [Sidecar docs](https://antigravity.google/docs/sidecars)
 
+## Local and SSH dispatch
+
+Omit `host` to run locally in the current project. For SSH, give `relay_dispatch` a `host` alias from the dispatcher's SSH config and an absolute `cwd` on the destination. Configure each direction separately. The destination needs a signed-in Codex CLI and a noninteractive SSH connection. Results return to the dispatching Antigravity conversation and identify the host and artifact path.
+
+New tasks appear in the destination's native Codex list as `反重力派出_MM_DD_HH_topic`, using the dispatcher's local time and the task title. `resume` uses the original task ID to append work to the same host and Codex thread, including after acceptance. After an SSH interruption, Relay checks the stored turn before starting more work.
+
 ## How tasks flow
 
 - Antigravity picks a default model and reasoning effort per task: `simple` (`gpt-6-luna` / `low`) for small edits, `browser` (`gpt-6.1-terra` / `medium`) for real clicking, form filling or screenshot checks, `standard` (`gpt-6.2-sol` / `high`) for regular development and debugging (the default), `hard` (Sol / `xhigh`) for difficult work and `exceptional` (Sol / `max`) when mistakes are very costly. Pure front-end code changes use the tier that matches their difficulty.
@@ -38,7 +44,7 @@ Open an Antigravity project and say something like "fix the login tests and tell
 - The sidecar runs at most 4 Codex processes at once by default; set `CODEX_RELAY_MAX_CONCURRENT` to change it. Tasks waiting for a slot report `waitInfo.kind: 'concurrency'` with the occupying tasks in `blockers`.
 - `relay_dispatch` and `relay_discuss` can form a dependency graph within one conversation using `graphId`, `graphTitle` and `nodeLabel`. Dispatch independent nodes first, then reference them in a downstream task's `dependsOn` by UUID or `requestKey`. Once every upstream is accepted, the downstream is scheduled and receives the upstream conclusions, evidence and acceptance notes (up to 1200, 1600 and 1000 characters each, 12000 in total); discussion upstreams also pass their disagreements and any subagent handover note.
 - `relay_control(action: 'cancel')` cancels only the given task by default. With `cascade: true` it also cancels queued direct and indirect downstreams in the same conversation and records why.
-- Antigravity can invite **Astra Max** to discuss experiments, results and plans, or you can ask for it directly. Before each discussion, Antigravity checks whether the question is framed too narrowly or the criteria are too strict, and writes its position, evidence and the premises it wants challenged. Discussions always use `gpt-6.2-astra` / `max` with read-only permissions. Antigravity reviews the alternatives itself before writing the conclusion. Messages and conclusions are stored in SQLite and the panel can load earlier messages.
+- Antigravity can invite **Astra Max** to discuss experiments, results and plans. Give it the question, initial position and available materials. Discussions use gpt-6.2-astra at max effort with read-only permissions. The original conversation reviews the result after handover.
 - The task list, dependency graph and detail header show the current model, effort and session permission. Details include the goal, directory, current step and the last 5 commands with status, exit code and output.
 - A failed command is recorded as progress. Antigravity is woken when Codex reports that it cannot proceed, asks for help, or the turn ends abnormally. It can send Codex a new lead or take over the workspace, fix the problem and hand the task back to the same Codex session.
 - A timeout marks the task `blocked`, keeps recent output, releases its lock and slot, and notifies Antigravity.
@@ -56,14 +62,11 @@ Open an Antigravity project and say something like "fix the login tests and tell
 - **Timeout diagnostics.** The Overview of a blocked task shows whether it hit the RPC inactivity, command output inactivity, or total turn timeout, along with the threshold and retained output. Dispatch and `resume` accept `idleTimeoutMs`, `commandTimeoutMs` and `timeoutMs` in milliseconds. The first two default to `CODEX_RELAY_TURN_IDLE_MS` (30 minutes) and `CODEX_RELAY_COMMAND_IDLE_MS` (10 minutes). Set either to `0` to disable that watchdog. `timeoutMs` is a positive integer and carries over on resume when omitted. New tasks have no total timeout by default.
 - **Task templates.** Open Templates in the toolbar and paste a dispatch phrase into the conversation, such as “Use the code-review template to review src/.” The built-ins are `fix-tests`, `add-tests`, `code-review` and `bugfix`. Use `relay_templates` to list presets and `relay_dispatch(template, target)` to select one and optionally set its scope. Add or override presets in `~/.gemini/config/codex-relay-templates.json`. A non-empty `CODEX_RELAY_TEMPLATES` environment variable takes precedence and accepts a JSON array or an object keyed by template ID. New presets require `name` and `goal` and can set `description`, `promptHint`, `mode`, `difficulty` and `worktree`.
 
-## Delegated multi-round discussions
+## Delegated discussions and review
 
-1. The main conversation registers a discussion with `relay_discuss(delegate: 'subagent', ...)` and hands its id and convergence criteria to a direct `self` subagent, which must not spawn further subagents. Alternatively, bind a known direct subagent with `delegateOrigin`.
-2. The subagent `claim`s the discussion, works with Astra Max to test whether the premises are too strict, and waits for notifications. It may only read and resume the task bound to it, and may never `accept` or `cancel`.
-3. When the discussion converges, the subagent calls `handover` with a note on consensus, evidence, disagreements, overly strict premises and new perspectives. The main conversation can take control back at any time; two failed notifications to the subagent also return control to it.
-4. The main conversation reviews the discussion and the handover note, reconsiders its own goals and constraints, and writes the final conclusion with `accept`, which releases downstream tasks.
+Register an issue with `relay_discuss(delegate: 'subagent')` and give a direct child the task ID, goal, relevant evidence and constraints. The child claims the task, works with Astra, and calls `handover` with findings, evidence and remaining disagreements. Relay notifies the original conversation.
 
-Discussion details return the latest 8 messages by default; `discussionLimit` (1–100) and `discussionOffset` page through earlier ones.
+The original conversation begins review by calling `relay_inspect(id, review: true)`. Relay reads the review prompt at that point. The default lives in `src/discussion-review.md` and `~/.gemini/config/codex-relay-review.md` overrides it. Use `accept` to record an independent conclusion, or `resume` to pass a concrete question and necessary evidence to the same Astra thread. Pass `delegate: 'subagent'` to wait for a direct child to claim the follow-up.
 
 ## Session permissions
 

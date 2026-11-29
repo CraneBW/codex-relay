@@ -2,7 +2,7 @@
 
 [English](README.en.md)
 
-日常工作只和反重力交互。直接在 Antigravity 对话里描述目标、补充信息、询问进度或叫停任务。反重力自行选择执行模型、邀请 Astra 讨论、处理阻塞，并在原对话给出验收结果。Codex 在当前工作目录执行。Codex 交付或遇阻时，插件向原对话发送事件。平时可以继续聊天、切换项目或关闭任务面板。
+日常工作只和反重力交互。直接在 Antigravity 对话里描述目标、补充信息、询问进度或叫停任务。反重力自行选择执行模型、邀请 Astra 讨论、处理阻塞，并在原对话给出验收结果。Codex 在选定执行机的工作目录执行。Codex 交付或遇阻时，插件向原对话发送事件。平时可以继续聊天、切换项目或关闭任务面板。
 
 ## Mac 实拍演示
 
@@ -29,6 +29,14 @@ node scripts/install.mjs
 
 打开反重力项目，直接说“修复登录测试，跑通后告诉我”。在侧面板的 **＋ → 插件 → Codex 任务** 打开面板，也可以在对话中说“打开 Codex 任务面板”。如果安装前应用已经打开且尚未发现新组件，重新打开桌面应用。Google 的桌面应用负责启动和停止该后台组件。[插件开发文档](https://antigravity.google/docs/build-plugins/) · [后台组件文档](https://antigravity.google/docs/sidecars)
 
+## 本机与 SSH 派单
+
+在本机反重力说「把当前项目的登录测试派给本机 Codex」。插件可从当前项目推断目录。本机 `host` 可省略，也可写 `local`。
+
+从 Mac 说「派给 Arch，在 Arch 的项目目录下核对实验结果」。执行端使用发起机 SSH 配置里的别名和目标机的绝对目录，例如 `relay_dispatch(host: 'arch', cwd: '/path/to/project', ...)`。反向派单在 Arch 的 SSH 配置里使用 Mac 的别名。两端各自通过 SSH 免交互登录，Codex CLI、登录、依赖和产物均在目标机。SSH 单在同一个别名下逐项共享写入，独立 Git worktree 适用于本机派单。
+
+新单在目标机 Codex 原生列表中按 `反重力派出_MM_DD_HH_主题` 命名，时间取发起端登记时的本地时间。使用任务 ID 调用 `resume` 续跑，已验收的任务也可继续。执行中用 `steer` 补充材料。执行机、实际绝对目录和 Codex 线程 ID 随任务保留。结果回到发起对话，交付路径按 `主机:路径` 阅读。SSH 重连会先核对同一线程中已提交的轮次，读取已完成的结果或继续未完成的工作。
+
 ## 任务如何流转
 
 - 反重力按任务选择默认模型和思考等级。简单修改用 `simple`（`gpt-6-luna` / `low`），实际点击、填表或截图验收等浏览器操作用 `browser`（`gpt-6.1-terra` / `medium`），纯前端代码修改按开发难度选档。常规开发和调试用 `standard`（`gpt-6.2-sol` / `high`），也是省略 `difficulty` 时的默认值。困难任务用 `hard`（Sol / `xhigh`），极高难度或错误代价高用 `exceptional`（Sol / `max`）。
@@ -38,7 +46,7 @@ node scripts/install.mjs
 - 后台组件默认同时运行最多 4 个 Codex 进程。通过环境变量 `CODEX_RELAY_MAX_CONCURRENT` 设置正整数上限。可运行的任务超出上限时，`waitInfo.kind` 为 `concurrency`，`blockers` 列出占用槽位的任务。进程退出后自动调度排队任务。
 - `relay_dispatch` 和 `relay_discuss` 可以用同一对话内的 `graphId` 组成任务依赖图。`graphTitle` 设置任务群标题，`nodeLabel` 设置节点短名。先派独立节点，再以任务 UUID 或 `requestKey` 填写下游的 `dependsOn`。上游进入 `review` 后由反重力逐项验收，全部 `accept` 后下游自动参与调度。首次启动时会收到已验收上游的结论、证据与验收备注，讨论上游还会传递分歧与限制和已有的子代理交接纪要。单条结论、证据和验收备注分别最多传递 1200、1600 和 1000 字符，上游上下文合计最多 12000 字符。
 - `relay_control(action: 'cancel')` 默认只取消指定任务。传 `cascade: true` 会一并取消同一对话内仍处于 `queued` 的直接和间接下游，并记录取消原因。已结束的任务也可作为级联起点。
-- 反重力可以主动邀请 **Astra Max** 讨论实验、结果和方案。你也可以说“请和 Astra Max 讨论这个实验的两个解释”。每次发起前，反重力先自查问题是否框得太窄、约束或标准是否过严，在 `position` 写下判断、证据和希望被挑战的前提。`relay_discuss` 讨论和追问固定使用 `gpt-6.2-astra` / `max` 与 `default`（`read-only` + `on-request`）。收口时，反重力亲自重审预设与替代路径，再作出定论。发言和最终结论保存在 SQLite，面板可加载更早的发言。
+- 反重力可以邀请 **Astra Max** 讨论实验、结果和方案。提供具体问题、初步判断和可核对的材料。讨论和追问固定使用 gpt-6.2-astra、max 和只读权限。交回后由原主对话审核。
 - 面板的任务列表、依赖图和详情头部都显示当前模型、思考等级和会话权限，续跑调整后随状态刷新。完全开放、免审批和严格审批均有文字标识。详情可查看目标、目录和当前步骤。「执行记录」可查看最近 5 条命令的状态、退出码和输出片段。详情字段 `commands` 按执行顺序返回，`command` 仍指向最新命令。
 - 有任务群时，面板按依赖层级绘制节点和箭头，可切换任务群并点击任意节点查看详情。图外占锁任务通过写锁等待连线接入。任务头部的群徽章可打开对应依赖图，详情中的前置任务和后续任务可直接跳转。
 - 一次命令失败会记入进度。当 Codex 明确报告无法推进、请求宿主介入，或执行轮次异常结束时，插件唤醒反重力。它可以给 Codex 一条新线索，也可以先接手工作目录解决问题，再把结论交还原会话。
@@ -60,12 +68,12 @@ node scripts/install.mjs
 - **超时诊断**。阻塞任务的「概览」显示无活动超时、命令无输出卡死或总耗时超时，以及阈值和已保留输出。派单和 `resume` 支持毫秒参数 `idleTimeoutMs`、`commandTimeoutMs` 和 `timeoutMs`。前两项默认取 `CODEX_RELAY_TURN_IDLE_MS`（30 分钟）和 `CODEX_RELAY_COMMAND_IDLE_MS`（10 分钟），设为 `0` 关闭对应检测。`timeoutMs` 为正整数，省略时沿用任务曾设的单轮上限，新任务默认无上限。
 - **任务模板**。点顶部「模板」复制短句到对话，例如「用 code-review 模板审查 src/」。内置 `fix-tests`、`add-tests`、`code-review` 和 `bugfix`。用 `relay_templates` 查询预设，用 `relay_dispatch(template, target)` 指定预设及可选任务范围。自定义或覆盖预设可写入 `~/.gemini/config/codex-relay-templates.json`。非空环境变量 `CODEX_RELAY_TEMPLATES` 优先读取，值为 JSON 数组或以模板 ID 为键的 JSON 对象。自定义项至少提供 `name` 和 `goal`，也可设置 `description`、`promptHint`、`mode`、`difficulty` 和 `worktree`。
 
-## 委托子代理与 Astra Max 多轮讨论（方案 B）
+## 委托讨论与主对话审核
 
-1. 主对话先自查思维定式和可能过严的约束，把希望被挑战的前提与发散方向写进议题和 `position`。用 `relay_discuss(delegate: 'subagent', ...)` 创建节点，填 `graphId` 和所需的 `dependsOn`，再把任务 ID 与收敛条件交给一个 `self` 子代理（`Model: 'inherit'`）。子代理严禁再派生子代理。任务登记后就出现在图中，首轮等待直系子代理 `claim`。若子代理已就绪且已知其对话 ID，可只传 `delegateOrigin` 直接绑定。重试沿用首次委托参数，变更委托参数需要新的 `requestKey`。
-2. 子代理与 Astra Max 一起检验前提是否过严，探索替代路径。认领启动或 `resume` 后用 `schedule(..., TimerCondition: 'any')` 挂起等待通知。通知发给当前持有讨论控制权的对话。子代理只能读取当前绑定给自己的主对话任务，严禁 `accept` 或 `cancel`。
-3. 收敛后，子代理用 `handover` 保存交接纪要，标出共识、证据、分歧、可能过严的前提和新视角。省略 `schedule`，结束本轮并向主对话汇报。主对话可以随时收回未结束的讨论。子代理连续两次通知失败也会触发回退，通知切回原主对话。
-4. 主对话核对讨论与交接纪要，跳出双方争论，重新审视自己的目标、标准和限制。必要时推翻原假设、放宽非本质约束或综合新方案，再用 `accept` 写最终定论并放行下游。仅在需要 Astra 补充影响定论的关键原始证据时用 `resume`。面板分别显示主对话、子代理和 Astra Max 的发言，以及交接纪要和最终定论。
+1. 主对话用 `relay_discuss(delegate: 'subagent', ...)` 登记目标、背景、约束和交付要求。给一个直系 `self` 子代理任务 ID，等待它 `claim`。也可用 `delegateOrigin` 绑定已就绪的直系子代理。
+2. 子代理与 Astra Max 讨论，用 `resume` 在原会话追问。完成时用 `handover` 写结论、依据和分歧。插件通知发起派单的主对话。
+3. 主对话开始审核时调用 `relay_inspect(id, review: true)`，可带当前 `expectedNotice`。只在这一调用中读取专用提示词。默认文本在 `src/discussion-review.md`。放置 `~/.gemini/config/codex-relay-review.md` 可定制，保存后下一次审核读取新内容。
+4. 用 `accept` 写独立结论。需要追问时用 `resume` 传具体问题和所需证据。加 `delegate: 'subagent'` 后由直系子代理重新 `claim`，Astra 会话沿用原 ID。
 
 `relay_inspect` 指定 `id` 或 `relay_board_changes` 指定 `selected` 时，详情默认返回最近 8 条发言。`discussionLimit` 可设置为 1–100，`discussionOffset` 从最新发言向前跳过指定条数，每页按时间正序展示。例如，`discussionLimit: 8`、`discussionOffset: 8` 读取倒数第二页。`discussionTotal` 是总条数，`discussionTruncated` 表示该页之前仍有更早发言。
 

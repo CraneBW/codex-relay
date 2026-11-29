@@ -246,7 +246,7 @@ test('control enforces the state machine for accept, resume and ask_user', async
   const f = fixture(t);
   const task = await f.dispatch({ mode: 'read', difficulty: 'hard' });
   await assert.rejects(f.control(task.id, 'accept'), /待验收/);
-  await assert.rejects(f.control(task.id, 'resume', { note: 'x' }), /待处理的任务/);
+  await assert.rejects(f.control(task.id, 'resume', { note: 'x' }), /继续任务需要/);
   await assert.rejects(f.control(task.id, 'accept', { permission: 'auto' }), /仅用于 resume/);
   await assert.rejects(f.control(task.id, 'claim'), /只有讨论任务/);
   const blocked = f.supervisor.finish(task.id, 'blocked');
@@ -272,6 +272,8 @@ test('discussions use fixed Astra settings and main-only acceptance', async t =>
   const view = await discuss({ materials: 'results.csv' });
   assert.deepEqual([view.kind, view.model, view.effort, view.mode, view.sandbox], ['discussion', 'gpt-6.2-astra', 'max', 'read', 'read-only']);
   f.supervisor.finish(view.id);
+  await assert.rejects(f.control(view.id, 'accept', { note: 'Final synthesis' }), /开始本轮主对话审核/);
+  assert.match(f.supervisor.inspect({ ...f.context(), id:view.id, review:true }).reviewPrompt, /codex-relay-main-review/);
   await assert.rejects(f.control(view.id, 'resume', { note: 'more', difficulty: 'hard' }), /Astra\/max/);
   await assert.rejects(f.control(view.id, 'accept', { note: ' ' }), /结论/);
   await f.control(view.id, 'accept', { note: 'Final synthesis' });

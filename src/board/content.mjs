@@ -402,8 +402,8 @@ export function diagnosticEntries(task, { onSelect }) {
   const completed = task.status === 'done' && task.events?.findLast(event => event.kind === 'accepted')?.time;
   const entries = [...timeoutEntry(task), ...worktreeAlert(task), ...telemetryEntries(task)];
   const values = [
-    ['任务 ID', task.id, 'raw'], ['线程 ID', task.threadId, 'raw'], ['轮次 ID', task.turnId, 'raw'],
-    ['完整模型 ID', task.model, 'raw'], ['工作目录', task.cwd, 'raw'],
+    ['任务 ID', task.id, 'raw'], ['Codex 会话', task.sessionName, 'raw'], ['线程 ID', task.threadId, 'raw'], ['轮次 ID', task.turnId, 'raw'],
+    ['完整模型 ID', task.model, 'raw'], ['执行主机', task.host || '本机'], ['工作目录', task.executionCwd || task.cwd, 'raw'],
     ['创建时间', task.created, 'time'], ['更新时间', task.updated, 'time'], ['完成时间', completed || '', 'time'],
     ['开始执行', task.startedAt, 'time'], ['结束执行', task.finishedAt, 'time'],
     [running.has(task.status) ? '已结束的执行耗时' : '执行耗时', formatDuration(task.durationMs)], ['执行轮次', task.turns],
