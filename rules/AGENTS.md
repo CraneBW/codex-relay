@@ -47,3 +47,11 @@
 2. 给一个 `self` 子代理（`Model: 'inherit'`）任务 ID、目标、必要材料、约束和交付要求。子代理调用 `claim`，和 Astra Max 核对材料。认领或 `resume` 后用 `schedule(..., TimerCondition: 'any')` 挂起等待。子代理可读本轮结果和必要背景，严禁再派生子代理或调用 `accept`、`cancel`。
 3. 子代理完成本轮后用 `handover` 交回结论、依据和仍存的分歧。交接会通知发起派单的主对话。主对话也可主动 `handover` 收回控制权，随后按本节流程审核。
 4. 需要子代理继续时，主对话用 `resume(delegate: 'subagent', note)` 登记具体问题，再由直系子代理 `claim`。Astra 沿用原会话。先前的审核提示和主对话历史留在原对话。
+
+## 跨对话接管与恢复
+
+当先前的反重力对话因 `compact` 被打断、报错或关闭，而用户在**新对话**中继续处理同一项目的既有 Codex/Astra 任务时：
+
+1. 先调用无参数的 `relay_adopt()`（只读）列出当前工作区内包含任务的旧对话 `origin` 与待处理/已完成任务摘要，向用户核对或根据上下文确定要接管的源对话或任务。
+2. 再调用 `relay_adopt(fromOrigin)`（接管原对话在当前工作区的任务，可选 `scope: 'pending'` 只移交未结束任务及前置上游）或 `relay_adopt(id)`（移交单个任务及上游闭环）。
+3. 接管后原任务 ID、Codex `threadId`、Worktree、DAG 依赖及 `review`/`blocked` 状态的 `noticeId` 均完整保留，运行中或排队任务的后续通知将直接发往当前新对话；随后直接按正常流程使用 `relay_inspect` 与 `relay_control`。

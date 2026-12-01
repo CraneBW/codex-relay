@@ -1404,6 +1404,43 @@ def check_remote(m):
     print('PASS SSH transport, target path quoting, native name once, stable resume and no fallback on failure')
 
 
+def check_adopt(m):
+    old_origin = str(uuid.uuid4())
+    new_origin = str(uuid.uuid4())
+    review_task = m.scoped("relay_dispatch", {
+        "requestKey": "adopt-review", "title": "adopt review", "goal": "QUICK", "difficulty": "simple", "mode": "read",
+    }, old_origin)["id"]
+    until(lambda: m.scoped("relay_inspect", {"id": review_task}, old_origin)["status"] == "review")
+    held_task = m.scoped("relay_dispatch", {
+        "requestKey": "adopt-held", "title": "adopt held", "goal": "HOLD", "difficulty": "simple", "mode": "read",
+        "dependsOn": [review_task],
+    }, old_origin)["id"]
+    assert m.scoped("relay_inspect", {"id": held_task}, old_origin)["status"] == "queued"
+
+    discovered = m.scoped("relay_adopt", {}, new_origin)
+    entry = next(s for s in discovered["sessions"] if s["origin"] == old_origin)
+    assert entry["total"] == 2 and entry["counts"]["review"] == 1 and entry["counts"]["queued"] == 1
+
+    adopted = m.scoped("relay_adopt", {"fromOrigin": old_origin}, new_origin)
+    assert adopted["adoptedCount"] == 2 and adopted["fromOrigin"] == old_origin
+    assert m.scoped("relay_inspect", {"id": review_task}, new_origin)["originalOrigin"] == old_origin
+    rejected(lambda: m.scoped("relay_inspect", {"id": review_task}, old_origin), "没有这项派单")
+
+    m.scoped("relay_control", {"id": review_task, "action": "accept", "note": "adopted accept"}, new_origin)
+    until(lambda: m.scoped("relay_inspect", {"id": held_task}, new_origin)["status"] == "running")
+    m.scoped("relay_control", {"id": held_task, "action": "takeover", "note": "finish check"}, new_origin)
+    m.scoped("relay_control", {"id": held_task, "action": "cancel"}, new_origin)
+
+    start = len(messages())
+    reopened = m.scoped("relay_dispatch", {
+        "requestKey": "adopt-follow", "title": "adopt follow", "goal": "QUICK", "difficulty": "simple",
+        "mode": "read", "dependsOn": [review_task],
+    }, new_origin)["id"]
+    until(lambda: any(pkt[1] == new_origin and reopened in pkt[2] for pkt in messages()[start:]))
+    m.scoped("relay_control", {"id": reopened, "action": "accept"}, new_origin)
+    print("PASS cross-conversation adoption discovers sessions, preserves DAG and routes wakeups to the new conversation")
+
+
 def check():
     print("Regression workspace",TEMP,flush=True)
     check_sqlite_persist()
@@ -1589,6 +1626,7 @@ def check():
         check_stall(m)
         check_watchdogs(m)
         check_telemetry(m)
+        check_adopt(m)
     finally:
         m.close();worker.terminate();worker.wait(timeout=12)
 

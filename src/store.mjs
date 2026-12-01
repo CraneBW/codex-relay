@@ -283,8 +283,9 @@ export class Store {
         (this.#deleteDiff ??= this.db.prepare('DELETE FROM task_diffs WHERE id=?')).run(task.id);
       }
       const body = split ? { ...task, diff: undefined } : task;
-      (this.#upsertTask ??= this.db.prepare('INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body'))
-        .run(task.id, task.origin, task.requestKey, JSON.stringify(body));
+      (this.#upsertTask ??= this.db.prepare(
+        'INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET origin=excluded.origin, request_key=excluded.request_key, body=excluded.body'
+      )).run(task.id, task.origin, task.requestKey, JSON.stringify(body));
       if (!streaming) {
         (this.#deleteNotices ??= this.db.prepare('DELETE FROM notices WHERE task_id=? AND delivered<>0 AND (id IS NOT ? OR status<>?)'))
           .run(task.id, task.noticeId ?? null, task.status);
@@ -308,6 +309,83 @@ export class Store {
     this.sequence++;
     this.changes.emit('change');
     if (notice) this.changes.emit('notice');
+  }
+
+  adoptTasks(tasks, newOrigin, details = '') {
+    if (!tasks.length) return [];
+    const usedKeys = new Set();
+    for (const task of this.tasks.values()) {
+      if (task.origin === newOrigin) usedKeys.add(task.requestKey);
+    }
+    const snapshots = [];
+    let pendingNotices = false;
+    let inTransaction = false;
+    try {
+      this.#sync('FULL');
+      this.db.exec('BEGIN IMMEDIATE');
+      inTransaction = true;
+      const timestamp = now();
+      const updateNotice = this.db.prepare('UPDATE notices SET origin=?, attempts=0, retry_at=0 WHERE task_id=? AND delivered=0');
+      const upsert = this.#upsertTask ??= this.db.prepare(
+        'INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET origin=excluded.origin, request_key=excluded.request_key, body=excluded.body'
+      );
+      const deleteDiff = this.#deleteDiff ??= this.db.prepare('DELETE FROM task_diffs WHERE id=?');
+      for (const task of tasks) {
+        snapshots.push([task, {
+          origin: task.origin, originalOrigin: task.originalOrigin, adoptedAt: task.adoptedAt,
+          requestKey: task.requestKey, originalRequestKey: task.originalRequestKey,
+          delegateOrigin: task.delegateOrigin, awaitingDelegate: task.awaitingDelegate,
+          reviewedRunKey: task.reviewedRunKey, delivery: task.delivery, updated: task.updated,
+          events: task.events,
+        }]);
+        const fromOrigin = task.origin;
+        task.originalOrigin ??= fromOrigin;
+        task.origin = newOrigin;
+        task.adoptedAt = timestamp;
+        task.updated = timestamp;
+        if (usedKeys.has(task.requestKey)) {
+          task.originalRequestKey ??= task.requestKey;
+          let candidate = `${task.requestKey}#${task.id.slice(0, 8)}`;
+          while (usedKeys.has(candidate)) candidate += '-a';
+          task.requestKey = candidate;
+        }
+        usedKeys.add(task.requestKey);
+        if (task.delegateOrigin || task.awaitingDelegate) {
+          task.delegateOrigin = null;
+          task.awaitingDelegate = false;
+        }
+        if (task.kind === 'discussion' && task.status === 'review') delete task.reviewedRunKey;
+        task.events = [...task.events];
+        this.log(task, 'adopted', details || `已由对话 ${newOrigin} 从原对话 ${fromOrigin} 接管`);
+        if (updateNotice.run(newOrigin, task.id).changes > 0) {
+          pendingNotices = true;
+          if (task.delivery === 'retry') task.delivery = 'pending';
+        }
+        if (this.#coldDiffs.has(task.id)) deleteDiff.run(task.id);
+        upsert.run(task.id, task.origin, task.requestKey, JSON.stringify(task));
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      if (inTransaction) { try { this.db.exec('ROLLBACK'); } catch { /* Preserve the write error. */ } }
+      for (const [task, previous] of snapshots) {
+        for (const [key, value] of Object.entries(previous)) {
+          if (value === undefined) delete task[key];
+          else task[key] = value;
+        }
+      }
+      throw error;
+    }
+    for (const task of tasks) {
+      clearTimeout(this.previewTimers.get(task.id));
+      this.previewTimers.delete(task.id);
+      this.#coldDiffs.delete(task.id);
+      this.#indexChange(task, false);
+      this.#rememberCommit(task);
+    }
+    this.sequence++;
+    this.changes.emit('change');
+    if (pendingNotices) this.changes.emit('notice');
+    return tasks;
   }
 
   preview(task) {
@@ -537,6 +615,7 @@ export class Store {
     const upstreams = summary.dependsOn.map(id => this.tasks.get(id)).filter(t => t?.origin === task.origin).map(reference);
     return { ...summary, goal: task.goal, threadId: task.threadId, upstreams, downstreams: downstreams.map(reference),
       ...(task.template ? { acceptanceCriteria: task.acceptanceCriteria } : {}),
+      ...(task.originalOrigin ? { originalOrigin: task.originalOrigin, adoptedAt: task.adoptedAt } : {}),
       result: task.result, command: task.command, commands: task.commands, events: task.events, noticeId: task.noticeId,
       discussion, discussionTotal, discussionOffset,
       discussionTruncated: discussionOffset + discussion.length < discussionTotal, handoff: task.handoff || null,

@@ -15,7 +15,8 @@ function runtimeDir() {
     // The hook, MCP server and sidecar can receive different TMPDIR values.
     return execFileSync('/usr/bin/getconf', ['DARWIN_USER_TEMP_DIR'], { encoding: 'utf8' }).trim();
   }
-  return process.env.XDG_RUNTIME_DIR || tmpdir();
+  // Persistent SSH hubs and desktop sessions share dataDir on Linux, even when XDG_RUNTIME_DIR differs.
+  return tmpdir();
 }
 
 export const socketDir = process.env.CODEX_RELAY_SOCKET_DIR ||

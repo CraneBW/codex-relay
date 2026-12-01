@@ -98,6 +98,13 @@ register('relay_control', 'steer 追加指令，takeover 等 Codex 停止后交�
   effort: z.enum(efforts).optional().describe('resume 独立指定下一轮思考等级。编码任务省略时按新难度取默认等级，未改难度时沿用上一轮。' + effortLimit + ' Astra 讨论固定 max。'),
   ...sessionPermissions, ...timeouts,
 }, 'control');
+register('relay_adopt', '发现或接管原反重力对话派出的 Codex/Astra 任务（例如原对话 compact 报错、中断或重开新对话交接）。不传 fromOrigin 和 id 时只读列出当前工作区可接管的原对话与待处理任务；传入 fromOrigin 或 id 时移交对应任务、前置依赖及未投递通知。', {
+  fromOrigin: taskId.optional().describe('要接管的原对话 UUID。省略且不传 id 时仅只读列出候选会话。'),
+  id: taskId.optional().describe('接管指定任务 UUID 及其同对话内的前置上游依赖。'),
+  scope: z.enum(['all', 'pending']).optional().describe('按 fromOrigin 接管时的范围：all 移交当前工作区内全部任务（默认），pending 仅移交未结束任务及所需前置上游。'),
+  includeRemote: z.boolean().optional().describe('是否包含远端 SSH 任务。默认对纯 SSH 会话或同时含本地任务的源对话包含，传 false 排除。'),
+  ...context,
+}, 'adopt');
 
 server.registerResource('Codex 任务面板', uri, { mimeType: 'text/html;profile=mcp-app', _meta: { ui: { prefersBorder: false } } },
   async () => ({ contents: [{ uri, mimeType: 'text/html;profile=mcp-app',

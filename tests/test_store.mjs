@@ -608,3 +608,68 @@ test('prune removes old finished tasks with their notices and messages, keeping 
   store.close();
   assert.deepEqual([...f.open().tasks.keys()].sort(), [recentDone.id, oldBlocked.id, neededUpstream.id, waiting.id].sort());
 });
+
+test('adoptTasks transfers ownership, deduplicates request keys, updates notices and rolls back cleanly', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(t);
+  const store = f.open();
+  const nextOrigin = 'bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const existingInTarget = task({ origin: nextOrigin, requestKey: 'shared-key', status: 'done' });
+  store.persist(existingInTarget);
+
+  const streamed = task({
+    requestKey: 'shared-key', status: 'running', diff: 'diff --git a/a.js b/a.js\n+1\n',
+    changedFiles: [{ path: 'a.js', kind: 'update', additions: 1, deletions: 0 }],
+  });
+  store.persist(streamed);
+  streamed.diff = 'diff --git a/a.js b/a.js\n+2\n';
+  store.preview(streamed);
+  t.mock.timers.tick(250);
+  assert.equal(store.db.prepare('SELECT diff FROM task_diffs WHERE id=?').get(streamed.id).diff, streamed.diff);
+
+  const blocked = task({ requestKey: 'child-key', status: 'blocked', dependsOn: [streamed.id], delivery: 'retry' });
+  store.persist(blocked, true);
+  store.db.prepare('UPDATE notices SET attempts=2, retry_at=9999999999 WHERE task_id=?').run(blocked.id);
+
+  const discussion = task({
+    requestKey: 'disc-key', kind: 'discussion', status: 'review', runKey: 'r1',
+    reviewedRunKey: 'r1', delegateOrigin: 'cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee', awaitingDelegate: true,
+  });
+  store.persist(discussion, true);
+
+  store.db.exec(`CREATE TRIGGER fail_adopt BEFORE UPDATE ON tasks
+    BEGIN SELECT RAISE(ABORT, 'adopt failed'); END`);
+  try {
+    assert.throws(() => store.adoptTasks([streamed, blocked, discussion], nextOrigin), /adopt failed/);
+  } finally {
+    store.db.exec('DROP TRIGGER fail_adopt');
+  }
+  assert.equal(streamed.origin, origin);
+  assert.equal(streamed.requestKey, 'shared-key');
+  assert.equal(store.db.prepare('SELECT diff FROM task_diffs WHERE id=?').get(streamed.id).diff, streamed.diff);
+
+  const adopted = store.adoptTasks([streamed, blocked, discussion], nextOrigin);
+  assert.equal(adopted.length, 3);
+  assert.equal(streamed.origin, nextOrigin);
+  assert.equal(streamed.originalOrigin, origin);
+  assert.equal(streamed.originalRequestKey, 'shared-key');
+  assert.notEqual(streamed.requestKey, 'shared-key');
+  assert.equal(blocked.delivery, 'pending');
+  assert.equal(discussion.delegateOrigin, null);
+  assert.equal(discussion.awaitingDelegate, false);
+  assert.equal(discussion.reviewedRunKey, undefined);
+  assert.equal(store.waitInfo(blocked), null);
+  assert.equal(store.db.prepare('SELECT diff FROM task_diffs WHERE id=?').get(streamed.id), undefined);
+  const noticeRow = store.db.prepare('SELECT origin, attempts, retry_at FROM notices WHERE task_id=?').get(blocked.id);
+  assert.deepEqual({ ...noticeRow }, { origin: nextOrigin, attempts: 0, retry_at: 0 });
+  const sqlRow = store.db.prepare('SELECT origin, request_key, body FROM tasks WHERE id=?').get(streamed.id);
+  assert.equal(sqlRow.origin, nextOrigin);
+  assert.equal(sqlRow.request_key, streamed.requestKey);
+  assert.equal(JSON.parse(sqlRow.body).diff, streamed.diff);
+  store.close();
+
+  const reopened = f.open();
+  assert.equal(reopened.tasks.get(streamed.id).origin, nextOrigin);
+  assert.equal(reopened.tasks.get(streamed.id).diff, streamed.diff);
+  assert.equal(reopened.tasks.get(blocked.id).dependsOn[0], streamed.id);
+});

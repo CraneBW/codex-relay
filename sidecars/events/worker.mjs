@@ -57,6 +57,7 @@ const server = net.createServer(socket => {
       if (method === 'dispatch') result = await supervisor.dispatch(args);
       else if (method === 'discuss') result = await supervisor.dispatch(args, true);
       else if (method === 'control') result = await supervisor.control(args);
+      else if (method === 'adopt') result = supervisor.adopt(args);
       else if (method === 'inspect') result = supervisor.inspect(args);
       else if (method === 'templates') result = { templates: listTemplates() };
       else if (method === 'board') {

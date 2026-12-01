@@ -486,3 +486,75 @@ test('turn diff skips exact raw repeats including a truncated tail and accepts n
   assert.equal(task.diffTurnId, 'two');
   assert.equal(preview.mock.callCount(), 3);
 });
+
+test('Linux runtime socket path ignores XDG_RUNTIME_DIR differences between SSH and GUI sessions', () => {
+  if (process.platform !== 'linux') return;
+  const readSocketDir = xdg => execFileSync(process.execPath, [
+    '--input-type=module', '-e', "import { socketDir } from './src/paths.mjs'; process.stdout.write(socketDir);",
+  ], { encoding: 'utf8', env: { ...process.env, CODEX_RELAY_SOCKET_DIR: '', XDG_RUNTIME_DIR: xdg } });
+  assert.equal(readSocketDir(''), readSocketDir('/run/user/999999'));
+});
+
+test('adopt discovers workspace sessions and transfers tasks, upstream closures and discussions', async t => {
+  const f = fixture(t);
+  const foreignWs = join(base, 'foreign-ws-' + Math.random());
+  mkdirSync(foreignWs, { recursive: true });
+  const outsider = '11111111-2222-4333-8444-555555555555';
+  const targetCaller = '22222222-2222-4333-8444-555555555555';
+
+  const doneUpstream = await f.dispatch({ mode: 'read', requestKey: 'up' });
+  f.supervisor.finish(doneUpstream.id);
+  await f.control(doneUpstream.id, 'accept', { note: 'up done' });
+
+  const childBlocked = await f.dispatch({ mode: 'read', requestKey: 'child', dependsOn: [doneUpstream.id] });
+  f.supervisor.finish(childBlocked.id, 'blocked');
+
+  const doneUnrelated = await f.dispatch({ mode: 'read', requestKey: 'done-extra' });
+  f.supervisor.finish(doneUnrelated.id);
+  await f.control(doneUnrelated.id, 'accept', { note: 'unrelated done' });
+
+  const discQueued = await f.supervisor.dispatch({
+    ...f.context(), title: 'D', requestKey: 'disc-delegated',
+    question: 'Q?', position: 'P', cwd: f.workspace, delegate: 'subagent',
+  }, true);
+  assert.equal(f.status(discQueued.id), 'queued');
+
+  const outsideTask = await f.supervisor.dispatch({
+    ...f.context(outsider, [foreignWs]), title: 'Out', requestKey: 'out-1',
+    goal: 'G', cwd: foreignWs, mode: 'read',
+  });
+
+  // Discovery mode returns only workspace-matching sessions.
+  const listed = f.supervisor.adopt(f.context(targetCaller));
+  assert.equal(listed.sessions.length, 1);
+  assert.equal(listed.sessions[0].origin, origin);
+  assert.equal(listed.sessions[0].total, 4);
+  assert.equal(listed.sessions[0].counts.blocked, 1);
+  assert.equal(listed.sessions[0].counts.queued, 1);
+  assert.equal(listed.sessions[0].counts.done, 2);
+
+  // Rejects adopting out-of-workspace tasks.
+  assert.throws(() => f.supervisor.adopt({ ...f.context(targetCaller), id: outsideTask.id }), /挂载的工作区/);
+
+  // Adopting a single task by id includes its upstream dependency closure only.
+  const partial = f.supervisor.adopt({ ...f.context(targetCaller), id: childBlocked.id });
+  assert.equal(partial.adoptedCount, 2);
+  assert.deepEqual(partial.tasks.map(x => x.id).sort(), [doneUpstream.id, childBlocked.id].sort());
+  assert.equal(f.store.tasks.get(doneUpstream.id).origin, targetCaller);
+  assert.equal(f.store.tasks.get(childBlocked.id).origin, targetCaller);
+  assert.equal(f.store.tasks.get(doneUnrelated.id).origin, origin);
+
+  // Remaining queued delegated discussion can be adopted by fromOrigin with scope='pending' and starts immediately.
+  const rest = f.supervisor.adopt({ ...f.context(targetCaller), fromOrigin: origin, scope: 'pending' });
+  assert.equal(rest.adoptedCount, 1);
+  assert.equal(rest.tasks[0].id, discQueued.id);
+  assert.equal(f.store.tasks.get(discQueued.id).origin, targetCaller);
+  assert.equal(f.store.tasks.get(discQueued.id).awaitingDelegate, false);
+  assert.ok(f.supervisor.started.includes(discQueued.id));
+  assert.equal(f.store.tasks.get(doneUnrelated.id).origin, origin);
+
+  // Old conversation loses ownership; new conversation owns inspection and control.
+  await assert.rejects(f.control(childBlocked.id, 'resume', { note: 'retry' }, origin), /没有这项派单/);
+  await f.control(childBlocked.id, 'resume', { note: 'adopted retry' }, targetCaller);
+  assert.equal(f.status(childBlocked.id), 'starting');
+});

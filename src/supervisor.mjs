@@ -251,6 +251,119 @@ export class Supervisor {
     return { total:all.length, offset, tasks:all.slice(offset,offset+40).map(t => this.store.view(t)) };
   }
 
+  adopt(a) {
+    const caller = owner(a);
+    if (!Array.isArray(a.roots) || !a.roots.length) throw Error('请在反重力项目中接管任务。当前对话没有挂载工作目录。');
+    const callerRoots = a.roots.map(root => {
+      try { return realWorkspacePath(root); } catch { return root; }
+    });
+    const inWorkspace = task => {
+      if (task.host) return false;
+      const path = task.repoRoot || task.cwd;
+      if (!path) return false;
+      let resolved = path;
+      try { resolved = realWorkspacePath(path); } catch { /* Keep stored path if directory moved. */ }
+      return callerRoots.some(root => inside(root, resolved));
+    };
+    const remoteAllowed = (originTasks, explicitId) => {
+      if (a.includeRemote === false) return false;
+      if (explicitId || a.includeRemote === true) return true;
+      return originTasks.some(inWorkspace) || originTasks.every(t => !!t.host);
+    };
+
+    if (!a.fromOrigin && !a.id) {
+      const byOrigin = new Map();
+      for (const task of this.store.tasks.values()) {
+        if (task.origin === caller) continue;
+        if (!byOrigin.has(task.origin)) byOrigin.set(task.origin, []);
+        byOrigin.get(task.origin).push(task);
+      }
+      const sessions = [];
+      for (const [origin, originTasks] of byOrigin) {
+        const allowRemote = remoteAllowed(originTasks, false);
+        const visible = originTasks.filter(t => (t.host ? allowRemote : inWorkspace(t)));
+        if (!visible.length) continue;
+        const counts = { running: 0, queued: 0, review: 0, blocked: 0, waiting_user: 0, host: 0, done: 0, cancelled: 0 };
+        const pendingTasks = [];
+        let latestUpdated = '', latestTitle = '';
+        for (const task of visible) {
+          if (active.has(task.status)) counts.running++;
+          else if (counts[task.status] !== undefined) counts[task.status]++;
+          if (task.updated > latestUpdated) {
+            latestUpdated = task.updated;
+            latestTitle = task.title;
+          }
+          if (!terminal.has(task.status)) {
+            pendingTasks.push({
+              id: task.id, title: task.title, status: task.status, kind: task.kind || 'execution',
+              cwd: task.cwd, host: task.host ?? null, updated: task.updated, noticeId: task.noticeId ?? null,
+            });
+          }
+        }
+        pendingTasks.sort((x, y) => y.updated.localeCompare(x.updated));
+        sessions.push({
+          origin, total: visible.length, counts, latestUpdated, latestTitle,
+          pendingTasks: pendingTasks.slice(0, 12),
+        });
+      }
+      sessions.sort((x, y) => y.latestUpdated.localeCompare(x.latestUpdated));
+      return { caller, sessions: sessions.slice(0, 20) };
+    }
+
+    let fromOrigin = a.fromOrigin || null;
+    let rootTask = null;
+    if (a.id) {
+      rootTask = this.store.tasks.get(a.id);
+      if (!rootTask) throw Error('找不到指定的任务：' + a.id);
+      if (fromOrigin && rootTask.origin !== fromOrigin) throw Error('指定任务不属于该原对话：' + fromOrigin);
+      fromOrigin = rootTask.origin;
+      if (!rootTask.host && !inWorkspace(rootTask)) {
+        throw Error('被接管任务的工作目录必须位于当前反重力对话挂载的工作区。');
+      }
+    }
+    if (fromOrigin === caller) return { adoptedCount: 0, fromOrigin, tasks: [] };
+
+    const originTasks = [...this.store.tasks.values()].filter(t => t.origin === fromOrigin);
+    if (!originTasks.length) throw Error('找不到该原对话的派单任务：' + fromOrigin);
+
+    const allowRemote = remoteAllowed(originTasks, !!rootTask);
+    const eligible = originTasks.filter(task => (task.host ? allowRemote : inWorkspace(task)));
+    if (!eligible.length) throw Error('原对话没有位于当前工作区的可接管任务。');
+
+    const collectClosure = (seeds, strict) => {
+      const byId = new Map(eligible.map(t => [t.id, t]));
+      const closure = new Map();
+      const queue = [...seeds];
+      while (queue.length) {
+        const item = queue.pop();
+        if (!item || closure.has(item.id)) continue;
+        if (!byId.has(item.id)) {
+          if (strict) throw Error('被接管任务的上游依赖不在当前工作区：' + item.id);
+          continue;
+        }
+        closure.set(item.id, item);
+        for (const depId of item.dependsOn || []) {
+          const dep = this.store.tasks.get(depId);
+          if (dep?.origin === fromOrigin) queue.push(dep);
+        }
+      }
+      return [...closure.values()];
+    };
+    const selected = rootTask ? collectClosure([rootTask], true)
+      : a.scope === 'pending' ? collectClosure(eligible.filter(t => !terminal.has(t.status)), false)
+      : eligible;
+
+    if (!selected.length) return { adoptedCount: 0, fromOrigin, tasks: [] };
+    selected.sort((x, y) => Number(terminal.has(x.status)) - Number(terminal.has(y.status)) || y.updated.localeCompare(x.updated));
+    const adopted = this.store.adoptTasks(selected, caller);
+    this.schedule();
+    return {
+      adoptedCount: adopted.length,
+      fromOrigin,
+      tasks: adopted.map(t => ({ ...this.store.view(t), ...(t.noticeId ? { noticeId: t.noticeId } : {}) })),
+    };
+  }
+
   schedule() {
     if (this.closing || this.runs.size >= this.store.maxConcurrent) return;
     const owners = this.store.writeOwners();

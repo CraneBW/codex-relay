@@ -2,7 +2,7 @@
   "codex-relay-context": {
     "enabled": true,
     "PreToolUse": [{
-      "matcher": "(^relay_|^mcp_.*codex[-_]relay.*_relay_)(dispatch|discuss|control|inspect)$",
+      "matcher": "(^relay_|^mcp_.*codex[-_]relay.*_relay_)(dispatch|discuss|control|inspect|adopt)$",
       "hooks": [{"type": "command", "command": "/bin/sh ./scripts/run-node.sh ./scripts/context.mjs"}]
     }]
   }

@@ -38,9 +38,10 @@ export class WorkerClient {
   request(method, args, signal) {
     // These calls must never reach a pre-SSH worker as ordinary methods.
     const requiresUpdatedWorker = (['dispatch', 'discuss'].includes(method) && args.host && args.host !== 'local') ||
-      (method === 'control' && args.action === 'resume') || (method === 'inspect' && args.review);
+      (method === 'control' && args.action === 'resume') || (method === 'inspect' && args.review) || method === 'adopt';
     const wireMethod = requiresUpdatedWorker ? 'v2/' + method : method;
-    const replayable = method === 'templates' || method === 'board' || (method === 'inspect' && !args.review);
+    const replayable = method === 'templates' || method === 'board' ||
+      (method === 'inspect' && !args.review) || (method === 'adopt' && !args.fromOrigin && !args.id);
     return new Promise((resolve, reject) => {
       if (this.#closed) { reject(disconnected()); return; }
       if (signal?.aborted) { reject(Error('视图或请求已关闭。')); return; }
