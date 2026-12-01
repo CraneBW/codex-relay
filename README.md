@@ -43,7 +43,7 @@ node scripts/install.mjs
 - `relay_dispatch` 支持独立指定 `model` 和 `effort`，省略的参数按难度取默认值。例如只指定 `effort: low` 时，默认仍用 Sol。编码任务 `resume` 时也可以独立指定两项。给出 `difficulty` 时，省略的参数按新难度取默认值。省略 `difficulty` 时，省略的参数沿用上一轮。需要更强能力时，派单或续跑可显式指定 `model: 'gpt-6.2-astra'`，并配合 `effort: 'max'`。Terra 可用 `ultra`，Luna、Sol 和 Astra 最高 `max`。
 - 同目录只读任务可以并发，包括 Astra Max 讨论。工作目录互不包含的写任务也可并发。默认同一目录或上下级目录的共享写任务排队，面板展示排队原因及占锁任务。
 - Git 仓库内的 `relay_dispatch(mode: 'write', worktree: true)` 使用启动时 HEAD 建立独立工作树，同目录写任务可并发。待验收详情展示相对起始提交的 Diff。默认 `accept` 将任务结果以一个提交合入主工作区并清理副本。冲突或会被覆盖的本地改动会阻止合并，并返回涉及文件和工作树路径供反重力处理。使用 `accept(mergeStrategy: 'skip')` 可只验收，副本保留至过期清理。自动合并需要 Git 2.38 或更新版本。
-- 后台组件默认同时运行最多 4 个 Codex 进程。通过环境变量 `CODEX_RELAY_MAX_CONCURRENT` 设置正整数上限。可运行的任务超出上限时，`waitInfo.kind` 为 `concurrency`，`blockers` 列出占用槽位的任务。进程退出后自动调度排队任务。
+- 后台组件默认同时运行最多 10 个 Codex 进程。通过环境变量 `CODEX_RELAY_MAX_CONCURRENT` 设置正整数上限。可运行的任务超出上限时，`waitInfo.kind` 为 `concurrency`，`blockers` 列出占用槽位的任务。进程退出后自动调度排队任务。
 - `relay_dispatch` 和 `relay_discuss` 可以用同一对话内的 `graphId` 组成任务依赖图。`graphTitle` 设置任务群标题，`nodeLabel` 设置节点短名。先派独立节点，再以任务 UUID 或 `requestKey` 填写下游的 `dependsOn`。上游进入 `review` 后由反重力逐项验收，全部 `accept` 后下游自动参与调度。首次启动时会收到已验收上游的结论、证据与验收备注，讨论上游还会传递分歧与限制和已有的子代理交接纪要。单条结论、证据和验收备注分别最多传递 1200、1600 和 1000 字符，上游上下文合计最多 12000 字符。
 - `relay_control(action: 'cancel')` 默认只取消指定任务。传 `cascade: true` 会一并取消同一对话内仍处于 `queued` 的直接和间接下游，并记录取消原因。已结束的任务也可作为级联起点。
 - 反重力可以邀请 **Astra Max** 讨论实验、结果和方案。提供具体问题、初步判断和可核对的材料。讨论和追问固定使用 gpt-6.2-astra、max 和只读权限。交回后由原主对话审核。

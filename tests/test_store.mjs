@@ -53,6 +53,16 @@ test('persist round-trips tasks, notices and discussion messages across reopen',
   assert.deepEqual(detail.discussion.map(m => [m.speaker, m.body, m.actor]), [['反重力', 'why?', 'main']]);
 });
 
+test('Store defaults to 10 concurrent tasks when CODEX_RELAY_MAX_CONCURRENT is unset', t => {
+  const previous = process.env.CODEX_RELAY_MAX_CONCURRENT;
+  delete process.env.CODEX_RELAY_MAX_CONCURRENT;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_RELAY_MAX_CONCURRENT;
+    else process.env.CODEX_RELAY_MAX_CONCURRENT = previous;
+  });
+  assert.equal(fixture(t).open().maxConcurrent, 10);
+});
+
 test('persist rolls back in-memory notice fields when the write fails', t => {
   const store = fixture(t).open();
   const record = task();

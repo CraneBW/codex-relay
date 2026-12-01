@@ -127,7 +127,7 @@ export class Store {
     this.db = new DatabaseSync(join(dir, 'tasks.sqlite'));
     this.worktreesDir = worktreesPath(dir);
     const concurrency = Number(process.env.CODEX_RELAY_MAX_CONCURRENT);
-    this.maxConcurrent = Number.isSafeInteger(concurrency) && concurrency > 0 ? concurrency : 4;
+    this.maxConcurrent = Number.isSafeInteger(concurrency) && concurrency > 0 ? concurrency : 10;
     this.db.exec(`
       PRAGMA busy_timeout=5000;
       PRAGMA journal_mode=WAL;
