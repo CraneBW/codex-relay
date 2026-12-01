@@ -1058,6 +1058,10 @@ def check_telemetry(m):
     delta = m.call('relay_board_changes', {**listing, **hints, 'selected': task})
     assert delta.keys() == {'revision', 'total', 'offset', 'selected'}
     assert delta['selected']['diffUnchanged'] and 'diff' not in delta['selected']
+    deferred = m.call('relay_board_changes', {**listing, **hints, 'selected': task, 'includeDiff': False})['selected']
+    assert deferred['diffDeferred'] and 'diff' not in deferred
+    assert deferred['diffKey'] == hints['knownDiffKey'] and deferred['changedFilesCount'] == 1
+    assert deferred['changedFiles'] == second['changedFiles'] and not deferred['diffTruncated']
     assert m.call('relay_board', {}) == {'total': first_packet['total']}
     with sqlite3.connect(TEMP / 'state' / 'tasks.sqlite') as db:
         persisted = json.loads(db.execute('SELECT body FROM tasks WHERE id=?', (task,)).fetchone()[0])
@@ -1282,17 +1286,19 @@ def check_stale_worker():
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(str(path)); server.listen(); server.settimeout(8)
     def respond():
-        with server.accept()[0] as connection:
-            with connection.makefile() as reader:
-                requests.append(json.loads(reader.readline()))
-            connection.sendall(json.dumps({'error': '未知方法。'}).encode() + b'\n')
+        for response in ({'result': {'total': 0}}, {'error': '未知方法。'}):
+            with server.accept()[0] as connection:
+                with connection.makefile() as reader:
+                    requests.append(json.loads(reader.readline()))
+                connection.sendall(json.dumps(response).encode() + b'\n')
     responder = threading.Thread(target=respond, daemon=True)
     responder.start()
     m = MCP()
     try:
         rejected(lambda: m.call('relay_dispatch', {'requestKey':'stale','title':'stale','goal':'QUICK',
             'host':'fixture-arch', 'cwd':str(PROJECT)}), '仍在使用旧版')
-        assert requests[0]['method'] == 'v2/dispatch'
+        assert requests[0]['method'] == 'board' and requests[0]['args']['summaryOnly']
+        assert requests[1]['method'] == 'v2/dispatch' and 'id' not in requests[1]
     finally:
         m.close(); responder.join(timeout=9); server.close(); path.unlink()
     print('PASS an unreloaded worker rejects SSH instead of interpreting it as a local task')
@@ -1466,13 +1472,21 @@ def check():
             ("legacy-astra-ultra", astra, "max", default_write),
         ]
         for how, model, effort, access in recovery_cases:
-            args = dict(requestKey=how, title=how, goal="HOLD " + how, graphId="recovery",
+            goal = "HOLD crash TELEMETRY_LARGE STREAM_RECOVERY" if how == "crash" else "HOLD " + how
+            args = dict(requestKey=how, title=how, goal=goal, graphId="recovery",
                         model=model, effort=effort, permission=access[0])
             t=m.scoped("relay_dispatch",args)["id"];until(lambda: m.inspect(t)["command"])
             thread=m.inspect(t)["threadId"];n=len(messages())
             if how == "crash":
+                def cold_diff():
+                    with sqlite3.connect(TEMP / "state" / "tasks.sqlite") as db:
+                        return db.execute("SELECT diff FROM task_diffs WHERE id=?", (t,)).fetchone()
+                streamed_diff, = until(cold_diff)
                 with sqlite3.connect(TEMP / "state" / "tasks.sqlite") as db:
-                    live = json.loads(db.execute("SELECT body FROM tasks WHERE id=?", (t,)).fetchone()[0])
+                    hot, = db.execute("SELECT body FROM tasks WHERE id=?", (t,)).fetchone()
+                live = json.loads(hot)
+                assert len(hot.encode()) < 4096 and 'diff' not in live and len(streamed_diff) == 131072
+                assert live['diffTruncated'] and live['changedFiles']
                 assert live["birth"] and not process_exited(live["pid"])
                 worker.kill(); worker.wait(timeout=10)
                 assert not process_exited(live["pid"])
@@ -1489,6 +1503,13 @@ def check():
             worker=start_worker();notice(t,n)
             if how == "crash":
                 until(lambda: process_exited(live["pid"]))
+                view = m.inspect(t)
+                assert view['diff'] == streamed_diff and view['changedFiles'] == live['changedFiles'] and view['diffTruncated']
+                assert cold_diff() is None
+                with sqlite3.connect(TEMP / "state" / "tasks.sqlite") as db:
+                    merged, = db.execute("SELECT body FROM tasks WHERE id=?", (t,)).fetchone()
+                assert json.loads(merged)['diff'] == streamed_diff
+                print("PASS SIGKILL preserves the streamed diff and the recovered task folds it back into tasks.body")
             recovered, _ = check_profile(m, t, model, effort, "standard", "thread/resume")
             assert recovered==thread and m.scoped("relay_dispatch",args)["id"]==t
             assert check_access(m, t, access, "thread/resume") == thread

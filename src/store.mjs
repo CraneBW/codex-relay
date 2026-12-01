@@ -32,13 +32,11 @@ const matchesStatus = (status, filter) => filter === 'all' ||
   (filter === 'attention' && (blocked.has(status) || status === 'review')) ||
   (filter === 'done' && status === 'done');
 
-function matchesQuery(task, words) {
-  if (!words.length) return true;
+function searchText(task) {
   const { id, title, nodeLabel, graphTitle, graphId, model, effort, cwd, mode, status, template } = task;
   const { permission, sandbox, approvalPolicy } = sessionPermission({ mode }, task);
-  const text = [id, title, nodeLabel, graphTitle, graphId, model, modelName(model), effort, cwd, task.host, task.sessionName, template,
+  return [id, title, nodeLabel, graphTitle, graphId, model, modelName(model), effort, cwd, task.host, task.sessionName, template,
     permission, sandbox, approvalPolicy, status].join(' ').toLowerCase();
-  return words.every(word => text.includes(word));
 }
 
 const tokenFields = ['totalTokens', 'inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens',
@@ -94,12 +92,33 @@ function addTaskStats(stats, task) {
   }
 }
 
+function topologyKey(task) {
+  return JSON.stringify([task.origin, task.cwd, task.host, task.title, task.nodeLabel, task.graphId, task.graphTitle,
+    task.status, task.mode, task.worktree, holdsWriteLock(task), task.dependsOn, task.awaitingDelegate]);
+}
+
+function statsKey(task) {
+  return JSON.stringify([task.created, task.status, task.difficulty, task.durationMs, task.usage,
+    task.model, task.modelUsage, task.turns]);
+}
+
+const taskOrder = (a, b) => Number(terminal.has(a.status)) - Number(terminal.has(b.status)) ||
+  b.updated.localeCompare(a.updated);
+
 export class Store {
   #syncMode = 'FULL';
   #persisted = new WeakMap();
   #diffs = new WeakMap();
+  #coldDiffs = new Map();
+  #derived = new WeakMap();
+  #indexed = new WeakMap();
+  #topology;
+  #global;
+  #ordered;
   #boardCache;
   #upsertTask;
+  #upsertDiff;
+  #deleteDiff;
   #deleteNotices;
   #discussionCount;
   #discussionPage;
@@ -116,6 +135,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS tasks (
         id TEXT PRIMARY KEY, origin TEXT NOT NULL, request_key TEXT NOT NULL, body TEXT NOT NULL,
         UNIQUE(origin,request_key)
+      );
+      CREATE TABLE IF NOT EXISTS task_diffs (
+        id TEXT PRIMARY KEY, diff TEXT NOT NULL, updated INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS notices (
         id TEXT PRIMARY KEY, task_id TEXT NOT NULL, origin TEXT NOT NULL, status TEXT NOT NULL,
@@ -136,14 +158,23 @@ export class Store {
       SELECT 1 FROM tasks WHERE tasks.id=notices.task_id
         AND json_extract(tasks.body, '$.noticeId')=notices.id AND json_extract(tasks.body, '$.status')=notices.status
     )`);
-    this.tasks = new Map(this.db.prepare('SELECT body FROM tasks ORDER BY rowid').all().map(row => {
+    this.tasks = new Map(this.db.prepare(
+      'SELECT tasks.body, task_diffs.diff FROM tasks LEFT JOIN task_diffs USING(id) ORDER BY tasks.rowid'
+    ).all().map(row => {
       const task = JSON.parse(row.body);
+      if (row.diff !== null) {
+        // SQLite's JS text binding cannot round-trip embedded NULs or lone UTF-16 surrogates.
+        const diff = typeof row.diff === 'string' ? row.diff : Buffer.from(row.diff).toString('utf16le');
+        if (!Object.hasOwn(task, 'diff')) task.diff = diff;
+        this.#coldDiffs.set(task.id, diff);
+      }
       if (process.platform === 'darwin' && !task.host) {
         try { task.cwd = realWorkspacePath(task.cwd); } catch { /* The workspace may have been removed. */ }
       }
       task.commands ??= task.command ? [task.command] : [];
       if (task.commands.length) task.command = task.commands.at(-1);
       this.#rememberCommit(task);
+      this.#indexChange(task, false);
       return [task.id, task];
     }));
     this.changes = new EventEmitter();
@@ -181,7 +212,7 @@ export class Store {
       this.#sync('FULL');
       this.db.exec('BEGIN IMMEDIATE');
       inTransaction = true;
-      const statements = ['tasks WHERE id', 'notices WHERE task_id', 'discussion_messages WHERE task_id']
+      const statements = ['tasks WHERE id', 'task_diffs WHERE id', 'notices WHERE task_id', 'discussion_messages WHERE task_id']
         .map(target => this.db.prepare('DELETE FROM ' + target + '=?'));
       for (const task of removed) for (const statement of statements) statement.run(task.id);
       this.db.exec('COMMIT');
@@ -193,7 +224,9 @@ export class Store {
       clearTimeout(this.previewTimers.get(task.id));
       this.previewTimers.delete(task.id);
       this.tasks.delete(task.id);
+      this.#coldDiffs.delete(task.id);
     }
+    this.#topology = this.#global = this.#ordered = undefined;
     this.sequence++;
     this.changes.emit('change');
     this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
@@ -222,6 +255,8 @@ export class Store {
 
   #persist(task, notice, message, noticeState, streaming) {
     const snapshot = ['updated', 'noticeId', 'delivery'].map(key => [key, Object.getOwnPropertyDescriptor(task, key)]);
+    const cold = this.#coldDiffs.get(task.id);
+    const split = streaming && typeof task.diff === 'string' && task.diff.length > 0;
     let inTransaction = false;
     try {
       this.#sync(streaming ? 'NORMAL' : 'FULL');
@@ -240,8 +275,16 @@ export class Store {
         ON CONFLICT(task_id,message_key) DO UPDATE SET body=excluded.body WHERE ?`)
         .run(task.id, message.key, message.speaker, clip(message.text, 16000), task.updated,
           message.actor ?? (message.speaker === 'Astra Max' ? 'astra' : 'main'), Number(!!message.amend));
+      if (split && task.diff !== cold) {
+        const diff = task.diff.isWellFormed() && !task.diff.includes('\0') ? task.diff : Buffer.from(task.diff, 'utf16le');
+        (this.#upsertDiff ??= this.db.prepare(`INSERT INTO task_diffs VALUES(?,?,?)
+          ON CONFLICT(id) DO UPDATE SET diff=excluded.diff, updated=excluded.updated`)).run(task.id, diff, Date.parse(task.updated));
+      } else if (!split && cold !== undefined) {
+        (this.#deleteDiff ??= this.db.prepare('DELETE FROM task_diffs WHERE id=?')).run(task.id);
+      }
+      const body = split ? { ...task, diff: undefined } : task;
       (this.#upsertTask ??= this.db.prepare('INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body'))
-        .run(task.id, task.origin, task.requestKey, JSON.stringify(task));
+        .run(task.id, task.origin, task.requestKey, JSON.stringify(body));
       if (!streaming) {
         (this.#deleteNotices ??= this.db.prepare('DELETE FROM notices WHERE task_id=? AND delivered<>0 AND (id IS NOT ? OR status<>?)'))
           .run(task.id, task.noticeId ?? null, task.status);
@@ -257,7 +300,10 @@ export class Store {
     }
     clearTimeout(this.previewTimers.get(task.id));
     this.previewTimers.delete(task.id);
+    if (split) this.#coldDiffs.set(task.id, task.diff);
+    else this.#coldDiffs.delete(task.id);
     this.tasks.set(task.id, task);
+    this.#indexChange(task, !!message);
     if (!streaming) this.#rememberCommit(task);
     this.sequence++;
     this.changes.emit('change');
@@ -266,6 +312,7 @@ export class Store {
 
   preview(task) {
     // Batch streaming stdout. Command completion, ownership and notices still commit immediately.
+    this.#invalidateView(task);
     if (this.previewTimers.has(task.id)) return;
     this.previewTimers.set(task.id, setTimeout(() => {
       this.previewTimers.delete(task.id);
@@ -385,9 +432,9 @@ export class Store {
     return snapshot.concurrency;
   }
 
-  view(task, detail = false, { discussionLimit = defaultDiscussionLimit, discussionOffset = 0 } = {}, snapshot) {
-    const { id, title, cwd, mode, model, effort, status, current, updated, delivery, noticeId, created } = task;
-    const summary = { id, title, cwd, mode, model, effort, difficulty:task.difficulty || null,
+  #summary(task, snapshot) {
+    const { id, title, cwd, mode, model, effort, status, current, updated, delivery, created } = task;
+    return { id, title, cwd, mode, model, effort, difficulty:task.difficulty || null,
       host: task.host ?? null, executionCwd: task.executionCwd || cwd, sessionName: task.sessionName ?? null,
       ...(task.template ? { template: task.template } : {}),
       ...sessionPermission({ mode }, task),
@@ -401,19 +448,97 @@ export class Store {
       worktreeCleanedAt: task.worktreeCleanedAt ?? null, worktreeCleanupError: task.worktreeCleanupError ?? null,
       usage: task.usage ?? emptyUsage(), contextTokens: task.contextTokens ?? null, modelUsage: taskModels(task),
       changedFilesCount: task.changedFiles?.length ?? 0 };
+  }
+
+  #entry(task) {
+    let entry = this.#derived.get(task);
+    if (!entry) {
+      entry = { pages: new Map() };
+      this.#derived.set(task, entry);
+    }
+    return entry;
+  }
+
+  #invalidateView(task) {
+    const entry = this.#derived.get(task);
+    if (entry) entry.summary = entry.detail = undefined;
+  }
+
+  #indexChange(task, message) {
+    const next = { topology:topologyKey(task), stats:statsKey(task), updated:task.updated, status:task.status };
+    const previous = this.#indexed.get(task);
+    this.#indexed.set(task, next);
+    this.#invalidateView(task);
+    const entry = this.#derived.get(task);
+    if (entry) {
+      entry.search = undefined;
+      if (message) entry.pages.clear();
+    }
+    if (previous?.updated !== next.updated || previous?.status !== next.status) this.#ordered = undefined;
+    const statsChanged = previous?.stats !== next.stats;
+    if (statsChanged) this.#global = undefined;
+    if (previous?.topology !== next.topology) this.#topology = undefined;
+    else if (this.#topology) {
+      for (const graph of this.#topology.graphsByTask.get(task.id) ?? []) {
+        graph.view = undefined;
+        if (statsChanged) graph.stats = undefined;
+        this.#topology.graphViews = undefined;
+      }
+    }
+  }
+
+  #day(task) {
+    const entry = this.#entry(task);
+    if (!Object.hasOwn(entry, 'day') || entry.created !== task.created) {
+      entry.created = task.created;
+      entry.day = taskDay(task.created);
+    }
+    return entry.day;
+  }
+
+  #boardSummary(task, snapshot) {
+    const entry = this.#entry(task);
+    const queue = task.status === 'queued' ? snapshot : null;
+    if (!entry.summary || entry.queue !== queue) {
+      entry.queue = queue;
+      entry.summary = Object.freeze(this.#summary(task, snapshot));
+    }
+    return entry.summary;
+  }
+
+  view(task, detail = false, { discussionLimit = defaultDiscussionLimit, discussionOffset = 0 } = {}, snapshot) {
+    const summary = this.#summary(task, snapshot);
     if (!detail) return summary;
-    const isDiscussion = task.kind === 'discussion';
-    const discussionTotal = isDiscussion ? (this.#discussionCount ??= this.db.prepare('SELECT COUNT(*) AS total FROM discussion_messages WHERE task_id=?'))
-      .get(task.id).total : 0;
-    const discussion = isDiscussion ? (this.#discussionPage ??= this.db.prepare(
+    return this.#detail(task, summary, discussionLimit, discussionOffset,
+      [...this.tasks.values()].filter(t => t.origin === task.origin && t.dependsOn?.includes(task.id)));
+  }
+
+  #discussion(task, limit, offset, pages) {
+    if (task.kind !== 'discussion') return { discussion: [], discussionTotal: 0 };
+    const key = limit + '/' + offset;
+    if (pages?.has(key)) return pages.get(key);
+    const discussionTotal = (this.#discussionCount ??= this.db.prepare(
+      'SELECT COUNT(*) AS total FROM discussion_messages WHERE task_id=?')).get(task.id).total;
+    const discussion = (this.#discussionPage ??= this.db.prepare(
       `SELECT speaker,body,at,CASE WHEN speaker='Astra Max' THEN 'astra' ELSE actor END AS actor
        FROM discussion_messages WHERE task_id=? ORDER BY rowid DESC LIMIT ? OFFSET ?`
-    )).all(task.id, Math.min(maxDiscussionLimit, Math.max(1, discussionLimit)), discussionOffset).reverse() : [];
+    )).all(task.id, limit, offset).reverse();
+    const page = { discussion, discussionTotal };
+    if (pages) {
+      if (pages.size === 4) pages.delete(pages.keys().next().value);
+      pages.set(key, page);
+    }
+    return page;
+  }
+
+  #detail(task, summary, limit, discussionOffset, downstreams, pages) {
+    const { discussion, discussionTotal } = this.#discussion(task,
+      Math.min(maxDiscussionLimit, Math.max(1, limit)), discussionOffset, pages);
     const upstreams = summary.dependsOn.map(id => this.tasks.get(id)).filter(t => t?.origin === task.origin).map(reference);
-    const downstreams = [...this.tasks.values()].filter(t => t.origin === task.origin && t.dependsOn?.includes(id)).map(reference);
-    return { ...summary, goal: task.goal, threadId: task.threadId, upstreams, downstreams,
+    return { ...summary, goal: task.goal, threadId: task.threadId, upstreams, downstreams: downstreams.map(reference),
       ...(task.template ? { acceptanceCriteria: task.acceptanceCriteria } : {}),
-      result: task.result, command: task.command, commands: task.commands, events: task.events, noticeId, discussion, discussionTotal, discussionOffset,
+      result: task.result, command: task.command, commands: task.commands, events: task.events, noticeId: task.noticeId,
+      discussion, discussionTotal, discussionOffset,
       discussionTruncated: discussionOffset + discussion.length < discussionTotal, handoff: task.handoff || null,
       deliveryError: task.deliveryError || '', turnId: task.turnId, turns: task.turns ?? null,
       startedAt: task.startedAt ?? null, finishedAt: task.finishedAt ?? null, durationMs: task.durationMs ?? null,
@@ -425,45 +550,65 @@ export class Store {
     return this.#boardCache;
   }
 
-  graphs(snapshot) {
-    const cache = this.#boardState();
-    if (cache.graphs) return cache.graphs;
-    snapshot ??= (cache.snapshot ??= this.queueSnapshot());
-    const graphs = new Map();
-    for (const t of this.tasks.values()) {
-      if (!t.graphId) continue;
-      const key = JSON.stringify([t.origin, t.graphId]);
-      if (!graphs.has(key)) graphs.set(key, { origin: t.origin, graphId: t.graphId, graphTitle: null, nodes: [], stats: taskStats() });
-      const graph = graphs.get(key);
-      graph.graphTitle ||= t.graphTitle || null;
-      graph.nodes.push(this.view(t, false, undefined, snapshot));
-      addTaskStats(graph.stats, t);
-    }
-    for (const graph of graphs.values()) {
-      const members = new Set(graph.nodes.map(t => t.id));
-      const sources = new Set();
-      for (const node of graph.nodes) {
-        for (const id of node.dependsOn) if (this.tasks.get(id)?.origin === graph.origin) sources.add(id);
-        // Lock blockers are already visible in the board's queue information, including across conversations.
-        if (node.waitInfo?.kind === 'write_lock') for (const blocker of node.waitInfo.blockers) sources.add(blocker.id);
-      }
-      graph.externalNodes = [...sources].filter(id => !members.has(id))
-        .map(id => this.view(this.tasks.get(id), false, undefined, snapshot));
-    }
-    return cache.graphs = [...graphs.values()];
-  }
-
-  #globalBoard(cache) {
-    if (cache.global) return cache.global;
-    const stats = taskStats(), days = new Map(), workspaces = new Set();
-    let hasGraphs = false;
+  #boardTopology() {
+    if (this.#topology?.maxConcurrent === this.maxConcurrent) return this.#topology;
+    const snapshot = this.queueSnapshot(), workspaces = new Set(), downstreams = new Map(), groups = new Map();
     for (const task of this.tasks.values()) {
       if (task.cwd) workspaces.add(task.cwd);
-      hasGraphs ||= !!task.graphId;
-      addTaskStats(stats, task);
-      addDailyStats(days, taskDay(task.created), task);
+      for (const id of new Set(task.dependsOn)) {
+        if (this.tasks.get(id)?.origin !== task.origin) continue;
+        if (!downstreams.has(id)) downstreams.set(id, []);
+        downstreams.get(id).push(task);
+      }
+      if (!task.graphId) continue;
+      const key = JSON.stringify([task.origin, task.graphId]);
+      if (!groups.has(key)) groups.set(key, { origin:task.origin, graphId:task.graphId, graphTitle:null, members:[] });
+      const graph = groups.get(key);
+      graph.graphTitle ||= task.graphTitle || null;
+      graph.members.push(task);
     }
-    return cache.global = { stats, timeline:recentDays(days), workspaces:[...workspaces].sort(), hasGraphs };
+    return this.#topology = { maxConcurrent:this.maxConcurrent, snapshot, workspaces:[...workspaces].sort(),
+      downstreams, groups, graphsByTask:new Map() };
+  }
+
+  graphs() {
+    const topology = this.#boardTopology();
+    if (topology.graphViews) return topology.graphViews;
+    const { groups, snapshot, graphsByTask } = topology;
+    return topology.graphViews = Array.from(groups.values(), graph => {
+      if (graph.view) return graph.view;
+      const { origin, graphId, graphTitle, members } = graph;
+      const nodes = members.map(task => this.#boardSummary(task, snapshot));
+      if (!graph.external) {
+        const memberIds = new Set(nodes.map(t => t.id));
+        const sources = new Set();
+        for (const node of nodes) {
+          for (const id of node.dependsOn) if (this.tasks.get(id)?.origin === origin) sources.add(id);
+          if (node.waitInfo?.kind === 'write_lock') for (const blocker of node.waitInfo.blockers) sources.add(blocker.id);
+        }
+        graph.external = [...sources].filter(id => !memberIds.has(id)).map(id => this.tasks.get(id));
+        for (const task of [...members, ...graph.external]) {
+          if (!graphsByTask.has(task.id)) graphsByTask.set(task.id, new Set());
+          graphsByTask.get(task.id).add(graph);
+        }
+      }
+      if (!graph.stats) {
+        graph.stats = taskStats();
+        for (const task of members) addTaskStats(graph.stats, task);
+      }
+      return graph.view = { origin, graphId, graphTitle, nodes, stats:graph.stats,
+        externalNodes:graph.external.map(task => this.#boardSummary(task, snapshot)) };
+    });
+  }
+
+  #globalBoard() {
+    if (this.#global) return this.#global;
+    const stats = taskStats(), days = new Map();
+    for (const task of this.tasks.values()) {
+      addTaskStats(stats, task);
+      addDailyStats(days, this.#day(task), task);
+    }
+    return this.#global = { stats, timeline:recentDays(days) };
   }
 
   #diffKey(task) {
@@ -476,9 +621,9 @@ export class Store {
     return key;
   }
 
-  board({ selected, limit = 40, offset = 0, discussionLimit, discussionOffset,
+  board({ selected, limit = 40, offset = 0, discussionLimit = defaultDiscussionLimit, discussionOffset = 0,
     filter = 'all', query = '', workspace, includeGraphs = true, summaryOnly = false, autoSelect = false,
-    knownRevision, templatesVersion, knownDiffKey } = {}) {
+    knownRevision, templatesVersion, knownDiffKey, includeDiff = true } = {}) {
     const total = this.tasks.size;
     if (summaryOnly) return { total };
 
@@ -491,21 +636,30 @@ export class Store {
       if (incremental) metadata.templatesVersion = version;
     }
 
-    const cache = this.#boardState();
-    const snapshot = cache.snapshot ??= this.queueSnapshot();
+    const topology = this.#boardTopology();
+    const { snapshot } = topology;
     let task = this.tasks.get(selected);
     const detail = () => {
       if (!task) return null;
-      const view = this.view(task, true, { discussionLimit, discussionOffset }, snapshot);
-      if (incremental) view.detailVersion =
-        `${this.revision}:${discussionLimit ?? defaultDiscussionLimit}:${discussionOffset ?? 0}`;
+      const entry = this.#entry(task);
+      let cached = entry.detail;
+      if (cached?.snapshot !== snapshot || cached.limit !== discussionLimit || cached.offset !== discussionOffset) {
+        const view = this.#detail(task, this.#boardSummary(task, snapshot), discussionLimit, discussionOffset,
+          topology.downstreams.get(task.id) ?? [], entry.pages);
+        cached = entry.detail = { snapshot, limit:discussionLimit, offset:discussionOffset, view:Object.freeze(view) };
+      }
+      const deferred = includeDiff === false && !!task.diff && cached.view.changedFilesCount > 0;
+      if (!incremental && !deferred) return cached.view;
+      const view = { ...cached.view };
+      if (incremental) view.detailVersion = `${this.revision}:${discussionLimit}:${discussionOffset}`;
       const key = incremental ? this.#diffKey(task) : undefined;
-      if (key) {
-        view.diffKey = key;
-        if (key === knownDiffKey) {
-          delete view.diff;
-          view.diffUnchanged = true;
-        }
+      if (key) view.diffKey = key;
+      if (deferred) {
+        delete view.diff;
+        view.diffDeferred = true;
+      } else if (key && key === knownDiffKey) {
+        delete view.diff;
+        view.diffUnchanged = true;
       }
       return view;
     };
@@ -516,28 +670,37 @@ export class Store {
       try { workspace = realWorkspacePath(workspace); } catch { /* A removed workspace can still be filtered by path. */ }
     }
     const words = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
-    const matches = [];
-    const global = this.#globalBoard(cache);
+    const global = this.#globalBoard();
     const filtered = filter !== 'all' || !!workspace || words.length > 0;
-    const filteredStats = filtered ? taskStats() : global.stats;
-    const filteredDays = new Map();
-    for (const task of this.tasks.values()) {
-      if (matchesStatus(task.status, filter) && (!workspace || (task.cwd && inside(workspace, task.cwd))) &&
-          matchesQuery(task, words)) {
-        matches.push(task);
-        if (filtered) {
+    const ordered = this.#ordered ??= [...this.tasks.values()].sort(taskOrder);
+    let matches = ordered, filteredStats = global.stats, timeline = global.timeline;
+    if (filtered) {
+      const cache = this.#boardState();
+      const key = JSON.stringify([filter, workspace, words]);
+      if (cache.list?.key !== key) {
+        matches = [];
+        filteredStats = taskStats();
+        const filteredDays = new Map();
+        for (const task of ordered) {
+          if (!matchesStatus(task.status, filter) || (workspace && (!task.cwd || !inside(workspace, task.cwd)))) continue;
+          if (words.length) {
+            const entry = this.#entry(task);
+            const text = entry.search ??= searchText(task);
+            if (!words.every(word => text.includes(word))) continue;
+          }
+          matches.push(task);
           addTaskStats(filteredStats, task);
-          addDailyStats(filteredDays, taskDay(task.created), task);
+          addDailyStats(filteredDays, this.#day(task), task);
         }
+        cache.list = { key, matches, filteredStats, timeline:recentDays(filteredDays) };
       }
+      ({ matches, filteredStats, timeline } = cache.list);
     }
     const stats = { global:global.stats, filtered:filteredStats,
-      timeline:{ global:global.timeline, filtered:filtered ? recentDays(filteredDays) : global.timeline } };
-    matches.sort((a, b) =>
-      Number(terminal.has(a.status)) - Number(terminal.has(b.status)) || b.updated.localeCompare(a.updated));
-    const tasks = matches.slice(offset, offset + limit).map(t => this.view(t, false, undefined, snapshot));
+      timeline:{ global:global.timeline, filtered:timeline } };
+    const tasks = matches.slice(offset, offset + limit).map(t => this.#boardSummary(t, snapshot));
     if (autoSelect && selected == null && tasks.length) task = this.tasks.get(orderTasks(tasks)[0].id);
-    return { ...metadata, filteredTotal:matches.length, workspaces:global.workspaces, hasGraphs:global.hasGraphs, stats, tasks,
-      graphs:includeGraphs ? this.graphs(snapshot) : [], selected:detail() };
+    return { ...metadata, filteredTotal:matches.length, workspaces:topology.workspaces, hasGraphs:topology.groups.size > 0,
+      stats, tasks, graphs:includeGraphs ? this.graphs() : [], selected:detail() };
   }
 }

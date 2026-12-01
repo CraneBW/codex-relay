@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { WorkerClient } from '../src/worker-client.mjs';
 
 // paths.mjs resolves the socket directory at import time, so configure it before loading the modules.
 const base = realpathSync(mkdtempSync(join(tmpdir(), 'relay-supervisor-')));
@@ -49,6 +56,163 @@ function fixture(t, { maxConcurrent = 4 } = {}) {
   const status = id => store.tasks.get(id).status;
   return { store, supervisor, workspace, context, dispatch, control, status };
 }
+
+const workerScript = fileURLToPath(new URL('../sidecars/events/worker.mjs', import.meta.url));
+function startWorker(t, dir, socketDir) {
+  const child = spawn(process.execPath, [workerScript], { stdio:['ignore', 'ignore', 'pipe'],
+    env:{ ...process.env, CODEX_RELAY_DATA:dir, CODEX_RELAY_SOCKET_DIR:socketDir } });
+  const exited = once(child, 'exit');
+  let errors = '';
+  child.stderr.setEncoding('utf8').on('data', part => { errors += part; });
+  t.after(async () => { child.kill(); await exited; });
+  return { child, exited, errors:() => errors };
+}
+
+async function waitSocket(path, worker) {
+  for (let i = 0; i < 300; i++) {
+    assert.equal(worker.child.exitCode, null, worker.errors());
+    if (existsSync(path)) return;
+    await delay(10);
+  }
+  assert.fail('worker socket did not start: ' + worker.errors());
+}
+
+const send = (socket, ...packets) => socket.write(packets.map(packet => JSON.stringify(packet) + '\n').join(''));
+
+test('worker supports shared multiplexing, cancellation, legacy EOF and reconnect after restart', { timeout:8000 }, async t => {
+  const { store } = fixture(t);
+  const dir = join(store.worktreesDir, '..'), socketDir = join(dir, 'ipc');
+  const path = join(socketDir, 'events.sock');
+  let worker = startWorker(t, dir, socketDir);
+  await waitSocket(path, worker);
+  const raw = net.createConnection(path);
+  const lines = createInterface({ input:raw })[Symbol.asyncIterator]();
+  t.after(() => raw.destroy());
+  await once(raw, 'connect');
+  raw.write('{"id":"first","method":"bo');
+  raw.write('ard"}\n');
+  const first = JSON.parse((await lines.next()).value);
+  assert.equal(first.id, 'first');
+  const revision = first.result.revision;
+  send(raw, { id:'waiting', method:'board', args:{ revision } }, { id:'fast', method:'templates' });
+  assert.equal(JSON.parse((await lines.next()).value).id, 'fast');
+  send(raw, { id:'waiting', cancel:true });
+  await delay(15);
+  send(raw, { id:'waiting', method:'v2/board', args:{ summaryOnly:true } });
+  assert.deepEqual(JSON.parse((await lines.next()).value), { id:'waiting', result:{ total:0 } });
+
+  const legacy = net.createConnection(path);
+  const legacyLines = createInterface({ input:legacy })[Symbol.asyncIterator]();
+  t.after(() => legacy.destroy());
+  await once(legacy, 'connect');
+  send(legacy, { method:'board', args:{ summaryOnly:true } });
+  assert.deepEqual(JSON.parse((await legacyLines.next()).value), { result:{ total:0 } });
+  assert.equal((await legacyLines.next()).done, true);
+
+  const client = new WorkerClient(path);
+  t.after(() => client.close());
+  assert.equal((await client.request('board', {})).revision, revision);
+  const controller = new AbortController();
+  const poll = client.request('board', { revision }, controller.signal);
+  assert.ok((await client.request('templates', {})).templates.length);
+  controller.abort();
+  await assert.rejects(poll, /请求已关闭/);
+  const rawClosed = once(raw, 'close');
+  worker.child.kill();
+  await worker.exited;
+  await rawClosed;
+  const reopened = startWorker(t, dir, socketDir);
+  await waitSocket(path, reopened);
+  assert.notEqual((await client.request('board', {})).revision, revision);
+});
+
+test('client forwards cancel and deadline frames and replays only reads after a broken socket', { timeout:6000 }, async t => {
+  const { store } = fixture(t);
+  const path = join(store.worktreesDir, '..', 'fake.sock');
+  const frames = [], sockets = new Set();
+  let connections = 0;
+  const server = net.createServer(socket => {
+    const connection = ++connections;
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    createInterface({ input:socket }).on('line', line => {
+      const request = JSON.parse(line);
+      frames.push({ ...request, connection });
+      if (request.id === 0 || (connection === 2 && request.method === 'board'))
+        send(socket, { id:request.id, result:{ connection } });
+      if (request.method === 'v2/control') socket.destroy();
+    });
+  });
+  server.listen(path);
+  await once(server, 'listening');
+  const client = new WorkerClient(path);
+  t.after(() => {
+    client.close();
+    for (const socket of sockets) socket.destroy();
+    return new Promise(resolve => server.close(resolve));
+  });
+  const frameFor = async predicate => {
+    const deadline = performance.now() + 1200;
+    while (performance.now() < deadline) {
+      const found = frames.find(predicate);
+      if (found) return found;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.fail('expected frame ' + JSON.stringify(frames));
+  };
+  const controller = new AbortController();
+  const poll = client.request('board', { revision:'abort' }, controller.signal);
+  const sent = await frameFor(frame => frame.args?.revision === 'abort');
+  controller.abort();
+  await assert.rejects(poll, /请求已关闭/);
+  assert.equal((await frameFor(frame => frame.cancel && frame.id === sent.id)).connection, 1);
+
+  t.mock.timers.enable({ apis:['setTimeout'] });
+  const timed = client.request('board', { revision:'deadline' });
+  const expired = await frameFor(frame => frame.args?.revision === 'deadline');
+  t.mock.timers.tick(40000);
+  await assert.rejects(timed, /未及时响应/);
+  assert.equal((await frameFor(frame => frame.cancel && frame.id === expired.id)).connection, 1);
+  t.mock.timers.reset();
+
+  const recover = client.request('board', { revision:'replay' });
+  const mutation = assert.rejects(client.request('control', { action:'resume' }), /连接已断开/);
+  assert.deepEqual(await recover, { connection:2 });
+  await mutation;
+  assert.equal(frames.filter(frame => frame.method === 'v2/control').length, 1);
+  assert.deepEqual(frames.filter(frame => frame.args?.revision === 'replay').map(frame => frame.connection), [1, 2]);
+});
+
+test('a second worker using another socket directory cannot recover or terminate a live task', { timeout:8000 }, async t => {
+  const { store, workspace } = fixture(t);
+  const dir = join(store.worktreesDir, '..');
+  const firstDir = join(dir, 'first-socket'), secondDir = join(dir, 'second-socket');
+  const worker = startWorker(t, dir, firstDir);
+  await waitSocket(join(firstDir, 'events.sock'), worker);
+  // Recovery signals the process group. The fixture owns its own group and is reaped during teardown.
+  const processGroup = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached:true, stdio:'ignore' });
+  const finished = once(processGroup, 'exit');
+  t.after(async () => { processGroup.kill('SIGKILL'); await finished; });
+  await once(processGroup, 'spawn');
+  const pid = processGroup.pid;
+  const birth = process.platform === 'darwin' ? 'darwin:' + execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='],
+    { encoding:'utf8', env:{ LC_ALL:'C', TZ:'UTC0' } }).trim()
+    : readFileSync('/proc/' + pid + '/stat', 'utf8').split(') ').at(-1).split(' ')[19];
+  const record = { id:'running', requestKey:'running', origin, status:'running', mode:'write', lease:true,
+    pid, birth, cwd:workspace, events:[], commands:[] };
+  store.persist(record);
+  const row = () => store.db.prepare('SELECT body FROM tasks WHERE id=?').get(record.id).body;
+  const before = row();
+  const second = startWorker(t, dir, secondDir);
+  const [code] = await second.exited;
+  assert.equal(code, 1);
+  assert.match(second.errors(), /数据目录已由另一 worker 占用/);
+  assert.equal(existsSync(join(secondDir, 'context.key')), false);
+  assert.equal(existsSync(join(secondDir, 'events.sock')), false);
+  assert.equal(row(), before);
+  assert.equal(processGroup.exitCode, null);
+  process.kill(pid, 0);
+});
 
 test('dispatch validates host context, workspace and required fields', async t => {
   const f = fixture(t);

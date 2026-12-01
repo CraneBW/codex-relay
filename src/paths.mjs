@@ -25,4 +25,6 @@ export const dataDir = process.env.CODEX_RELAY_DATA ||
   process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ||
   join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'codex-relay');
 
+// This lock follows tasks.sqlite even when the worker uses a different runtime socket.
+export const dataLockName = 'data.lock.sqlite';
 export const worktreesPath = dir => join(dir, 'worktrees');

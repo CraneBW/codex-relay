@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { dataDir, socketDir, socketPath } from '../src/paths.mjs';
+import { dataDir, dataLockName, socketDir, socketPath } from '../src/paths.mjs';
 import { distStatus } from './dist-status.mjs';
 
 const { values: options } = parseArgs({ options: { fix: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } } });
@@ -125,13 +125,23 @@ async function pruneDatabase(DatabaseSync, path, days, lockState) {
   const label = '任务保留期';
   if (lockState === 'busy') return report('OK', label, '后台组件运行中，会每 6 小时自动清理');
   const { Store } = await import('../src/store.mjs');
-  const before = fileSize(path);
-  const store = new Store(dirname(path));
-  let removed;
-  try { removed = store.prune(days); } finally { store.close(); }
-  const db = new DatabaseSync(path);
-  try { db.exec('PRAGMA busy_timeout=1000; VACUUM; PRAGMA wal_checkpoint(TRUNCATE)'); } finally { db.close(); }
-  report('FIXED', label, `已清理 ${removed} 项已结束任务 · ${megabytes(before)} → ${megabytes(fileSize(path))}`);
+  const dir = dirname(path);
+  const lock = new DatabaseSync(join(dir, dataLockName));
+  try {
+    try { lock.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE'); }
+    catch (error) {
+      const code = error.errcode & 0xff;
+      if (code === 5 || code === 6) return report('OK', label, '数据目录已占用 · ' + dir);
+      throw error;
+    }
+    const before = fileSize(path);
+    const store = new Store(dir);
+    let removed;
+    try { removed = store.prune(days); } finally { store.close(); }
+    const db = new DatabaseSync(path);
+    try { db.exec('PRAGMA busy_timeout=1000; VACUUM; PRAGMA wal_checkpoint(TRUNCATE)'); } finally { db.close(); }
+    report('FIXED', label, `已清理 ${removed} 项已结束任务 · ${megabytes(before)} → ${megabytes(fileSize(path))}`);
+  } finally { lock.close(); }
 }
 
 console.log('Codex 调度台诊断 · ' + version);

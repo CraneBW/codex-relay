@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { recordDiff, recordFileChanges } from '../src/diffs.mjs';
+import { diffFiles, maxDiffSize, recordDiff, recordFileChanges } from '../src/diffs.mjs';
 import { Store, defaultRetentionDays, retentionDays } from '../src/store.mjs';
 import { orderTasks } from '../src/board/navigation.mjs';
 
@@ -113,6 +113,59 @@ test('SQLite batches previews under NORMAL and restores FULL for critical writes
   assert.equal(saved().status, 'review');
 });
 
+test('streamed diff is written once, recovered on reopen and folded back by authoritative writes', t => {
+  t.mock.timers.enable({ apis:['setTimeout'] });
+  const f = fixture(t), store = f.open();
+  const record = task({ status:'running', diff:'initial', diffTurnId:'one', lease:true });
+  store.persist(record);
+  const flush = () => { store.preview(record); t.mock.timers.tick(250); };
+  record.diff = '+' + 'x'.repeat(maxDiffSize - 2) + '\ud800';
+  record.diffTruncated = true;
+  record.changedFiles = [{ path:'one.txt', kind:'add', additions:1, deletions:0 }];
+  flush();
+  const hot = store.db.prepare('SELECT body FROM tasks WHERE id=?').get(record.id).body;
+  assert.ok(Buffer.byteLength(hot) < 2048);
+  assert.equal(Object.hasOwn(JSON.parse(hot), 'diff'), false);
+  assert.equal(JSON.parse(hot).diffTurnId, 'one');
+  store.db.exec(`CREATE TRIGGER unchanged_diff BEFORE UPDATE ON task_diffs
+    BEGIN SELECT RAISE(ABORT, 'diff should be unchanged'); END`);
+  record.current = 'streaming';
+  flush();
+  store.db.exec('DROP TRIGGER unchanged_diff');
+  record.diff = '最新版本\0' + record.diff.slice(6);
+  flush();
+  store.close();
+  const recovered = f.open(), loaded = recovered.tasks.get(record.id);
+  assert.equal(loaded.diff, record.diff);
+  assert.equal(loaded.diffTruncated, true);
+  assert.deepEqual(loaded.changedFiles, record.changedFiles);
+  loaded.status = 'review';
+  recovered.persist(loaded, true);
+  const saved = JSON.parse(recovered.db.prepare('SELECT body FROM tasks WHERE id=?').get(record.id).body);
+  assert.equal(saved.diff, record.diff);
+  assert.equal(recovered.db.prepare('SELECT diff FROM task_diffs WHERE id=?').get(record.id), undefined);
+});
+
+test('streaming diff can be cleared and prune removes any remaining cold row', t => {
+  t.mock.timers.enable({ apis:['setTimeout'] });
+  const store = fixture(t).open();
+  const record = task({ status:'running', diff:'patch' });
+  store.persist(record);
+  const cold = () => store.db.prepare('SELECT diff FROM task_diffs WHERE id=?').get(record.id);
+  const flush = () => { store.preview(record); t.mock.timers.tick(250); };
+  flush();
+  assert.equal(cold().diff, 'patch');
+  record.diff = '';
+  flush();
+  assert.equal(cold(), undefined);
+  assert.equal(JSON.parse(store.db.prepare('SELECT body FROM tasks WHERE id=?').get(record.id).body).diff, '');
+  record.status = 'done';
+  store.persist(record);
+  store.db.prepare('INSERT INTO task_diffs VALUES(?,?,?)').run(record.id, 'leftover', 0);
+  assert.equal(store.prune(1, Date.now() + 2 * day), 1);
+  assert.equal(cold(), undefined);
+});
+
 test('board count is constant and autoSelect follows the UI order of the requested page', t => {
   const store = fixture(t).open();
   const cancelled = task({ status:'cancelled' });
@@ -167,7 +220,7 @@ test('board reuses globals and graphs by sequence and transfers detail, diff and
   assert.equal(streamed.selected.diffUnchanged, true);
   assert.equal(Object.hasOwn(streamed.selected, 'diff'), false);
   assert.equal(streamed.selected.current, 'progress');
-  assert.notEqual(streamed.stats.global, board.stats.global);
+  assert.equal(streamed.stats.global, board.stats.global);
   assert.notEqual(streamed.graphs, board.graphs);
   record.diff = 'ABCDEF';
   store.persist(record);
@@ -179,6 +232,80 @@ test('board reuses globals and graphs by sequence and transfers detail, diff and
   store.persist(record);
   assert.notEqual(store.board({ selected:record.id, knownDiffKey:newKey }).selected.diffKey, newKey);
   assert.equal(store.board({ selected:record.id }).selected.diff, 'ABCDEF');
+});
+
+test('board defers only diffs with changed files and retains incremental keys', t => {
+  const store = fixture(t).open();
+  const record = task({ diff:'patch', diffTurnId:'one', diffTruncated:true,
+    changedFiles:[{ path:'one.txt', kind:'add', additions:1, deletions:0 }] });
+  store.persist(record);
+  const { selected:deferred, revision:knownRevision } = store.board({ autoSelect:true, includeDiff:false });
+  assert.equal(deferred.diffDeferred, true);
+  assert.equal(Object.hasOwn(deferred, 'diff'), false);
+  assert.equal(deferred.diffTruncated, true);
+  assert.equal(deferred.changedFilesCount, 1);
+  assert.deepEqual(deferred.changedFiles, record.changedFiles);
+  const args = { selected:record.id, knownRevision };
+  assert.equal(store.board(args).selected.diff, 'patch');
+  assert.equal(store.board(args).selected.diffKey, deferred.diffKey);
+  assert.equal(store.board({ ...args, knownDiffKey:deferred.diffKey }).selected.diffUnchanged, true);
+  assert.equal(store.board({ ...args, knownDiffKey:deferred.diffKey, includeDiff:false }).selected.diffDeferred, true);
+  record.changedFiles = [];
+  store.persist(record);
+  assert.equal(store.board({ ...args, includeDiff:false }).selected.diff, 'patch');
+});
+
+test('board invalidates only affected summaries, graph groups and discussion windows', t => {
+  const store = fixture(t).open();
+  const upstream = task({ status:'running', graphId:'first' });
+  const selected = task({ kind:'discussion', title:'讨论初稿', graphId:'second', dependsOn:[upstream.id] });
+  const unrelated = task({ graphId:'third', status:'review' });
+  store.persist(upstream);
+  store.persist(selected, false, { key:'one', speaker:'Agent', text:'first' });
+  store.persist(unrelated);
+  const read = options => store.board({ selected:selected.id, ...options });
+  const summary = (board, task) => board.tasks.find(row => row.id === task.id);
+  const graph = (board, task) => board.graphs.find(row => row.graphId === task.graphId);
+  const before = read({});
+  assert.equal(before.selected, read({}).selected);
+  upstream.current = 'progress';
+  store.persist(upstream);
+  const streamed = read({});
+  assert.equal(streamed.selected, before.selected);
+  assert.equal(summary(streamed, unrelated), summary(before, unrelated));
+  assert.equal(graph(streamed, unrelated), graph(before, unrelated));
+  assert.notEqual(graph(streamed, selected), graph(before, selected), 'external node also changed');
+  assert.equal(graph(streamed, selected).externalNodes[0].current, 'progress');
+  assert.equal(read({ query:'初稿' }).filteredTotal, 1);
+  const oldMessages = streamed.selected.discussion;
+  selected.current = 'waiting';
+  store.persist(selected);
+  assert.equal(read({}).selected.discussion, oldMessages);
+  selected.title = '讨论更正';
+  store.persist(selected, false, { key:'one', speaker:'Agent', text:'updated', amend:true });
+  assert.equal(read({ query:'初稿' }).filteredTotal, 0);
+  const amended = read({ query:'更正', discussionLimit:1 });
+  assert.equal(amended.filteredTotal, 1);
+  assert.equal(amended.selected.discussion[0].body, 'updated');
+  store.persist(selected, false, { key:'two', speaker:'Agent', text:'second' });
+  assert.equal(read({ discussionLimit:1 }).selected.discussion[0].body, 'second');
+  assert.equal(read({ discussionLimit:1, discussionOffset:1 }).selected.discussion[0].body, 'updated');
+  upstream.status = 'done';
+  store.persist(upstream);
+  assert.equal(read({}).selected.upstreams[0].status, 'done');
+  assert.equal(read({}).selected.waitInfo, null);
+});
+
+test('large diff scans CRLF, hunk markers, quoted paths and truncated final lines within a bounded time', () => {
+  const lines = 6000, body = '+0123456789abcdefghi\r\n'.repeat(lines);
+  const patch = 'diff --git "a/\\346\\265\\213.txt" "b/\\346\\265\\213.txt"\r\n' +
+    '--- a/测.txt\r\n+++ b/测.txt\r\n@@ -1 +1,6001 @@\r\n--- content\r\n' + body + '+++ content';
+  assert.ok(Math.abs(patch.length - maxDiffSize) < 5000);
+  const expected = [{ path:'测.txt', kind:'update', additions:lines + 1, deletions:1 }];
+  assert.deepEqual(diffFiles(patch, '/repo'), expected);
+  const started = performance.now();
+  for (let i = 0; i < 80; i++) assert.deepEqual(diffFiles(patch, '/repo'), expected);
+  assert.ok(performance.now() - started < 2000);
 });
 
 test('write locks conflict on the same or nested directories only', t => {

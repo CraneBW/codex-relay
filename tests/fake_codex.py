@@ -127,7 +127,7 @@ for raw in sys.stdin:
             c.update(status="failed",exitCode=1); event("item/completed",dict(threadId=thread,turnId=turn["id"],item=c))
         if 'TELEMETRY' in text:
             report_usage(records[-2] if len(records) > 1 else {})
-            if 'KEEP_DIFF' not in text:
+            if 'KEEP_DIFF' not in text and not ('STREAM_RECOVERY' in text and '上次应用退出' in text):
                 report_changes(large='TELEMETRY_LARGE' in text)
         if "MULTI_COMMAND" in text:
             pending = []

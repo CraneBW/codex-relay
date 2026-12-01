@@ -1,0 +1,153 @@
+import net from 'node:net';
+
+const disconnected = () => Error('任务进程连接已断开。');
+const frame = packet => JSON.stringify(packet) + '\n';
+
+function socketError(error) {
+  return ['ENOENT', 'ECONNREFUSED'].includes(error.code)
+    ? Error('任务进程未连接。请启用 codex-relay/events 后台组件，并检查反重力能找到 node 和 codex。')
+    : error;
+}
+
+function readFrames(socket, receive) {
+  let input = '';
+  socket.setEncoding('utf8');
+  socket.on('data', part => {
+    input += part;
+    let start = 0, newline;
+    try {
+      while (!socket.destroyed && (newline = input.indexOf('\n', start)) !== -1) {
+        receive(JSON.parse(input.slice(start, newline)));
+        start = newline + 1;
+      }
+    } catch (error) {
+      socket.destroy(error);
+    }
+    input = input.slice(start);
+  });
+}
+
+export class WorkerClient {
+  #connection;
+  #legacySockets = new Set();
+  #index = 0;
+  #closed = false;
+
+  constructor(path) { this.path = path; }
+
+  request(method, args, signal) {
+    // These calls must never reach a pre-SSH worker as ordinary methods.
+    const requiresUpdatedWorker = (['dispatch', 'discuss'].includes(method) && args.host && args.host !== 'local') ||
+      (method === 'control' && args.action === 'resume') || (method === 'inspect' && args.review);
+    const wireMethod = requiresUpdatedWorker ? 'v2/' + method : method;
+    const replayable = method === 'templates' || method === 'board' || (method === 'inspect' && !args.review);
+    return new Promise((resolve, reject) => {
+      if (this.#closed) { reject(disconnected()); return; }
+      if (signal?.aborted) { reject(Error('视图或请求已关闭。')); return; }
+      const id = ++this.#index;
+      const entry = { id, method: wireMethod, args, replayable, retried: false };
+      const finish = error => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        const connection = entry.connection;
+        if (connection) {
+          connection.pending.delete(id);
+          if (!connection.ready && connection.pending.size === 0) connection.socket.destroy();
+        }
+        entry.legacy?.destroy();
+        if (error) reject(error);
+      };
+      const cancel = error => {
+        const connection = entry.connection;
+        if (entry.sent && connection && !connection.socket.destroyed)
+          connection.socket.write(frame({ id, cancel: true }));
+        finish(error);
+      };
+      const abort = () => cancel(Error('视图或请求已关闭。'));
+      const timer = setTimeout(() => cancel(Error('任务进程未及时响应。')), 40000);
+      entry.finish = finish;
+      entry.receive = response => {
+        if (requiresUpdatedWorker && response.error === '未知方法。')
+          finish(Error('后台组件仍在使用旧版。请重新连接或打开本次派单的反重力应用，再重试原任务。'));
+        else if (response.error) finish(Object.assign(Error(response.error), { details: response.errorDetails }));
+        else { finish(); resolve(response.result); }
+      };
+      signal?.addEventListener('abort', abort, { once: true });
+      this.#enqueue(entry);
+    });
+  }
+
+  #enqueue(entry) {
+    if (!this.#connection || this.#connection.socket.destroyed) this.#connection = this.#connect();
+    const connection = this.#connection;
+    entry.connection = connection;
+    connection.pending.set(entry.id, entry);
+    if (connection.ready) this.#send(entry);
+  }
+
+  #send(entry) {
+    const { id, method, args } = entry;
+    entry.connection.socket.write(frame({ id, method, args }));
+    entry.sent = true;
+  }
+
+  #connect() {
+    const socket = net.createConnection(this.path);
+    const connection = { socket, ready: false, pending: new Map() };
+    // Negotiate with a cheap read before sending any application call. Old workers reply without an ID and close.
+    socket.once('connect', () => socket.write(frame({ id: 0, method: 'board', args: { summaryOnly: true } })));
+    readFrames(socket, response => {
+      if (connection.ready) {
+        connection.pending.get(response.id)?.receive(response);
+      } else if (response.id === 0) {
+        connection.ready = true;
+        for (const entry of connection.pending.values()) this.#send(entry);
+      } else if (!Object.hasOwn(response, 'id')) {
+        this.#connection = undefined;
+        socket.destroy();
+        for (const entry of connection.pending.values()) {
+          connection.pending.delete(entry.id);
+          entry.connection = undefined;
+          this.#sendLegacy(entry);
+        }
+      }
+    });
+    const lost = error => {
+      if (this.#connection === connection) this.#connection = undefined;
+      for (const entry of connection.pending.values()) {
+        connection.pending.delete(entry.id);
+        // Sent mutations may already have committed. Reads can try the replacement worker once.
+        if (!this.#closed && connection.ready && entry.replayable && !entry.retried) {
+          entry.retried = true;
+          entry.sent = false;
+          this.#enqueue(entry);
+        } else entry.finish(error);
+      }
+    };
+    socket.once('error', error => lost(socketError(error)));
+    socket.once('close', () => lost(disconnected()));
+    return connection;
+  }
+
+  #sendLegacy(entry) {
+    const socket = entry.legacy = net.createConnection(this.path);
+    this.#legacySockets.add(socket);
+    let replied = false;
+    readFrames(socket, response => {
+      replied = true;
+      entry.receive(response);
+    });
+    socket.once('connect', () => socket.write(frame({ method: entry.method, args: entry.args })));
+    socket.once('error', error => entry.finish(socketError(error)));
+    socket.once('close', () => {
+      this.#legacySockets.delete(socket);
+      if (!replied) entry.finish(disconnected());
+    });
+  }
+
+  close() {
+    this.#closed = true;
+    this.#connection?.socket.destroy();
+    for (const socket of this.#legacySockets) socket.destroy();
+  }
+}

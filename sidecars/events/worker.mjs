@@ -3,7 +3,7 @@ import { chmodSync, lstatSync, mkdirSync, unlinkSync, writeFileSync } from 'node
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { dataDir, socketDir, socketPath } from '../../src/paths.mjs';
+import { dataDir, dataLockName, socketDir, socketPath } from '../../src/paths.mjs';
 import { Store } from '../../src/store.mjs';
 import { Supervisor } from '../../src/supervisor.mjs';
 import { Notices } from '../../src/notices.mjs';
@@ -15,30 +15,43 @@ mkdirSync(socketDir, { recursive: true, mode: 0o700 });
 const directory = lstatSync(socketDir);
 if (!directory.isDirectory() || directory.uid !== process.getuid()) throw Error('套接字目录的所有者不匹配。');
 chmodSync(socketDir, 0o700);
-const lock = new DatabaseSync(join(socketDir, 'worker.lock.sqlite'));
-lock.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE');
+function lockDirectory(dir, file, occupied) {
+  const lock = new DatabaseSync(join(dir, file));
+  try {
+    lock.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE');
+  } catch (error) {
+    lock.close();
+    const code = error.errcode & 0xff;
+    if (code === 5 || code === 6) throw Error(occupied + '：' + dir);
+    throw error;
+  }
+  return lock;
+}
+const lock = lockDirectory(socketDir, 'worker.lock.sqlite', '套接字目录已由另一 worker 占用');
+mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+// The same task database can be reached through different runtime directories.
+const dataLock = lockDirectory(dataDir, dataLockName, '数据目录已由另一 worker 占用');
 writeFileSync(contextKey, randomBytes(32), { mode: 0o600 });
 try { unlinkSync(socketPath); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 const store = new Store(dataDir);
 const supervisor = new Supervisor(store);
 const notices = new Notices(store);
 const sockets = new Set();
 const server = net.createServer(socket => {
   sockets.add(socket); socket.setEncoding('utf8');
-  const controller = new AbortController();
+  const active = new Map();
+  let mode, input = '';
   socket.on('error', () => {});
-  socket.on('close', () => { sockets.delete(socket); controller.abort(); });
-  let input = '';
-  const receive = async part => {
-    input += part;
-    if (input.length > 256000) { socket.destroy(); return; }
-    if (!input.includes('\n')) return;
-    socket.off('data', receive);
+  socket.on('close', () => {
+    sockets.delete(socket);
+    for (const controller of active.values()) controller?.abort();
+  });
+  async function respond({ id, method: wireMethod, args = {} }, legacy) {
+    const method = typeof wireMethod === 'string' && wireMethod.startsWith('v2/') ? wireMethod.slice(3) : wireMethod;
+    const controller = method === 'board' && args?.revision ? new AbortController() : null;
+    active.set(id, controller);
     let response;
     try {
-      const { method: wireMethod, args = {} } = JSON.parse(input.trim());
-      const method = typeof wireMethod === 'string' && wireMethod.startsWith('v2/') ? wireMethod.slice(3) : wireMethod;
       let result;
       if (supervisor.closing) throw Error('反重力正在关闭，进度已保存。');
       if (method === 'dispatch') result = await supervisor.dispatch(args);
@@ -47,12 +60,44 @@ const server = net.createServer(socket => {
       else if (method === 'inspect') result = supervisor.inspect(args);
       else if (method === 'templates') result = { templates: listTemplates() };
       else if (method === 'board') {
-        if (args.revision) await store.wait(args.revision, controller.signal);
+        if (controller) await store.wait(args.revision, controller.signal);
+        if (controller?.signal.aborted) return;
         result = store.board(args);
       } else throw Error('未知方法。');
       response = { result };
     } catch (e) { response = { error: e.message, errorDetails: e.details }; }
-    if (!socket.destroyed) socket.end(JSON.stringify(response) + '\n');
+    finally { active.delete(id); }
+    if (socket.destroyed || socket.writableEnded) return;
+    if (legacy) socket.end(JSON.stringify(response) + '\n');
+    else socket.write(JSON.stringify({ id, ...response }) + '\n');
+  }
+  const receive = part => {
+    input += part;
+    let start = 0, newline;
+    while ((newline = input.indexOf('\n', start)) !== -1) {
+      if (newline - start > 256000) { socket.destroy(); return; }
+      let request;
+      try {
+        request = JSON.parse(input.slice(start, newline));
+        if (!request || typeof request !== 'object') throw Error('无效请求。');
+      } catch (error) {
+        socket.end(JSON.stringify({ error: error.message }) + '\n');
+        return;
+      }
+      start = newline + 1;
+      const legacy = !Object.hasOwn(request, 'id');
+      mode ??= legacy ? 'legacy' : 'multiplex';
+      if (mode === 'legacy') {
+        socket.off('data', receive);
+        void respond(request, true);
+        return;
+      }
+      if (legacy) { socket.destroy(); return; }
+      if (request.cancel === true) active.get(request.id)?.abort();
+      else if (!active.has(request.id)) void respond(request, false);
+    }
+    input = input.slice(start);
+    if (input.length > 256000) socket.destroy();
   };
   socket.on('data', receive);
 });
@@ -77,6 +122,8 @@ async function quit() {
   for (const socket of sockets) socket.destroy();
   await supervisor.stop();
   try { unlinkSync(socketPath); } catch {}
+  store.close();
+  dataLock.close();
   lock.close();
   process.exit(0);
 }

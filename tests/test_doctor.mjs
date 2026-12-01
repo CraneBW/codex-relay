@@ -63,7 +63,7 @@ test('doctor reports prunable tasks and a stale socket without changing anything
   assert.equal(result.status, 1, 'missing dist is a failure');
   assert.match(result.stdout, /\[FAIL\] dist · 缺少/);
   assert.match(lines(result.stdout, '套接字')[0], /\[WARN\].*连接失败/);
-  assert.match(lines(result.stdout, 'SQLite')[0], /\[OK\].* MB · 3 张表 .*tasks=5/);
+  assert.match(lines(result.stdout, 'SQLite')[0], /\[OK\].* MB · 4 张表 .*task_diffs=0，tasks=5/);
   assert.match(lines(result.stdout, '任务保留期')[0], /\[WARN\] 任务保留期 · 2 项已结束任务超过 30 天/);
   assert.ok(lstatSync(join(f.socketDir, 'events.sock')).isSocket());
 });
@@ -99,5 +99,21 @@ test('doctor --fix leaves data alone while the worker holds its lock', async t =
     lock.close();`], { encoding: 'utf8', env: f.env, timeout: 20000 });
   assert.match(holder.stdout, /\[OK\] 后台锁 · .*已占用/);
   assert.match(holder.stdout, /\[OK\] 任务保留期 · 后台组件运行中/);
+  assert.match(lines(f.run().stdout, 'SQLite')[0], /tasks=5/);
+});
+
+test('doctor --fix cannot prune a data directory locked by a worker on a different socket', async t => {
+  const f = fixture(t);
+  await seed(f.data, f.env);
+  const holder = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', `
+    import { DatabaseSync } from 'node:sqlite';
+    import { spawnSync } from 'node:child_process';
+    const lock = new DatabaseSync(${JSON.stringify(join(f.data, 'data.lock.sqlite'))});
+    lock.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE');
+    const r = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', ${JSON.stringify(join(f.root, 'scripts', 'doctor.mjs'))}, '--fix'],
+      { encoding: 'utf8', env: process.env });
+    process.stdout.write(r.stdout);
+    lock.close();`], { encoding: 'utf8', env: f.env, timeout: 20000 });
+  assert.match(holder.stdout, /\[OK\] 任务保留期 · 数据目录已占用/);
   assert.match(lines(f.run().stdout, 'SQLite')[0], /tasks=5/);
 });

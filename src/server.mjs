@@ -1,4 +1,3 @@
-import net from 'node:net';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -8,6 +7,7 @@ import { socketPath } from './paths.mjs';
 import { approvalPolicies, codingModels, difficulties, efforts, permissions, sandboxModes } from './models.mjs';
 import { builtinTemplateIds } from './templates.mjs';
 import { version } from './version.mjs';
+import { WorkerClient } from './worker-client.mjs';
 
 const server = new McpServer({ name: 'codex-relay', version });
 const uri = 'ui://codex-relay/board.html';
@@ -51,42 +51,13 @@ const timeouts = {
   timeoutMs: z.number().int().min(1).optional().describe('单轮总执行时长上限，单位毫秒。续跑省略时沿用上轮，首次派单省略时不限。'),
 };
 
-function request(method, args, signal) {
-  // A pre-SSH worker ignores host. Route these calls so an unreloaded worker rejects them.
-  const requiresUpdatedWorker = (['dispatch', 'discuss'].includes(method) && args.host && args.host !== 'local') ||
-    (method === 'control' && args.action === 'resume') || (method === 'inspect' && args.review);
-  const wireMethod = requiresUpdatedWorker ? 'v2/' + method : method;
-  return new Promise((resolve, reject) => {
-    const socket = net.createConnection(socketPath);
-    let response = '';
-    const abort = () => socket.destroy(new Error('视图或请求已关闭。'));
-    signal?.addEventListener('abort', abort, { once: true });
-    socket.setEncoding('utf8');
-    socket.setTimeout(40000, () => socket.destroy(new Error('任务进程未及时响应。')));
-    socket.on('connect', () => socket.write(JSON.stringify({ method: wireMethod, args }) + '\n'));
-    socket.on('data', part => { response += part; });
-    socket.once('end', () => {
-      try {
-        const value = JSON.parse(response);
-        if (requiresUpdatedWorker && value.error === '未知方法。')
-          throw Error('后台组件仍在使用旧版。请重新连接或打开本次派单的反重力应用，再重试原任务。');
-        if (value.error) reject(Object.assign(Error(value.error), { details: value.errorDetails }));
-        else resolve(value.result);
-      }
-      catch (e) { reject(e); }
-    });
-    socket.on('close', () => signal?.removeEventListener('abort', abort));
-    socket.on('error', error => reject(['ENOENT','ECONNREFUSED'].includes(error.code)
-      ? Error('任务进程未连接。请启用 codex-relay/events 后台组件，并检查反重力能找到 node 和 codex。') : error));
-    if (signal?.aborted) abort();
-  });
-}
+const worker = new WorkerClient(socketPath);
 const result = (data, text) => ({ content: [{ type: 'text', text: text || JSON.stringify(data) }], structuredContent: data });
 const failure = error => ({ isError: true, content: [{ type: 'text', text: error.message }],
   ...(error.details ? { structuredContent: error.details } : {}) });
 function register(name, description, shape, method) {
   server.registerTool(name, { description, inputSchema: shape, _meta: modelOnly }, async (a, extra) => {
-    try { return result(await request(method, a, extra.signal)); } catch (e) { return failure(e); }
+    try { return result(await worker.request(method, a, extra.signal)); } catch (e) { return failure(e); }
   });
 }
 register('relay_dispatch', '将实现、修复或测试交给 Codex。常见任务直接传 template（' + builtinTemplateIds + '），可用 relay_templates 查询全部预设。' + codingRoutes + ' 可独立覆盖 model 和 effort，省略的参数按难度取默认值。会话权限省略时使用 default。' + permissionPresets + ' 立即返回任务 ID，完成或阻塞会唤醒原对话。收到回执后结束本轮，不调用状态工具等待。', {
@@ -134,7 +105,7 @@ server.registerResource('Codex 任务面板', uri, { mimeType: 'text/html;profil
 server.registerTool('relay_board', { title: 'Codex 任务', description: '打开反重力所派 Codex 任务的只读侧面板。', inputSchema: {},
   _meta: { ui: { resourceUri: uri }, 'com.google.antigravity/ui': { entrypoints: [{ type: 'aux_pane', title: 'Codex 任务' }] } },
 }, async (_, extra) => {
-  try { const { total } = await request('board', { summaryOnly:true, includeGraphs:false, limit:1 }, extra.signal); return result({ total }, '任务面板，共 ' + total + ' 项。'); }
+  try { const { total } = await worker.request('board', { summaryOnly:true, includeGraphs:false, limit:1 }, extra.signal); return result({ total }, '任务面板，共 ' + total + ' 项。'); }
   catch (e) { return result({ offline: e.message }, e.message); }
 });
 server.registerTool('relay_board_changes', { description: '面板读取或等待任务状态变化。', _meta: appOnly,
@@ -148,8 +119,11 @@ server.registerTool('relay_board_changes', { description: '面板读取或等待
     query: z.string().max(4096).optional().describe('忽略大小写，所有空白分隔的关键词均须匹配。'),
     workspace: z.string().max(4096).optional().describe('按工作目录筛选，包含该目录及子目录。'),
     includeGraphs: z.boolean().optional().describe('默认返回完整依赖图。为 false 时 graphs 为空数组，hasGraphs 仍表示是否有任务群。'),
+    includeDiff: z.boolean().optional().describe('默认返回选中任务的 Diff。为 false 时优先返回变更文件摘要。'),
     ...discussionWindow },
 }, async (args, extra) => {
-  try { return result(await request('board', args, extra.signal), '任务视图已更新。'); } catch (e) { return failure(e); }
+  try { return result(await worker.request('board', args, extra.signal), '任务视图已更新。'); } catch (e) { return failure(e); }
 });
+process.stdin.once('end', () => worker.close());
+server.server.onclose = () => worker.close();
 server.connect(new StdioServerTransport()).catch(e => { console.error(e.message); process.exitCode = 1; });
