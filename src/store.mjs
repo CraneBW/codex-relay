@@ -1,11 +1,12 @@
 import { DatabaseSync } from 'node:sqlite';
 import { EventEmitter } from 'node:events';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { modelName, sessionPermission } from './models.mjs';
 import { inside, realWorkspacePath, worktreesPath } from './paths.mjs';
 import { removeWorktree } from './worktrees.mjs';
-import { listTemplates } from './templates.mjs';
+import { templateSnapshot } from './templates.mjs';
+import { orderTasks } from './board-order.mjs';
 
 export const terminal = new Set(['done', 'cancelled']);
 export const active = new Set(['starting', 'running', 'stopping']);
@@ -45,10 +46,11 @@ const tokenFields = ['totalTokens', 'inputTokens', 'cachedInputTokens', 'cacheWr
 const tokenBreakdown = (usage = {}) => Object.fromEntries(tokenFields.map(key =>
   [key, Number.isSafeInteger(usage[key]) && usage[key] > 0 ? usage[key] : 0]));
 const emptyUsage = () => ({ ...tokenBreakdown(), modelContextWindow: null });
-const modelTotals = () => ({ turns: 0, durationMs: 0, usage: emptyUsage() });
+const modelTotals = () => ({ turns: 0, durationMs: 0, usage: emptyUsage(), contextTokens: null });
 function taskModels(task) {
   return task.modelUsage ?? (task.model ? { [task.model]: {
     turns: task.turns ?? 0, durationMs: task.durationMs ?? 0, usage: task.usage ?? emptyUsage(),
+    contextTokens: task.contextTokens ?? null,
   } } : {});
 }
 function addTokens(target, source) {
@@ -93,6 +95,15 @@ function addTaskStats(stats, task) {
 }
 
 export class Store {
+  #syncMode = 'FULL';
+  #persisted = new WeakMap();
+  #diffs = new WeakMap();
+  #boardCache;
+  #upsertTask;
+  #deleteNotices;
+  #discussionCount;
+  #discussionPage;
+
   constructor(dir) {
     this.db = new DatabaseSync(join(dir, 'tasks.sqlite'));
     this.worktreesDir = worktreesPath(dir);
@@ -132,6 +143,7 @@ export class Store {
       }
       task.commands ??= task.command ? [task.command] : [];
       if (task.commands.length) task.command = task.commands.at(-1);
+      this.#rememberCommit(task);
       return [task.id, task];
     }));
     this.changes = new EventEmitter();
@@ -166,6 +178,7 @@ export class Store {
     if (!removed.length) return 0;
     let inTransaction = false;
     try {
+      this.#sync('FULL');
       this.db.exec('BEGIN IMMEDIATE');
       inTransaction = true;
       const statements = ['tasks WHERE id', 'notices WHERE task_id', 'discussion_messages WHERE task_id']
@@ -183,6 +196,7 @@ export class Store {
     }
     this.sequence++;
     this.changes.emit('change');
+    this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
     return removed.length;
   }
 
@@ -193,9 +207,24 @@ export class Store {
   }
 
   persist(task, notice = false, message = null, noticeState = null) {
+    this.#persist(task, notice, message, noticeState, false);
+  }
+
+  #sync(mode) {
+    if (this.#syncMode === mode) return;
+    this.db.exec('PRAGMA synchronous=' + mode);
+    this.#syncMode = mode;
+  }
+
+  #rememberCommit(task) {
+    this.#persisted.set(task, { status:task.status, noticeId:task.noticeId, delivery:task.delivery, lease:task.lease });
+  }
+
+  #persist(task, notice, message, noticeState, streaming) {
     const snapshot = ['updated', 'noticeId', 'delivery'].map(key => [key, Object.getOwnPropertyDescriptor(task, key)]);
     let inTransaction = false;
     try {
+      this.#sync(streaming ? 'NORMAL' : 'FULL');
       this.db.exec('BEGIN IMMEDIATE');
       inTransaction = true;
       task.updated = now();
@@ -211,10 +240,12 @@ export class Store {
         ON CONFLICT(task_id,message_key) DO UPDATE SET body=excluded.body WHERE ?`)
         .run(task.id, message.key, message.speaker, clip(message.text, 16000), task.updated,
           message.actor ?? (message.speaker === 'Astra Max' ? 'astra' : 'main'), Number(!!message.amend));
-      this.db.prepare('INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body')
+      (this.#upsertTask ??= this.db.prepare('INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body'))
         .run(task.id, task.origin, task.requestKey, JSON.stringify(task));
-      this.db.prepare('DELETE FROM notices WHERE task_id=? AND delivered<>0 AND (id IS NOT ? OR status<>?)')
-        .run(task.id, task.noticeId ?? null, task.status);
+      if (!streaming) {
+        (this.#deleteNotices ??= this.db.prepare('DELETE FROM notices WHERE task_id=? AND delivered<>0 AND (id IS NOT ? OR status<>?)'))
+          .run(task.id, task.noticeId ?? null, task.status);
+      }
       this.db.exec('COMMIT');
     } catch (error) {
       if (inTransaction) { try { this.db.exec('ROLLBACK'); } catch { /* Preserve the write error. */ } }
@@ -227,6 +258,7 @@ export class Store {
     clearTimeout(this.previewTimers.get(task.id));
     this.previewTimers.delete(task.id);
     this.tasks.set(task.id, task);
+    if (!streaming) this.#rememberCommit(task);
     this.sequence++;
     this.changes.emit('change');
     if (notice) this.changes.emit('notice');
@@ -235,7 +267,13 @@ export class Store {
   preview(task) {
     // Batch streaming stdout. Command completion, ownership and notices still commit immediately.
     if (this.previewTimers.has(task.id)) return;
-    this.previewTimers.set(task.id, setTimeout(() => this.persist(task), 250));
+    this.previewTimers.set(task.id, setTimeout(() => {
+      this.previewTimers.delete(task.id);
+      const committed = this.#persisted.get(task);
+      const streaming = task.status === 'running' && committed?.status === task.status &&
+        committed.noticeId === task.noticeId && committed.delivery === task.delivery && committed.lease === task.lease;
+      this.#persist(task, false, null, null, streaming);
+    }, 250));
   }
 
   log(task, kind, text) {
@@ -244,36 +282,48 @@ export class Store {
     if (task.events.length > 36) task.events.shift();
   }
 
-  modelBucket(task) {
+  modelBucket(task, model = task.model || 'unknown') {
     task.modelUsage ??= taskModels(task);
-    return task.modelUsage[task.model || 'unknown'] ??= modelTotals();
+    return task.modelUsage[model] ??= modelTotals();
   }
 
   recordUsage(task, { turnId, tokenUsage }, { replay = false, first = false, resumed = false } = {}) {
     const previous = task.threadUsage;
     const total = tokenBreakdown(tokenUsage.total);
+    const last = tokenUsage.last;
+    const contextTokens = last == null ? null : last.totalTokens ?? ((last.inputTokens ?? 0) + (last.outputTokens ?? 0));
     if (replay) {
       if (previous && total.totalTokens < previous.total.totalTokens) return false;
-      task.threadUsage = { turnId, total };
+      const model = previous?.model ?? task.model;
+      task.threadUsage = { turnId, total, model };
+      if (contextTokens != null) {
+        const bucket = this.modelBucket(task, model);
+        task.contextTokens ??= contextTokens;
+        bucket.contextTokens ??= contextTokens;
+      }
       return true;
     }
     // `total` is a thread snapshot and `last` is a single sampling increment. Older servers
     // may restart their counters on attachment. Detect that at the first update of a new turn.
     let baseline = previous?.total;
     if (first && previous?.turnId !== turnId) {
-      const last = tokenUsage.last && tokenBreakdown(tokenUsage.last);
+      const increment = last && tokenBreakdown({ ...last, totalTokens: contextTokens });
       if (baseline && (total.totalTokens < baseline.totalTokens ||
-          (baseline.totalTokens > 0 && last?.totalTokens === total.totalTokens))) baseline = undefined;
-      else if (!baseline && resumed && last) baseline = Object.fromEntries(tokenFields.map(key => [key, total[key] - last[key]]));
+          (baseline.totalTokens > 0 && increment?.totalTokens === total.totalTokens))) baseline = undefined;
+      else if (!baseline && resumed && increment)
+        baseline = Object.fromEntries(tokenFields.map(key => [key, total[key] - increment[key]]));
     }
     if (baseline && total.totalTokens < baseline.totalTokens) return false;
     const delta = Object.fromEntries(tokenFields.map(key => [key, Math.max(0, total[key] - (baseline?.[key] ?? 0))]));
-    task.threadUsage = { turnId, total: Object.fromEntries(tokenFields.map(key => [key, Math.max(total[key], baseline?.[key] ?? 0)])) };
+    task.threadUsage = { turnId, model: task.model,
+      total: Object.fromEntries(tokenFields.map(key => [key, Math.max(total[key], baseline?.[key] ?? 0)])) };
     const usage = task.usage ??= emptyUsage();
-    const model = this.modelBucket(task).usage;
+    const bucket = this.modelBucket(task);
+    const model = bucket.usage;
     addTokens(usage, delta);
     if (model !== usage) addTokens(model, delta);
     usage.modelContextWindow = model.modelContextWindow = tokenUsage.modelContextWindow ?? null;
+    task.contextTokens = bucket.contextTokens = contextTokens;
     return true;
   }
 
@@ -349,15 +399,16 @@ export class Store {
       worktreeBranch: task.worktreeBranch ?? null, worktreeSubdir: task.worktreeSubdir ?? null, baseCommit: task.baseCommit ?? null,
       mergeStatus: task.mergeStatus ?? null, mergeError: task.mergeError ?? null, conflicts: task.conflicts ?? [],
       worktreeCleanedAt: task.worktreeCleanedAt ?? null, worktreeCleanupError: task.worktreeCleanupError ?? null,
-      usage: task.usage ?? emptyUsage(), modelUsage: taskModels(task), changedFilesCount: task.changedFiles?.length ?? 0 };
+      usage: task.usage ?? emptyUsage(), contextTokens: task.contextTokens ?? null, modelUsage: taskModels(task),
+      changedFilesCount: task.changedFiles?.length ?? 0 };
     if (!detail) return summary;
     const isDiscussion = task.kind === 'discussion';
-    const discussionTotal = isDiscussion ? this.db.prepare('SELECT COUNT(*) AS total FROM discussion_messages WHERE task_id=?')
+    const discussionTotal = isDiscussion ? (this.#discussionCount ??= this.db.prepare('SELECT COUNT(*) AS total FROM discussion_messages WHERE task_id=?'))
       .get(task.id).total : 0;
-    const discussion = isDiscussion ? this.db.prepare(
+    const discussion = isDiscussion ? (this.#discussionPage ??= this.db.prepare(
       `SELECT speaker,body,at,CASE WHEN speaker='Astra Max' THEN 'astra' ELSE actor END AS actor
        FROM discussion_messages WHERE task_id=? ORDER BY rowid DESC LIMIT ? OFFSET ?`
-    ).all(task.id, Math.min(maxDiscussionLimit, Math.max(1, discussionLimit)), discussionOffset).reverse() : [];
+    )).all(task.id, Math.min(maxDiscussionLimit, Math.max(1, discussionLimit)), discussionOffset).reverse() : [];
     const upstreams = summary.dependsOn.map(id => this.tasks.get(id)).filter(t => t?.origin === task.origin).map(reference);
     const downstreams = [...this.tasks.values()].filter(t => t.origin === task.origin && t.dependsOn?.includes(id)).map(reference);
     return { ...summary, goal: task.goal, threadId: task.threadId, upstreams, downstreams,
@@ -369,7 +420,15 @@ export class Store {
       timeouts: task.timeouts ?? {}, diff: task.diff ?? '', diffTruncated: !!task.diffTruncated, changedFiles: task.changedFiles ?? [] };
   }
 
-  graphs(snapshot = this.queueSnapshot()) {
+  #boardState() {
+    if (this.#boardCache?.sequence !== this.sequence) this.#boardCache = { sequence:this.sequence };
+    return this.#boardCache;
+  }
+
+  graphs(snapshot) {
+    const cache = this.#boardState();
+    if (cache.graphs) return cache.graphs;
+    snapshot ??= (cache.snapshot ??= this.queueSnapshot());
     const graphs = new Map();
     for (const t of this.tasks.values()) {
       if (!t.graphId) continue;
@@ -391,44 +450,94 @@ export class Store {
       graph.externalNodes = [...sources].filter(id => !members.has(id))
         .map(id => this.view(this.tasks.get(id), false, undefined, snapshot));
     }
-    return [...graphs.values()];
+    return cache.graphs = [...graphs.values()];
   }
 
-  board({ selected, limit = 40, offset = 0, discussionLimit, discussionOffset,
-    filter = 'all', query = '', workspace, includeGraphs = true } = {}) {
-    if (workspace && process.platform === 'darwin') {
-      try { workspace = realWorkspacePath(workspace); } catch { /* A removed workspace can still be filtered by path. */ }
-    }
-    const words = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
-    const workspaces = new Set();
-    const matches = [];
-    const stats = { global: taskStats(), filtered: taskStats() };
-    const globalDays = new Map(), filteredDays = new Map();
+  #globalBoard(cache) {
+    if (cache.global) return cache.global;
+    const stats = taskStats(), days = new Map(), workspaces = new Set();
     let hasGraphs = false;
     for (const task of this.tasks.values()) {
       if (task.cwd) workspaces.add(task.cwd);
       hasGraphs ||= !!task.graphId;
-      addTaskStats(stats.global, task);
-      const date = taskDay(task.created);
-      addDailyStats(globalDays, date, task);
+      addTaskStats(stats, task);
+      addDailyStats(days, taskDay(task.created), task);
+    }
+    return cache.global = { stats, timeline:recentDays(days), workspaces:[...workspaces].sort(), hasGraphs };
+  }
+
+  #diffKey(task) {
+    if (!task.diff) return undefined;
+    const previous = this.#diffs.get(task);
+    if (previous?.diff === task.diff && previous.turnId === task.diffTurnId) return previous.key;
+    const key = createHash('sha256').update(JSON.stringify([task.id, task.diffTurnId, task.diff.length]))
+      .update(task.diff, 'utf16le').digest('base64url');
+    this.#diffs.set(task, { key, diff:task.diff, turnId:task.diffTurnId });
+    return key;
+  }
+
+  board({ selected, limit = 40, offset = 0, discussionLimit, discussionOffset,
+    filter = 'all', query = '', workspace, includeGraphs = true, summaryOnly = false, autoSelect = false,
+    knownRevision, templatesVersion, knownDiffKey } = {}) {
+    const total = this.tasks.size;
+    if (summaryOnly) return { total };
+
+    const incremental = autoSelect || knownRevision !== undefined || templatesVersion !== undefined || knownDiffKey !== undefined;
+    const { templatesVersion:version, templates, templateError } = templateSnapshot();
+    const metadata = { revision:this.revision, total, offset };
+    if (!incremental || version !== templatesVersion) {
+      metadata.templates = templates.map(entry => ({ ...entry }));
+      if (templateError) metadata.templateError = templateError;
+      if (incremental) metadata.templatesVersion = version;
+    }
+
+    const cache = this.#boardState();
+    const snapshot = cache.snapshot ??= this.queueSnapshot();
+    let task = this.tasks.get(selected);
+    const detail = () => {
+      if (!task) return null;
+      const view = this.view(task, true, { discussionLimit, discussionOffset }, snapshot);
+      if (incremental) view.detailVersion =
+        `${this.revision}:${discussionLimit ?? defaultDiscussionLimit}:${discussionOffset ?? 0}`;
+      const key = incremental ? this.#diffKey(task) : undefined;
+      if (key) {
+        view.diffKey = key;
+        if (key === knownDiffKey) {
+          delete view.diff;
+          view.diffUnchanged = true;
+        }
+      }
+      return view;
+    };
+    // knownRevision describes the client's view for these same listing parameters.
+    if (!autoSelect && knownRevision === this.revision) return { ...metadata, selected:detail() };
+
+    if (workspace && process.platform === 'darwin') {
+      try { workspace = realWorkspacePath(workspace); } catch { /* A removed workspace can still be filtered by path. */ }
+    }
+    const words = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const matches = [];
+    const global = this.#globalBoard(cache);
+    const filtered = filter !== 'all' || !!workspace || words.length > 0;
+    const filteredStats = filtered ? taskStats() : global.stats;
+    const filteredDays = new Map();
+    for (const task of this.tasks.values()) {
       if (matchesStatus(task.status, filter) && (!workspace || (task.cwd && inside(workspace, task.cwd))) &&
           matchesQuery(task, words)) {
         matches.push(task);
-        addTaskStats(stats.filtered, task);
-        addDailyStats(filteredDays, date, task);
+        if (filtered) {
+          addTaskStats(filteredStats, task);
+          addDailyStats(filteredDays, taskDay(task.created), task);
+        }
       }
     }
-    stats.timeline = { global: recentDays(globalDays), filtered: recentDays(filteredDays) };
+    const stats = { global:global.stats, filtered:filteredStats,
+      timeline:{ global:global.timeline, filtered:filtered ? recentDays(filteredDays) : global.timeline } };
     matches.sort((a, b) =>
       Number(terminal.has(a.status)) - Number(terminal.has(b.status)) || b.updated.localeCompare(a.updated));
-    const snapshot = this.queueSnapshot();
-    const task = this.tasks.get(selected);
-    let templates = [], templateError;
-    try { templates = listTemplates(); } catch (error) { templateError = error.message; }
-    return { revision: this.revision, total: this.tasks.size, filteredTotal: matches.length, offset,
-      workspaces: [...workspaces].sort(), hasGraphs, stats, templates, ...(templateError ? { templateError } : {}),
-      tasks: matches.slice(offset, offset + limit).map(t => this.view(t, false, undefined, snapshot)),
-      graphs: includeGraphs ? this.graphs(snapshot) : [],
-      selected: task ? this.view(task, true, { discussionLimit, discussionOffset }, snapshot) : null };
+    const tasks = matches.slice(offset, offset + limit).map(t => this.view(t, false, undefined, snapshot));
+    if (autoSelect && selected == null && tasks.length) task = this.tasks.get(orderTasks(tasks)[0].id);
+    return { ...metadata, filteredTotal:matches.length, workspaces:global.workspaces, hasGraphs:global.hasGraphs, stats, tasks,
+      graphs:includeGraphs ? this.graphs(snapshot) : [], selected:detail() };
   }
 }

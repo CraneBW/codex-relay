@@ -1,6 +1,6 @@
 import {
   $, button, delegateBadge, delegateLabel, el, graphKey, graphName, modelBadge, patch, permissionBadge, plainPreview, queueText,
-  stateBadge, statusLabel, svg, taskLabel, worktreeBadge,
+  sameView, stateBadge, statusLabel, svg, taskLabel, worktreeBadge,
 } from './ui.mjs';
 import { graphStats } from './stats.mjs';
 
@@ -111,6 +111,7 @@ export function createGraph({ onSelect, showDetail, onExpansionChange }) {
 
   const positions = new Map();
   let graphs = [], available = false, activeGraph, renderedGraph, selected, expanded = false, visible, frame, requestedGraphTask;
+  let renderedEdges;
 
   function scheduleEdges() {
     if (frame || section.hidden) return;
@@ -119,6 +120,18 @@ export function createGraph({ onSelect, showDetail, onExpansionChange }) {
       if (section.hidden || !visible) return;
       const canvasBox = canvas.getBoundingClientRect();
       const boxes = new Map([...rows.querySelectorAll('button')].map(node => [node.dataset.taskId, node.getBoundingClientRect()]));
+      const layout = Array.from(boxes, ([id, box]) => [id, box.left - canvasBox.left, box.top - canvasBox.top, box.width, box.height]);
+      const connections = [];
+      for (const [to, parents] of visible.parents) for (const from of parents) connections.push([from, to, false]);
+      for (const layer of visible.layers) {
+        for (const task of layer) {
+          if (task.waitInfo?.kind === 'write_lock')
+            for (const owner of task.waitInfo.blockers || []) connections.push([owner.id, task.id, true]);
+        }
+      }
+      const signature = [activeGraph, layout, connections];
+      if (sameView(renderedEdges, signature)) return;
+      renderedEdges = signature;
       const entries = [];
       function addEdge(from, to, lock) {
         if (!boxes.has(from) || !boxes.has(to) || from === to) return;
@@ -128,14 +141,7 @@ export function createGraph({ onSelect, showDetail, onExpansionChange }) {
           d, class:`${type}-edge`, 'marker-end':`url(#${type}-arrow)`,
         })]);
       }
-      for (const [to, parents] of visible.parents) for (const from of parents) addEdge(from, to, false);
-      for (const layer of visible.layers) {
-        for (const task of layer) {
-          if (task.waitInfo?.kind === 'write_lock') {
-            for (const owner of task.waitInfo.blockers || []) addEdge(owner.id, task.id, true);
-          }
-        }
-      }
+      for (const [from, to, lock] of connections) addEdge(from, to, lock);
       patch(paths, entries);
       lockLegend.hidden = !paths.querySelector('.lock-edge');
     });
@@ -190,7 +196,10 @@ export function createGraph({ onSelect, showDetail, onExpansionChange }) {
       return node;
     }, paintLayer]));
     if (switched) scroll.scrollTo(...(positions.get(activeGraph) || [0, 0]));
-    if (switched) lockLegend.hidden = true;
+    if (switched) {
+      lockLegend.hidden = true;
+      renderedEdges = undefined;
+    }
     renderedGraph = activeGraph;
     setSelection();
     scheduleEdges();

@@ -9,7 +9,8 @@ function displayPath(cwd, path) {
 }
 
 function diffPath(raw, prefix = '') {
-  let path = raw.split('\t', 1)[0];
+  const tab = raw.indexOf('\t');
+  let path = tab < 0 ? raw : raw.slice(0, tab);
   if (path.startsWith('"') && path.endsWith('"')) {
     // Git quotes non-ASCII paths as UTF-8 octets and uses C-style escapes.
     const bytes = [...path.slice(1, -1).matchAll(/\\([0-7]{3}|.)|([^\\]+)/g)].map(([, code, text]) =>
@@ -31,18 +32,22 @@ export function diffFiles(diff, cwd) {
     const path = displayPath(cwd, to || from);
     files.set(path, { path, kind, additions, deletions });
   };
-  for (const [raw] of diff.matchAll(/[^\n]+/g)) {
-    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+  for (let start = 0; start < diff.length;) {
+    const newline = diff.indexOf('\n', start);
+    const end = newline < 0 ? diff.length : newline;
+    const line = diff.slice(start, diff[end - 1] === '\r' ? end - 1 : end);
+    start = end + 1;
+    const first = line[0];
     if (line.startsWith('diff --git ')) {
       finish();
       file = begin(); oldLines = newLines = 0;
       const paths = /^("(?:[^"\\]|\\.)+"|a\/.*) ("(?:[^"\\]|\\.)+"|b\/.*)$/.exec(line.slice(11));
       if (paths) { file.from = diffPath(paths[1], 'a/'); file.to = diffPath(paths[2], 'b/'); }
-    } else if (file && (oldLines || newLines) && /^[ +\-]/.test(line)) {
-      if (line[0] !== '+') oldLines--;
-      if (line[0] !== '-') newLines--;
-      if (line[0] === '+') file.additions++;
-      if (line[0] === '-') file.deletions++;
+    } else if (file && (oldLines || newLines) && (first === ' ' || first === '+' || first === '-')) {
+      if (first !== '+') oldLines--;
+      if (first !== '-') newLines--;
+      if (first === '+') file.additions++;
+      if (first === '-') file.deletions++;
     } else if (line.startsWith('--- ')) {
       if (file?.headers) { finish(); file = undefined; }
       file ??= begin();
@@ -52,7 +57,7 @@ export function diffFiles(diff, cwd) {
     else if (file && line.startsWith('rename to ')) { file.to = diffPath(line.slice(10)); file.kind = 'rename'; }
     else if (file && line.startsWith('new file mode ')) file.kind = 'add';
     else if (file && line.startsWith('deleted file mode ')) file.kind = 'delete';
-    else if (file) {
+    else if (file && line.startsWith('@@ ')) {
       const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
       if (hunk) { oldLines = Number(hunk[1] ?? 1); newLines = Number(hunk[2] ?? 1); }
     }

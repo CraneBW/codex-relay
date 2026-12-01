@@ -101,6 +101,13 @@ export function stackedBar(parts, maximum = sumValues(parts)) {
   return track;
 }
 
+function contextOccupancy(window, tokens) {
+  if (!(window > 0)) return null;
+  const capacity = `窗口容量 ${formatCount(window)}`;
+  if (!Number.isFinite(tokens) || tokens < 0) return { share: null, note: `未记录单次上下文 · ${capacity}` };
+  return { share: tokens / window, note: `最近上下文 ${formatCount(tokens)} ÷ ${capacity}` };
+}
+
 export function taskOverview(task) {
   const usage = task.usage ?? {};
   const root = el('div', null, 'task-data');
@@ -123,32 +130,31 @@ export function taskOverview(task) {
     mix.append(el('h4', 'Token 构成'), stackedBar(parts), legend(parts, formatTokens));
     root.append(mix);
   } else root.append(el('p', '暂无 Token 用量', 'stat-note'));
-  if (usage.modelContextWindow > 0) {
-    const share = (usage.totalTokens ?? 0) / usage.modelContextWindow;
+  const occupancy = contextOccupancy(usage.modelContextWindow, task.contextTokens);
+  if (occupancy) {
+    const { share, note } = occupancy;
     const tone = share >= 0.85 ? 'negative' : share >= 0.65 ? 'warning' : 'accent';
     const context = el('div', null, 'stat-compact');
     const header = el('div', null, 'stat-heading');
-    header.append(el('h4', '上下文窗口'), el('strong', formatPercent(share), 'stat-text ' + tone));
-    context.append(header, stackedBar([{ tone, value:Math.min(share, 1) }], 1),
-      el('p', `累计 Token ${formatCount(usage.totalTokens)} ÷ 最近窗口容量 ${formatCount(usage.modelContextWindow)}`, 'stat-note'));
+    header.append(el('h4', '上下文窗口'), el('strong', formatPercent(share), share == null ? 'stat-text' : 'stat-text ' + tone));
+    context.append(header);
+    if (share != null) context.append(stackedBar([{ tone, value:Math.min(share, 1) }], 1));
+    context.append(el('p', note, 'stat-note'));
     root.append(context);
   }
   return root;
 }
 
-export function usageFields(usage = {}) {
+export function usageFields(usage = {}, contextTokens) {
   const fields = tokenFields.filter(([, key]) => usage[key] != null).map(([label, key]) => [label, formatCount(usage[key])]);
-  const window = usage.modelContextWindow;
-  if (window > 0) {
-    const share = formatPercent((usage.totalTokens ?? 0) / window);
-    fields.push(['上下文窗口占比', `${share}（累计 token ÷ 最近窗口 ${formatCount(window)}）`]);
-  }
+  const occupancy = contextOccupancy(usage.modelContextWindow, contextTokens);
+  if (occupancy) fields.push(['上下文窗口占比', `${formatPercent(occupancy.share)}（${occupancy.note}）`]);
   return fields;
 }
 
 export function usageModels(modelUsage = {}) {
   return Object.entries(modelUsage).map(([id, data]) => [id, modelLabel(id), [
-    ['执行轮次', formatCount(data.turns)], ['执行耗时', formatDuration(data.durationMs)], ...usageFields(data.usage),
+    ['执行轮次', formatCount(data.turns)], ['执行耗时', formatDuration(data.durationMs)], ...usageFields(data.usage, data.contextTokens),
   ]]);
 }
 
@@ -433,6 +439,7 @@ export function createStatsDialog() {
   scope.onchange = paint;
   metric.onchange = paintTrend;
   return (data, hasFilters) => {
+    if (stats && data === stats && filtered === hasFilters) return;
     stats = data;
     if (filtered !== hasFilters) scope.value = hasFilters ? 'filtered' : 'global';
     filtered = hasFilters;

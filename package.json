@@ -8,6 +8,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "bench": "node --disable-warning=ExperimentalWarning scripts/benchmark.mjs",
     "check:dist": "node scripts/check-dist.mjs",
     "package": "node scripts/package.mjs",
     "doctor": "/bin/sh scripts/run-node.sh --disable-warning=ExperimentalWarning scripts/doctor.mjs",

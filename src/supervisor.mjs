@@ -503,7 +503,9 @@ export class Supervisor {
     }
     if (method === 'turn/diff/updated') {
       if (p.turnId && typeof p.diff === 'string') {
+        if (run.rawDiff?.turnId === p.turnId && run.rawDiff.value === p.diff) return;
         recordDiff(t, p.turnId, p.diff);
+        run.rawDiff = { turnId:p.turnId, value:p.diff };
         this.store.preview(t);
       }
       return;
@@ -780,6 +782,8 @@ export class Supervisor {
       } else {
         const profile = codingProfile(a.difficulty, a.effort, t, a.model);
         if (!t.modelUsage && (t.turns || t.durationMs)) this.store.modelBucket(t);
+        // Old checkpoints lack the model needed to attribute resumed usage replays.
+        if (t.threadUsage) t.threadUsage.model ??= t.model;
         Object.assign(t, profile);
       }
       const legacyAccess = sessionPermission({ mode:t.mode });

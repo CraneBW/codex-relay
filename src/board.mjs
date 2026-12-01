@@ -7,13 +7,14 @@ import { createDetail } from './board/detail.mjs';
 import { createGraph } from './board/graph.mjs';
 import { createTemplatesDialog } from './board/templates.mjs';
 import { createStatsDialog } from './board/stats.mjs';
+import { mergeBoard } from './board/snapshot.mjs';
 import { version } from './version.mjs';
 
 const app = new App({ name:'Codex 任务', version }, {});
 const limit = 30;
 const maxDiscussionLimit = 100;
 let selected, offset = 0, connected = false, generation = 0, poll;
-let board, taskIndex = new Map(), groups = new Map(), frame, queued;
+let board, listingKey, taskIndex = new Map(), groups = new Map(), frame, queued;
 const details = new Map();
 const discussionWindows = new Map();
 let criteria = { query:'', filter:'all', workspace:'' };
@@ -79,22 +80,26 @@ function changeDiscussionWindow(task, latest) {
   restart();
 }
 
-function receive(data, answeredSelection) {
+function receive(data, answeredSelection, key) {
   if (data.offline) {
     showError(data.offline);
     return;
   }
-  board = data;
-  taskIndex = new Map();
-  groups = new Map();
-  for (const g of data.graphs || []) {
-    for (const task of g.nodes) {
-      taskIndex.set(task.id, task);
-      groups.set(task.id, graphName(g));
+  const listingChanged = data.tasks !== board?.tasks || data.graphs !== board?.graphs;
+  if (listingChanged) {
+    taskIndex = new Map();
+    groups = new Map();
+    for (const g of data.graphs || []) {
+      for (const task of g.nodes) {
+        taskIndex.set(task.id, task);
+        groups.set(task.id, graphName(g));
+      }
+      for (const task of g.externalNodes || []) if (!taskIndex.has(task.id)) taskIndex.set(task.id, task);
     }
-    for (const task of g.externalNodes || []) if (!taskIndex.has(task.id)) taskIndex.set(task.id, task);
+    for (const task of data.tasks) taskIndex.set(task.id, task);
   }
-  for (const task of data.tasks) taskIndex.set(task.id, task);
+  board = data;
+  listingKey = key;
   if (data.selected?.id === selected && data.selected) {
     details.delete(selected);
     details.set(selected, data.selected);
@@ -107,16 +112,20 @@ function receive(data, answeredSelection) {
   showError('');
   renderTemplates(data);
   renderStats(data.stats, filtered());
-  nav.render({ ...data, limit, selected, filtered:filtered() });
-  graph.render(data.graphs || [], data.hasGraphs ?? !!data.graphs?.length, selected);
+  if (listingChanged) {
+    nav.render({ ...data, limit, selected, filtered:filtered() });
+    graph.render(data.graphs || [], data.hasGraphs ?? !!data.graphs?.length, selected);
+  }
   showSelected(answeredSelection !== selected);
 }
 
-function queueBoard(data, token, requestedId) {
-  queued = { data, token, requestedId };
+function queueBoard(data, token, requestedId, key) {
+  queued = { data, token, requestedId, key };
   if (!frame) frame = requestAnimationFrame(() => {
     frame = undefined;
-    if (queued.token === generation) receive(queued.data, queued.requestedId);
+    const next = queued;
+    queued = undefined;
+    if (next.token === generation) receive(next.data, next.requestedId, next.key);
   });
 }
 
@@ -128,15 +137,29 @@ function restart() {
 
 async function follow(token) {
   let revision;
+  let useHints = true;
   while (token === generation && !document.hidden) {
     try {
       poll = new AbortController();
       const requestedId = selected;
       const args = { offset, limit, ...criteria, includeGraphs:graph.expanded };
+      const key = JSON.stringify(args);
+      const pending = queued?.token === token ? queued : undefined;
+      const base = pending?.data ?? board;
+      const knownDetail = requestedId && pending?.data.selected?.id === requestedId
+        ? pending.data.selected : details.get(requestedId);
       if (requestedId) Object.assign(args, { selected:requestedId }, discussionWindows.get(requestedId));
+      else args.autoSelect = true;
+      if (useHints) {
+        if (key === (pending?.key ?? listingKey)) args.knownRevision = base.revision;
+        args.templatesVersion = base?.templatesVersion ?? '';
+        if (knownDetail?.diffKey) args.knownDiffKey = knownDetail.diffKey;
+      }
       if (revision) args.revision = revision;
-      const data = await readBoard(args, poll.signal);
+      const incoming = await readBoard(args, poll.signal);
       if (token !== generation) return;
+      const data = mergeBoard(base, incoming, knownDetail);
+      useHints = true;
       const total = data.filteredTotal ?? data.total;
       if (offset && offset >= total) {
         offset = Math.max(0, Math.floor((total - 1) / limit) * limit);
@@ -145,12 +168,12 @@ async function follow(token) {
         continue;
       }
       if (!selected && data.tasks.length) {
-        selected = orderTasks(data.tasks)[0].id;
-        queueBoard(data, token, requestedId);
-        continue;
-      }
-      if (data.revision !== revision) queueBoard(data, token, requestedId);
-      else {
+        selected = data.selected?.id ?? orderTasks(data.tasks)[0].id;
+        queueBoard(data, token, data.selected?.id, key);
+        if (!data.selected) continue; // Older workers still need a second request.
+      } else if (data.revision !== revision || data.templatesVersion !== base?.templatesVersion) {
+        queueBoard(data, token, requestedId, key);
+      } else {
         showError('');
         renderTemplates(data);
       }
@@ -158,6 +181,7 @@ async function follow(token) {
     } catch (error) {
       if (token !== generation) return;
       showError(error.message);
+      useHints = false;
       await new Promise(resolve => setTimeout(resolve, 3000));
       revision = undefined;
     }

@@ -300,3 +300,25 @@ test('recover requeues tasks that were active when the worker stopped', async t 
   assert.deepEqual(f.supervisor.started, [view.id], 'the recovered task is rescheduled');
   assert.equal(record.current, '核对退出前的执行记录');
 });
+
+test('turn diff skips exact raw repeats including a truncated tail and accepts new content', async t => {
+  const f = fixture(t);
+  const { id } = await f.dispatch();
+  const task = f.store.tasks.get(id);
+  const run = f.supervisor.runs.get(id);
+  const preview = t.mock.method(f.store, 'preview', () => {});
+  const raw = 'diff --git a/a.js b/a.js\n' + 'x'.repeat(131072);
+  const update = (turnId, diff) => f.supervisor.message(task, run,
+    { method:'turn/diff/updated', params:{ turnId, diff } });
+  update('one', raw);
+  const first = task.changedFiles;
+  update('one', raw);
+  assert.equal(task.changedFiles, first);
+  assert.equal(preview.mock.callCount(), 1);
+  update('one', raw + 'tail');
+  assert.notEqual(task.changedFiles, first);
+  assert.equal(task.diff.length, 131072);
+  update('two', raw + 'tail');
+  assert.equal(task.diffTurnId, 'two');
+  assert.equal(preview.mock.callCount(), 3);
+});

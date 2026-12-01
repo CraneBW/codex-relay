@@ -1,6 +1,7 @@
 import { build } from 'esbuild';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { dirname } from 'node:path';
 import { buildInputHashes, writeDistManifest } from './dist-status.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -12,10 +13,19 @@ if (!version || plugin.version !== version) {
 }
 const inputs = buildInputHashes(root);
 await mkdir('dist', { recursive: true });
+const zodLocales = {
+  name:'zod-locales',
+  setup(plugin) {
+    plugin.onLoad({ filter:/[\\/]node_modules[\\/]zod[\\/]v4[\\/]locales[\\/][^\\/]+\.js$/ }, ({ path }) => {
+      if (/[\\/](?:index|en|zh-CN)\.js$/.test(path)) return;
+      return { contents:'export { default } from "./en.js";', resolveDir:dirname(path) };
+    });
+  },
+};
 const server = await build({ entryPoints: ['src/server.mjs'], bundle: true, platform: 'node', format: 'cjs',
-  target: 'node22', outfile: 'dist/server.cjs', minify: true, legalComments: 'eof', metafile: true });
+  target: 'node22', outfile: 'dist/server.cjs', minify: true, legalComments: 'eof', metafile: true, plugins:[zodLocales] });
 const ui = await build({ entryPoints: ['src/board.mjs'], bundle: true, platform: 'browser',
-  target: 'es2022', format: 'iife', outdir: 'dist', write: false, minify: true, legalComments: 'eof', metafile: true,
+  target: 'es2022', format: 'iife', outdir: 'dist', write: false, minify: true, legalComments: 'eof', metafile: true, plugins:[zodLocales],
   loader: { '.woff2': 'dataurl' } });
 const html = await readFile('src/board.html', 'utf8');
 const css = ui.outputFiles.find(file => file.path.endsWith('.css')).text;

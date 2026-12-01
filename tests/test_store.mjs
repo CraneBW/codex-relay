@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { recordDiff, recordFileChanges } from '../src/diffs.mjs';
 import { Store, defaultRetentionDays, retentionDays } from '../src/store.mjs';
+import { orderTasks } from '../src/board/navigation.mjs';
 
 const origin = '11111111-2222-4333-8444-555555555555';
 const day = 86400000;
@@ -60,6 +61,124 @@ test('persist rolls back in-memory notice fields when the write fails', t => {
   record.origin = null; // Violates NOT NULL on the notices table.
   assert.throws(() => store.persist(record, true));
   assert.deepEqual({ updated: record.updated, noticeId: record.noticeId, delivery: record.delivery }, snapshot);
+});
+
+test('SQLite batches previews under NORMAL and restores FULL for critical writes and rollback', t => {
+  t.mock.timers.enable({ apis:['setTimeout'] });
+  const store = fixture(t).open();
+  const mode = () => store.db.prepare('PRAGMA synchronous').get().synchronous;
+  const record = task({ status:'running', kind:'discussion' });
+  const flush = () => t.mock.timers.tick(250);
+  assert.equal(mode(), 2);
+  store.preview(record);
+  flush();
+  assert.equal(mode(), 2, 'initial persistence is always FULL');
+  store.db.exec(`CREATE TRIGGER forbid_preview_cleanup BEFORE DELETE ON notices
+    BEGIN SELECT RAISE(ABORT, 'preview deletes a notice'); END`);
+  store.db.prepare('INSERT INTO notices(id,task_id,origin,status,delivered) VALUES (?,?,?,?,1)')
+    .run('old-notice', record.id, record.origin, 'review');
+  record.current = 'first';
+  store.preview(record);
+  const revision = store.revision;
+  record.current = 'last';
+  store.preview(record);
+  flush();
+  assert.equal(mode(), 1);
+  assert.notEqual(store.revision, revision);
+  const saved = () => JSON.parse(store.db.prepare('SELECT body FROM tasks WHERE id=?').get(record.id).body);
+  assert.equal(saved().current, 'last');
+  assert.equal(store.db.prepare('SELECT count(*) AS total FROM notices').get().total, 1);
+
+  const failed = store.revision;
+  const updated = record.updated;
+  assert.throws(() => store.persist(record, true, { key:'message', speaker:'Agent', text:'hello' }), /preview deletes a notice/);
+  assert.equal(mode(), 2);
+  assert.equal(store.revision, failed);
+  assert.equal(record.updated, updated);
+  assert.equal(record.noticeId, undefined);
+  assert.equal(store.db.prepare('SELECT count(*) AS total FROM discussion_messages').get().total, 0);
+  assert.equal(store.db.prepare('SELECT count(*) AS total FROM notices').get().total, 1);
+  assert.equal(saved().noticeId, undefined);
+  store.db.exec('DROP TRIGGER forbid_preview_cleanup');
+  store.persist(record, true, { key:'message', speaker:'Agent', text:'hello' });
+  assert.equal(mode(), 2);
+  assert.equal(store.view(record, true).discussionTotal, 1);
+  store.preview(record);
+  flush();
+  assert.equal(mode(), 1);
+  record.status = 'review';
+  store.preview(record);
+  flush();
+  assert.equal(mode(), 2, 'a changed status must use FULL even when queued via preview');
+  assert.equal(saved().status, 'review');
+});
+
+test('board count is constant and autoSelect follows the UI order of the requested page', t => {
+  const store = fixture(t).open();
+  const cancelled = task({ status:'cancelled' });
+  for (const record of [cancelled, task({ dependsOn:[cancelled.id] }), task({ status:'review' }),
+    task({ status:'blocked', cwd:'/other' }), task({ status:'queued' }), task({ status:'done' })]) store.persist(record);
+  const view = store.view;
+  store.view = () => assert.fail('summary must not create a view');
+  assert.deepEqual(store.board({ summaryOnly:true }), { total:6 });
+  store.view = view;
+  for (const args of [{}, { limit:2 }, { limit:3, offset:2 }, { workspace:'/work' }, { filter:'active' }, { query:'missing' }]) {
+    const board = store.board({ ...args, autoSelect:true });
+    assert.equal(board.selected?.id, orderTasks(board.tasks)[0]?.id);
+  }
+  assert.equal(store.board({ autoSelect:true, selected:cancelled.id }).selected.id, cancelled.id);
+  assert.equal(store.board().selected, null);
+  assert.equal(Object.hasOwn(store.board(), 'templatesVersion'), false);
+});
+
+test('board reuses globals and graphs by sequence and transfers detail, diff and template deltas', t => {
+  const store = fixture(t).open();
+  const record = task({ status:'running', graphId:'group', diff:'abcdef', diffTurnId:'one' });
+  const discussion = task({ kind:'discussion', cwd:'/other' });
+  const previous = process.env.CODEX_RELAY_TEMPLATES;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_RELAY_TEMPLATES;
+    else process.env.CODEX_RELAY_TEMPLATES = previous;
+  });
+  process.env.CODEX_RELAY_TEMPLATES = '{}';
+  store.persist(record);
+  for (const key of ['one', 'two']) store.persist(discussion, false, { key, speaker:'Agent', text:key });
+  const board = store.board({ autoSelect:true });
+  const filtered = store.board({ workspace:'/other', includeGraphs:false });
+  const { revision:knownRevision, templatesVersion } = board;
+  const diffKey = board.selected.diffKey;
+  assert.equal(board.selected.id, record.id);
+  assert.equal(filtered.filteredTotal, 1);
+  assert.equal(filtered.stats.global, board.stats.global);
+  assert.equal(filtered.stats.timeline.global, board.stats.timeline.global);
+  assert.equal(filtered.workspaces, board.workspaces);
+  assert.equal(store.graphs(), board.graphs);
+  const delta = store.board({ knownRevision, templatesVersion, selected:discussion.id, discussionLimit:1, discussionOffset:1 });
+  assert.deepEqual(Object.keys(delta).sort(), ['offset', 'revision', 'selected', 'total']);
+  assert.equal(delta.selected.discussion[0].body, 'one');
+  assert.notEqual(delta.selected.detailVersion, store.board({ knownRevision, templatesVersion, selected:discussion.id }).selected.detailVersion);
+  process.env.CODEX_RELAY_TEMPLATES = '{"sample":{"name":"新模板","goal":"检查"}}';
+  const newTemplates = store.board({ knownRevision, templatesVersion });
+  assert.equal(newTemplates.templates.at(-1).id, 'sample');
+  assert.notEqual(newTemplates.templatesVersion, templatesVersion);
+  record.current = 'progress';
+  store.persist(record);
+  const streamed = store.board({ knownRevision, selected:record.id, knownDiffKey:diffKey, templatesVersion:newTemplates.templatesVersion });
+  assert.equal(streamed.selected.diffUnchanged, true);
+  assert.equal(Object.hasOwn(streamed.selected, 'diff'), false);
+  assert.equal(streamed.selected.current, 'progress');
+  assert.notEqual(streamed.stats.global, board.stats.global);
+  assert.notEqual(streamed.graphs, board.graphs);
+  record.diff = 'ABCDEF';
+  store.persist(record);
+  const replaced = store.board({ selected:record.id, knownDiffKey:diffKey }).selected;
+  assert.equal(replaced.diff, 'ABCDEF');
+  assert.notEqual(replaced.diffKey, diffKey);
+  const { diffKey:newKey } = replaced;
+  record.diffTurnId = 'two';
+  store.persist(record);
+  assert.notEqual(store.board({ selected:record.id, knownDiffKey:newKey }).selected.diffKey, newKey);
+  assert.equal(store.board({ selected:record.id }).selected.diff, 'ABCDEF');
 });
 
 test('write locks conflict on the same or nested directories only', t => {
@@ -136,11 +255,12 @@ const tokens = n => { const { modelContextWindow, ...counts } = usage(n); return
 const sample = (turnId, total, last, modelContextWindow = 100000) => ({ turnId,
   tokenUsage: { total: tokens(total), last: tokens(last), modelContextWindow } });
 
-test('token usage uses incremental thread totals across replay, resume and legacy counter resets', t => {
+test('token usage keeps context snapshots and incremental totals across replay, resume and model switches', t => {
   const f = fixture(t), store = f.open();
   const record = task({ turns: 0 });
   const sol = record.model, luna = 'gpt-6-luna';
   store.recordUsage(record, sample('first', 1, 1), { first: true });
+  assert.equal(record.contextTokens, 9);
   store.recordUsage(record, sample('first', 3, 2));
   store.recordUsage(record, sample('first', 3, 2));
   assert.equal(store.recordUsage(record, sample('first', 1, 1)), false);
@@ -148,16 +268,68 @@ test('token usage uses incremental thread totals across replay, resume and legac
   store.close();
 
   const reopened = f.open(), loaded = reopened.tasks.get(record.id);
+  assert.equal(loaded.contextTokens, 18);
+  assert.equal(loaded.modelUsage[sol].contextTokens, 18);
   loaded.model = luna;
-  reopened.recordUsage(loaded, sample('first', 3, 2), { replay: true });
-  reopened.recordUsage(loaded, sample('second', 5, 2, 32000));
+  reopened.recordUsage(loaded, sample('first', 3, 1), { replay: true });
+  assert.equal(loaded.contextTokens, 18);
+  assert.equal(loaded.modelUsage[sol].contextTokens, 18);
+  assert.equal(loaded.modelUsage[luna], undefined);
+  reopened.recordUsage(loaded, sample('second', 5, 1, 32000));
   assert.deepEqual(loaded.usage, usage(5, 32000));
   assert.deepEqual(loaded.modelUsage[sol].usage, usage(3));
   assert.deepEqual(loaded.modelUsage[luna].usage, usage(2, 32000));
+  assert.equal(loaded.contextTokens, 9);
+  assert.equal(loaded.modelUsage[luna].contextTokens, 9);
   reopened.recordUsage(loaded, sample('third', 7, 7, 32000), { first: true, resumed: true });
-  reopened.recordUsage(loaded, sample('third', 8, 1, 32000));
-  assert.deepEqual(reopened.view(loaded).usage, usage(13, 32000));
-  assert.deepEqual(reopened.view(loaded, true).modelUsage[luna].usage, usage(10, 32000));
+  assert.equal(loaded.contextTokens, 63);
+  reopened.recordUsage(loaded, sample('third', 300000, 1, 32000));
+  const summary = reopened.view(loaded), detail = reopened.view(loaded, true);
+  assert.deepEqual(summary.usage, usage(300005, 32000));
+  assert.equal(summary.contextTokens, 9);
+  assert.equal(detail.contextTokens, 9);
+  assert.deepEqual(detail.modelUsage[luna], { turns: 0, durationMs: 0, usage: usage(300002, 32000), contextTokens: 9 });
+  assert.equal(detail.modelUsage[sol].contextTokens, 18);
+  loaded.model = sol;
+  reopened.recordUsage(loaded, sample('fourth', 300002, 2), { first: true, resumed: true });
+  assert.equal(loaded.contextTokens, 18);
+  assert.deepEqual(loaded.modelUsage[sol].usage, usage(5));
+  assert.equal(loaded.modelUsage[luna].contextTokens, 9);
+});
+
+test('a replay backfills only missing context and uses the previous model after a switch', t => {
+  const store = fixture(t).open();
+  const record = task({ usage: usage(3) });
+  const olderModel = record.model;
+  const olderBucket = store.modelBucket(record);
+  record.threadUsage = { turnId: 'first', total: tokens(3), model: olderModel };
+  record.model = 'gpt-6-luna';
+  const currentBucket = store.modelBucket(record);
+  assert.equal(store.view(record).contextTokens, null);
+  assert.equal(store.recordUsage(record, sample('first', 2, 1), { replay: true }), false);
+  assert.equal(olderBucket.contextTokens, null);
+
+  const replay = sample('first', 3, 2);
+  replay.tokenUsage.last = { inputTokens: 15, outputTokens: 4 };
+  store.recordUsage(record, replay, { replay: true });
+  assert.equal(record.contextTokens, 19);
+  assert.equal(olderBucket.contextTokens, 19);
+  assert.equal(currentBucket.contextTokens, null);
+  assert.deepEqual(record.usage, usage(3));
+  assert.deepEqual(olderBucket.usage, usage(3));
+
+  const zero = sample('second', 4, 0, 32000);
+  zero.tokenUsage.last = { totalTokens: 0, inputTokens: 1, outputTokens: 1 };
+  store.recordUsage(record, zero);
+  store.recordUsage(record, sample('second', 4, 1), { replay: true });
+  assert.equal(record.contextTokens, 0);
+  assert.equal(currentBucket.contextTokens, 0);
+  assert.equal(olderBucket.contextTokens, 19);
+
+  delete zero.tokenUsage.last;
+  store.recordUsage(record, zero);
+  assert.equal(record.contextTokens, null);
+  assert.equal(currentBucket.contextTokens, null);
 });
 
 test('graph and board stats cover all members and the unpaginated filtered view', t => {

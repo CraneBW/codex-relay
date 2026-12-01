@@ -12,6 +12,7 @@ import { version } from './version.mjs';
 const server = new McpServer({ name: 'codex-relay', version });
 const uri = 'ui://codex-relay/board.html';
 const panelPath = join(dirname(process.argv[1]), 'board.html');
+let panelHtml;
 const context = {
   origin: z.string().optional().describe('由反重力钩子写入当前对话 ID。'),
   roots: z.array(z.string()).max(100).optional().describe('由反重力钩子写入挂载的目录。'),
@@ -128,15 +129,20 @@ register('relay_control', 'steer 追加指令，takeover 等 Codex 停止后交�
 }, 'control');
 
 server.registerResource('Codex 任务面板', uri, { mimeType: 'text/html;profile=mcp-app', _meta: { ui: { prefersBorder: false } } },
-  async () => ({ contents: [{ uri, mimeType: 'text/html;profile=mcp-app', text: readFileSync(panelPath, 'utf8'), _meta: { ui: { prefersBorder: false } } }] }));
+  async () => ({ contents: [{ uri, mimeType: 'text/html;profile=mcp-app',
+    text: panelHtml ??= readFileSync(panelPath, 'utf8'), _meta: { ui: { prefersBorder: false } } }] }));
 server.registerTool('relay_board', { title: 'Codex 任务', description: '打开反重力所派 Codex 任务的只读侧面板。', inputSchema: {},
   _meta: { ui: { resourceUri: uri }, 'com.google.antigravity/ui': { entrypoints: [{ type: 'aux_pane', title: 'Codex 任务' }] } },
 }, async (_, extra) => {
-  try { const { total } = await request('board', { includeGraphs: false, limit: 1 }, extra.signal); return result({ total }, '任务面板，共 ' + total + ' 项。'); }
+  try { const { total } = await request('board', { summaryOnly:true, includeGraphs:false, limit:1 }, extra.signal); return result({ total }, '任务面板，共 ' + total + ' 项。'); }
   catch (e) { return result({ offline: e.message }, e.message); }
 });
 server.registerTool('relay_board_changes', { description: '面板读取或等待任务状态变化。', _meta: appOnly,
   inputSchema: { selected: taskId.optional(), revision: z.string().max(100).optional(),
+    autoSelect: z.boolean().optional(),
+    knownRevision: z.string().max(100).optional().describe('仅在已有同一筛选、页码和图开关的完整视图时传入。'),
+    templatesVersion: z.string().max(100).optional(),
+    knownDiffKey: z.string().max(100).optional(),
     offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(50).default(40),
     filter: z.enum(['all', 'active', 'attention', 'done']).optional().describe('任务列表的状态筛选，默认 all。'),
     query: z.string().max(4096).optional().describe('忽略大小写，所有空白分隔的关键词均须匹配。'),

@@ -1,8 +1,13 @@
-import { $, button, copyButton, el, formatCount, openReader } from './ui.mjs';
+import { $, button, copyButton, el, formatCount, openReader, sameView } from './ui.mjs';
 
 const statuses = { add:'新增', delete:'删除', rename:'重命名', update:'修改' };
-const linesOf = value => value.match(/[^\n]*\n|[^\n]+$/g) || [];
 const hunkRange = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
+const gitPaths = /^diff --git ("(?:[^"\\]|\\.)+"|a\/.*) ("(?:[^"\\]|\\.)+"|b\/.*)$/;
+const isHunkLine = first => first === ' ' || first === '+' || first === '-';
+function lineEnd(value, start) {
+  const index = value.indexOf('\n', start);
+  return index < 0 ? value.length : index + 1;
+}
 const decoder = new TextDecoder();
 const escapes = { a:'\x07', b:'\b', t:'\t', n:'\n', v:'\v', f:'\f', r:'\r' };
 
@@ -20,30 +25,33 @@ function pathOf(value, prefix, roots) {
 }
 
 function splitDiff(value, roots) {
-  const text = linesOf(value);
   const blocks = [];
   let block, oldLines = 0, newLines = 0;
-  const begin = () => {
-    block = { lines:[], from:'', to:'', additions:0, deletions:0, headers:false };
+  const begin = start => {
+    if (block) block.diff = value.slice(block.start, start);
+    block = { start, from:'', to:'', additions:0, deletions:0, headers:false };
     oldLines = newLines = 0;
     blocks.push(block);
   };
-  for (const [index, raw] of text.entries()) {
-    const line = raw.replace(/\r?\n$/, '');
-    const paths = /^diff --git ("(?:[^"\\]|\\.)+"|a\/.*) ("(?:[^"\\]|\\.)+"|b\/.*)$/.exec(line);
+  for (let start = 0; start < value.length;) {
+    const end = lineEnd(value, start);
+    let textEnd = value[end - 1] === '\n' ? end - 1 : end;
+    if (textEnd < end && value[textEnd - 1] === '\r') textEnd--;
+    const line = value.slice(start, textEnd);
     if (line.startsWith('diff --git ')) {
-      begin();
+      begin(start);
+      const paths = gitPaths.exec(line);
       if (paths) {
         block.from = pathOf(paths[1], 'a/', roots);
         block.to = pathOf(paths[2], 'b/', roots);
       }
-    } else if ((oldLines || newLines) && /^[ +\-]/.test(line)) {
+    } else if ((oldLines || newLines) && isHunkLine(line[0])) {
       if (line[0] !== '+') oldLines = Math.max(oldLines - 1, 0);
       if (line[0] !== '-') newLines = Math.max(newLines - 1, 0);
       if (line[0] === '+') block.additions++;
       if (line[0] === '-') block.deletions++;
-    } else if (line.startsWith('--- ') && (text[index + 1]?.startsWith('+++ ') || !block || block.headers)) {
-      if (!block || block.headers) begin();
+    } else if (line.startsWith('--- ') && (value.startsWith('+++ ', end) || !block || block.headers)) {
+      if (!block || block.headers) begin(start);
       block.headers = true;
       block.from = pathOf(line.slice(4), 'a/', roots);
     } else if (block && line.startsWith('+++ ')) block.to = pathOf(line.slice(4), 'b/', roots);
@@ -52,22 +60,42 @@ function splitDiff(value, roots) {
       block.kind = 'rename';
     } else if (block && line.startsWith('new file mode ')) block.kind = 'add';
     else if (block && line.startsWith('deleted file mode ')) block.kind = 'delete';
-    else if (block) {
+    else if (block && line.startsWith('@@ ')) {
       const range = hunkRange.exec(line);
       if (range) [oldLines, newLines] = [Number(range[1] ?? 1), Number(range[2] ?? 1)];
     }
-    if (!block) begin();
-    block.lines.push(raw);
+    if (!block) begin(start);
+    start = end;
   }
-  return blocks.map(({ from, to, kind, additions, deletions, lines }) => ({
+  if (block) block.diff = value.slice(block.start);
+  return blocks.map(({ from, to, kind, additions, deletions, diff }) => ({
     path:to || from, kind:kind || (!from ? 'add' : !to ? 'delete' : from === to ? 'update' : 'rename'),
-    additions, deletions, diff:lines.join(''),
+    additions, deletions, diff,
   }));
 }
 
 export const hasDiff = task => !!(task?.changedFiles?.length || task?.diff || task?.diffTruncated);
 
-function diffFiles(task) {
+const parsedDiffs = new Map();
+const diffCacheLimit = 16;
+
+export function diffFiles(task) {
+  const key = task.id ?? task;
+  const previous = parsedDiffs.get(key);
+  if (previous) parsedDiffs.delete(key);
+  const { diff, cwd, worktreePath, changedFiles } = task;
+  if (previous && previous.diff === diff && previous.cwd === cwd && previous.worktreePath === worktreePath &&
+      sameView(previous.changedFiles, changedFiles)) {
+    parsedDiffs.set(key, previous);
+    return previous.files;
+  }
+  const files = parseFiles(task);
+  parsedDiffs.set(key, { diff, cwd, worktreePath, changedFiles, files });
+  if (parsedDiffs.size > diffCacheLimit) parsedDiffs.delete(parsedDiffs.keys().next().value);
+  return files;
+}
+
+function parseFiles(task) {
   const roots = [task.cwd, task.worktreePath].filter(Boolean);
   const reported = new Map((task.changedFiles || []).map(file => [file.path, file]));
   const files = new Map([...reported].map(([path, file]) => [path, { ...file, diff:'' }]));
@@ -111,28 +139,30 @@ function fileLabel(file) {
 }
 
 function paintDiff(pre, value) {
-  const spans = [];
-  let oldLines = 0, newLines = 0, previous, group = [];
-  for (const line of linesOf(value)) {
+  const fragment = document.createDocumentFragment();
+  let oldLines = 0, newLines = 0, previous, groupStart = 0;
+  for (let start = 0; start < value.length;) {
+    const end = lineEnd(value, start);
+    const line = value.slice(start, end);
     let tone = '';
-    const range = hunkRange.exec(line);
+    const range = line.startsWith('@@ ') && hunkRange.exec(line);
     if (range) {
       [oldLines, newLines] = [Number(range[1] ?? 1), Number(range[2] ?? 1)];
       tone = 'hunk';
-    } else if ((oldLines || newLines) && /^[ +\-]/.test(line)) {
+    } else if ((oldLines || newLines) && isHunkLine(line[0])) {
       if (line[0] !== '+') oldLines = Math.max(oldLines - 1, 0);
       if (line[0] !== '-') newLines = Math.max(newLines - 1, 0);
       tone = { '+':'add', '-':'delete' }[line[0]] || '';
     } else if (/^(diff --git |--- |\+\+\+ |index |(?:new|deleted) file mode |(?:old|new) mode |(?:rename|copy) (?:to|from) |(?:dis)?similarity index )/.test(line)) tone = 'header';
-    if (tone !== previous && group.length) {
-      spans.push(el('span', group.join(''), 'diff-line ' + previous));
-      group = [];
+    if (tone !== previous && start > groupStart) {
+      fragment.append(el('span', value.slice(groupStart, start), 'diff-line ' + previous));
+      groupStart = start;
     }
-    group.push(line);
     previous = tone;
+    start = end;
   }
-  if (group.length) spans.push(el('span', group.join(''), 'diff-line ' + previous));
-  pre.replaceChildren(...spans);
+  if (groupStart < value.length) fragment.append(el('span', value.slice(groupStart), 'diff-line ' + previous));
+  pre.replaceChildren(fragment);
 }
 
 function renderFile(file, id, key, folds) {

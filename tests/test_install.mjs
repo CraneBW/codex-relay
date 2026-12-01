@@ -198,7 +198,7 @@ test('doctor reads the worker database and confirms its lock survives garbage co
   const f = fixture(t);
   f.put(f.source, 'package.json', '{"version":"0.1.1","engines":{"node":">=22.13.0"}}');
   for (const name of ['scripts/doctor.mjs', 'src/paths.mjs', 'src/store.mjs', 'src/models.mjs', 'src/templates.mjs',
-    'src/worktrees.mjs', 'src/diffs.mjs']) {
+    'src/worktrees.mjs', 'src/diffs.mjs', 'src/board-order.mjs']) {
     const dest = join(f.source, name);
     cpSync(fileURLToPath(new URL('../' + name, import.meta.url)), dest);
   }

@@ -3,13 +3,10 @@ import {
   setText, stateBadge, statusLabel, taskLabel, worktreeBadge, writeSetting,
 } from './ui.mjs';
 
-const ranks = ['blocked', 'waiting_user', 'host', 'running', 'starting', 'stopping', 'review', 'queued', 'upstream_cancelled', 'done', 'cancelled'];
+import { orderTasks } from '../board-order.mjs';
+export { orderTasks };
+
 const upstreamCancelled = task => task.status === 'queued' && task.waitInfo?.kind === 'upstream_cancelled';
-const rank = task => {
-  const index = ranks.indexOf(upstreamCancelled(task) ? 'upstream_cancelled' : task.status);
-  return index === -1 ? ranks.length : index;
-};
-export const orderTasks = tasks => [...tasks].sort((a, b) => rank(a) - rank(b));
 
 function taskRow(task, onSelect) {
   const row = button(null, 'task');

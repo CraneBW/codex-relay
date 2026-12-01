@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import DOMPurify from 'dompurify';
 import { astra, codingProfile, luna, sessionPermission, sol, terra } from '../src/models.mjs';
 import {
-  delegateBadge, formatDuration, formatTokens, modelBadge, permissionBadge, plainPreview, queueText, stateBadge, worktreeBadge,
+  delegateBadge, formatDuration, formatTokens, modelBadge, patch, permissionBadge, plainPreview, queueText, stateBadge, worktreeBadge,
 } from '../src/board/ui.mjs';
 import { diagnosticEntries, goalEntry, overviewEntries, recordEntries } from '../src/board/content.mjs';
-import { diffEntries, hasDiff } from '../src/board/diff.mjs';
+import { diffEntries, diffFiles, hasDiff } from '../src/board/diff.mjs';
+import { mergeBoard } from '../src/board/snapshot.mjs';
 import { discussionEntries, getRounds } from '../src/board/discussion.mjs';
 import { graphLayers } from '../src/board/graph.mjs';
-import { parseMarkdown } from '../src/board/markdown.mjs';
+import { parseMarkdown, prose } from '../src/board/markdown.mjs';
 import { cacheHitRate, createStatsDialog, graphStats } from '../src/board/stats.mjs';
 import { createTemplatesDialog } from '../src/board/templates.mjs';
 
@@ -111,19 +113,36 @@ function mockDom(t, ids) {
     set textContent(value) { this.children = []; this.text = String(value); }
     setAttribute(key, value) { this.attributes[key] = String(value); }
     getAttribute(key) { return this.attributes[key] ?? null; }
-    append(...children) { this.children.push(...children); for (const child of children) child.parent = this; }
+    append(...children) {
+      for (const child of children) {
+        if (child.tag === '#fragment') { this.append(...child.children); child.children = []; }
+        else { child.remove(); this.children.push(child); child.parent = this; }
+      }
+    }
     prepend(child) { this.insertBefore(child, this.firstChild); }
+    before(child) { this.parent.insertBefore(child, this); }
+    cloneNode(deep) {
+      const clone = new Node(this.tag, this.namespaceURI);
+      for (const key of ['className', 'text', 'target', 'rel', 'referrerPolicy']) clone[key] = this[key];
+      clone.attributes = { ...this.attributes };
+      if (deep) clone.append(...this.children.map(child => child.cloneNode(true)));
+      return clone;
+    }
     insertBefore(child, before) {
       child.remove();
       child.parent = this;
       this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, child);
     }
     remove() {
-      if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1);
+      if (!this.parent) return;
+      const index = this.parent.children.indexOf(this);
+      if (index >= 0) this.parent.children.splice(index, 1);
+      this.parent = undefined;
     }
     replaceChildren(...children) { this.children = []; this.append(...children); }
     matches(query) {
       if (query[0] === '.') return (this.className ?? this.getAttribute('class'))?.split(' ').includes(query.slice(1));
+      if (query === 'a[href]') return this.tag === 'a' && this.getAttribute('href') !== null;
       return this.tag === query;
     }
     querySelectorAll(query) {
@@ -141,6 +160,7 @@ function mockDom(t, ids) {
   let clipboard;
   for (const [key, value] of [
     ['document', { createElement: tag => new Node(tag), createElementNS: (ns, tag) => new Node(tag, ns),
+      createDocumentFragment: () => new Node('#fragment'),
       getElementById: id => elements.get(id) }],
     ['navigator', { clipboard: { async writeText(text) { clipboard = text; } } }],
   ]) {
@@ -190,10 +210,76 @@ test('template dialog lists built-in and custom presets, copies a phrase and rep
 
 const renderEntry = ([, data, render]) => render(data);
 
+test('partial board results keep the acknowledged listing and diff while replacing stale template errors', () => {
+  const oldTask = { id:'one', diffKey:'key', diff:'-before\n+after' };
+  const base = { tasks:[{ id:'one' }], graphs:[], stats:{}, workspaces:[], hasGraphs:false, filteredTotal:1,
+    templates:[], templatesVersion:'old', templateError:'bad configuration', selected:oldTask };
+  const incoming = { revision:'same', templates:[{ id:'new' }], templatesVersion:'new',
+    selected:{ id:'one', current:'running', diffKey:'key', diffUnchanged:true } };
+  const merged = mergeBoard(base, incoming, oldTask);
+  assert.equal(merged.tasks, base.tasks);
+  assert.equal(merged.graphs, base.graphs);
+  assert.equal(merged.stats, base.stats);
+  assert.equal(merged.selected.diff, oldTask.diff);
+  assert.equal(merged.selected.current, 'running');
+  assert.equal(Object.hasOwn(merged.selected, 'diffUnchanged'), false);
+  assert.equal(merged.templateError, undefined);
+  assert.throws(() => mergeBoard(base, incoming, { ...oldTask, id:'other' }), /失去同步/);
+  const full = { ...base, tasks:[], selected:null };
+  delete full.templates;
+  delete full.templatesVersion;
+  assert.equal(mergeBoard(merged, full).templates, merged.templates);
+  assert.equal(mergeBoard(merged, full).tasks, full.tasks);
+});
+
+test('patch can retain nodes across large immutable payloads using an explicit signature', t => {
+  const { node } = mockDom(t, []);
+  const root = node('div');
+  const build = text => { const child = node('p'); child.textContent = text; return child; };
+  patch(root, [['record', 'x'.repeat(131072), build, undefined, 'v1']]);
+  const first = root.firstChild;
+  patch(root, [['record', 'changed transport data', build, undefined, 'v1']]);
+  assert.equal(root.firstChild, first);
+  patch(root, [['record', 'updated content', build, undefined, 'v2']]);
+  assert.equal(root.firstChild.textContent, 'updated content');
+});
+
+test('markdown cache reuses sanitized content with independent links and copy handlers, then evicts old entries', async t => {
+  const { node, copied } = mockDom(t, []);
+  const old = Object.getOwnPropertyDescriptor(DOMPurify, 'sanitize');
+  let sanitizations = 0;
+  Object.defineProperty(DOMPurify, 'sanitize', { configurable:true, value:html => {
+    sanitizations++;
+    const fragment = node('#fragment'), link = node('a'), pre = node('pre');
+    link.setAttribute('href', 'https://example.test');
+    pre.textContent = html.includes('echo') ? 'echo cache' : '';
+    fragment.append(link, pre);
+    return fragment;
+  } });
+  t.after(() => {
+    if (old) Object.defineProperty(DOMPurify, 'sanitize', old);
+    else delete DOMPurify.sanitize;
+  });
+  const source = '~~~sh\necho cache\n~~~';
+  const first = prose(source), second = prose(source);
+  assert.equal(sanitizations, 1);
+  assert.notEqual(first, second);
+  assert.notEqual(first.querySelector('a'), second.querySelector('a'));
+  assert.equal(second.querySelector('a').target, '_blank');
+  assert.equal(second.querySelector('a').rel, 'noopener noreferrer');
+  await second.querySelector('button').onclick();
+  assert.equal(copied(), 'echo cache');
+  assert.equal(first.querySelector('button').textContent, '复制');
+  for (let i = 0; i < 160; i++) prose('Cache eviction ' + i);
+  assert.equal(sanitizations, 161);
+  prose(source);
+  assert.equal(sanitizations, 162);
+});
+
 test('task overview shows exact KPI tooltips, disjoint token segments, context thresholds and the queued empty state', t => {
   mockDom(t, []);
   const task = { status:'running', model:astra, effort:'max', turns:3, durationMs:124000, difficulty:'hard',
-    modelUsage:{ [astra]:{}, [sol]:{} }, usage:{ totalTokens:12400, inputTokens:10000, cachedInputTokens:6000,
+    contextTokens:12000, modelUsage:{ [astra]:{}, [sol]:{} }, usage:{ totalTokens:12400, inputTokens:10000, cachedInputTokens:6000,
       cacheWriteInputTokens:200, outputTokens:2400, reasoningOutputTokens:400, modelContextWindow:15000 } };
   const running = overviewEntries(task, {});
   assert.deepEqual(running.slice(0, 2).map(([key]) => key), ['task-overview', 'step']);
@@ -211,16 +297,40 @@ test('task overview shows exact KPI tooltips, disjoint token segments, context t
     ['stat-fill cache-hit', 'stat-fill input', 'stat-fill cache-write', 'stat-fill output', 'stat-fill reasoning']);
   assert.match(view.textContent, /缓存命中6K未命中输入3.8K缓存写入200常规输出2K推理思考400/);
   assert.equal(context.firstChild.getAttribute('class'), 'stat-fill warning');
-  assert.match(view.textContent, /累计 Token 12,400 ÷ 最近窗口容量 15,000/);
-  for (const [window, tone] of [[20000, 'accent'], [14000, 'negative'], [10000, 'negative']]) {
-    const usage = { ...task.usage, modelContextWindow:window };
-    const bar = renderEntry(overviewEntries({ ...task, usage }, {})[0]).querySelectorAll('svg')[1].firstChild;
+  assert.match(view.textContent, /最近上下文 12,000 ÷ 窗口容量 15,000/);
+  const usage = { ...task.usage, modelContextWindow:20000 };
+  for (const [contextTokens, tone] of [[12999, 'accent'], [13000, 'warning'], [17000, 'negative'], [22000, 'negative']]) {
+    const bar = renderEntry(overviewEntries({ ...task, usage, contextTokens }, {})[0]).querySelectorAll('svg')[1].firstChild;
     assert.equal(bar.getAttribute('class'), 'stat-fill ' + tone);
-    assert.equal(Number(bar.getAttribute('width')), Math.min(usage.totalTokens / window * 100, 100));
+    assert.equal(Number(bar.getAttribute('width')), Math.min(contextTokens / usage.modelContextWindow, 1) * 100);
   }
   const pending = renderEntry(overviewEntries({ status:'queued', model:sol, effort:'high' }, {})[0]);
   assert.match(pending.textContent, /Solhigh · 0 轮.*缓存命中率—.*排队中.*暂无 Token 用量/);
   assert.equal(pending.querySelector('svg'), undefined);
+});
+
+test('multi-step tasks show the recent context share and historical tasks have no occupancy bar', t => {
+  mockDom(t, []);
+  const usage = { totalTokens:2952970, modelContextWindow:475000 };
+  const task = { status:'review', usage, modelUsage:{ [sol]:{ usage } } };
+  const overview = data => renderEntry(overviewEntries(data, {})[0]);
+  const diagnostics = data => renderEntry(diagnosticEntries(data, {}).find(([key]) => key === 'usage'));
+  const recent = { ...task, contextTokens:72271, modelUsage:{ [sol]:{ usage, contextTokens:72271 } } };
+  const view = overview(recent);
+  assert.match(view.textContent, /上下文窗口15\.21%最近上下文 72,271 ÷ 窗口容量 475,000/);
+  assert.doesNotMatch(view.textContent, /621/);
+  assert.equal(view.querySelectorAll('svg')[1].firstChild.getAttribute('class'), 'stat-fill accent');
+  assert.equal(diagnostics(recent).textContent.split('15.21%（最近上下文 72,271 ÷ 窗口容量 475,000）').length - 1, 2);
+  assert.match(overview({ ...recent, contextTokens:72272 }).textContent, /上下文窗口15\.22%/);
+
+  for (const contextTokens of [undefined, null, -1, Infinity, NaN]) {
+    const history = overview({ ...task, contextTokens });
+    assert.match(history.textContent, /上下文窗口—未记录单次上下文 · 窗口容量 475,000/);
+    assert.doesNotMatch(history.textContent, /\d+%/);
+    assert.equal(history.querySelectorAll('svg').length, 1);
+  }
+  assert.equal(diagnostics(task).textContent.split('上下文窗口占比—（未记录单次上下文 · 窗口容量 475,000）').length - 1, 2);
+  assert.match(overview({ ...task, contextTokens:0 }).textContent, /上下文窗口0%/);
 });
 
 test('diagnostics and graph stats retain telemetry while the stats dialog switches scope and trend metric', t => {
@@ -228,14 +338,14 @@ test('diagnostics and graph stats retain telemetry while the stats dialog switch
     'stats-summary', 'stats-metric', 'stats-trend', 'stats-content']);
   const usage = { totalTokens: 2000, inputTokens: 1600, cachedInputTokens: 800, cacheWriteInputTokens: 12,
     outputTokens: 400, reasoningOutputTokens: 50, modelContextWindow: 10000 };
-  const model = { usage, durationMs: 1000, turns: 2, tasks: 1 };
-  const task = { kind: 'discussion', usage, modelUsage: { [astra]: model } };
+  const model = { usage, contextTokens: 900, durationMs: 1000, turns: 2, tasks: 1 };
+  const task = { kind: 'discussion', usage, contextTokens: 1000, modelUsage: { [astra]: model } };
   const view = renderEntry(diagnosticEntries(task, {}).find(([key]) => key === 'usage'));
   assert.deepEqual(view.children[1].children.map(row => row.textContent), [
     '总 token2,000', '输入 token1,600', '缓存命中800', '缓存写入12', '输出 token400', '推理 token50',
-    '上下文窗口占比20%（累计 token ÷ 最近窗口 10,000）',
+    '上下文窗口占比10%（最近上下文 1,000 ÷ 窗口容量 10,000）',
   ]);
-  assert.match(view.children.at(-1).textContent, /Astra Max执行轮次2执行耗时1 秒/);
+  assert.match(view.children.at(-1).textContent, /Astra Max执行轮次2执行耗时1 秒.*上下文窗口占比9%（最近上下文 900 ÷ 窗口容量 10,000）/);
   const filtered = { total:1, usage, durationMs:1000, models:{ [astra]:model }, difficulties:{ hard:1 }, statuses:{ review:1 } };
   const global = { ...filtered, total:3, usage:{ totalTokens:4356 }, durationMs:68000, difficulties:{ hard:1, complex:2 },
     statuses:{ review:1, done:1, running:1 } };
@@ -389,6 +499,18 @@ test('Diff index, copy and reader preserve literal unified text and unavailable 
   assert.equal(text.children.at(-1).textContent, '+++ <img onerror=x>\n');
 });
 
+test('Diff overview and tab can reuse a parsed snapshot across IPC copies and invalidate on real changes', () => {
+  const task = { id:'diff-cache', cwd:'/work',
+    diff:'--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n',
+    changedFiles:[{ path:'a.txt', kind:'update', additions:1, deletions:1 }] };
+  const parsed = diffFiles(task);
+  assert.equal(diffFiles(structuredClone(task)), parsed);
+  assert.equal(diffEntries(task, { state:{} })[1][1][0], parsed[0]);
+  assert.notEqual(diffFiles({ ...task, changedFiles:[{ ...task.changedFiles[0], additions:2 }] }), parsed);
+  const newText = task.diff.replace('+new', '+yes');
+  assert.equal(diffFiles({ ...task, diff:newText })[0].diff, newText);
+});
+
 test('Worktree diagnostics and blocked overview expose conflict paths and timeout evidence', t => {
   mockDom(t, []);
   assert.equal(worktreeBadge().textContent, '独立 Worktree');
@@ -438,7 +560,7 @@ test('discussion shares the overview, prioritizes warnings and renders classed m
   mockDom(t, []);
   const context = { state:{ rounds:new Map(), discussionMode:'recent' } };
   const task = { kind:'discussion', status:'running', model:astra, effort:'max', turns:2, durationMs:2000,
-    usage:{ totalTokens:2000, inputTokens:1600, cachedInputTokens:800, outputTokens:400, modelContextWindow:10000 },
+    contextTokens:1250, usage:{ totalTokens:2000, inputTokens:1600, cachedInputTokens:800, outputTokens:400, modelContextWindow:10000 },
     handoff:{ note:'已交接' }, result:{ summary:'本轮答复' }, discussion:[
       { actor:'main', at:'2026-01-01T00:00:00Z', body:'问题' },
       { actor:'subagent', at:'2026-01-01T00:01:00Z', body:'追问' },
@@ -450,7 +572,7 @@ test('discussion shares the overview, prioritizes warnings and renders classed m
   assert(overview.matches('.task-overview'));
   assert.equal(overview.firstChild.textContent, '数据概览');
   assert.deepEqual(overview.querySelectorAll('dt').map(node => node.textContent), ['模型', '总 Token', '缓存命中率', '执行耗时']);
-  assert.match(overview.textContent, /Astra Max.*2K.*50%.*2 秒讨论中 · 科研讨论.*Token 构成.*上下文窗口20%/);
+  assert.match(overview.textContent, /Astra Max.*2K.*50%.*2 秒讨论中 · 科研讨论.*Token 构成.*上下文窗口12\.5%/);
   assert.equal(overview.querySelectorAll('.stat-track').length, 2);
   assert(progress.matches('.discussion-progress'));
   assert(handoff.matches('.discussion-handoff'));

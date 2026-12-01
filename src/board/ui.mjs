@@ -189,6 +189,11 @@ export function copyButton(value, subject = '内容') {
   const control = button('复制', 'text-control copy');
   control.title = label;
   control.setAttribute('aria-label', label);
+  bindCopyButton(control, value, subject);
+  return control;
+}
+
+export function bindCopyButton(control, value, subject) {
   let reset;
   control.onclick = async () => {
     const copied = await copyText(typeof value === 'function' ? value() : value);
@@ -198,7 +203,6 @@ export function copyButton(value, subject = '内容') {
     clearTimeout(reset);
     reset = setTimeout(() => setText(control, '复制'), 1500);
   };
-  return control;
 }
 
 export function openReader(title, value, technical = true, render) {
@@ -228,18 +232,33 @@ export function syncChildren(parent, nodes) {
 }
 
 const keyed = new WeakMap();
+// Board data is read-only. Compare fields directly so large strings and reused subtrees stay intact.
+export function sameView(previous, next) {
+  if (Object.is(previous, next)) return true;
+  if (!previous || !next || typeof previous !== 'object' || typeof next !== 'object' ||
+      Array.isArray(previous) !== Array.isArray(next)) return false;
+  if (Array.isArray(previous)) {
+    if (previous.length !== next.length) return false;
+    for (let i = 0; i < previous.length; i++) if (!sameView(previous[i], next[i])) return false;
+    return true;
+  }
+  const keys = Object.keys(previous);
+  if (keys.length !== Object.keys(next).length) return false;
+  for (const key of keys) if (!Object.hasOwn(next, key) || !sameView(previous[key], next[key])) return false;
+  return true;
+}
+
 export function patch(parent, entries) {
   const previous = keyed.get(parent) || new Map();
   const next = new Map();
-  for (const [key, data, create, update] of entries) {
-    const snapshot = JSON.stringify(data);
+  for (const [key, data, create, update, signature = data] of entries) {
     const old = previous.get(key);
     let node = old?.node;
-    if (!old || old.snapshot !== snapshot) {
+    if (!old || !sameView(old.signature, signature)) {
       if (node && update) update(node, data);
       else node = create(data);
     }
-    next.set(key, { node, snapshot });
+    next.set(key, { node, signature });
   }
   syncChildren(parent, [...next.values()].map(item => item.node));
   keyed.set(parent, next);

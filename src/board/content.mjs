@@ -337,8 +337,8 @@ function worktreeAlert(task) {
 }
 
 export function taskOverviewEntry(task) {
-  const { model, effort, turns, usage, modelUsage, durationMs, difficulty, kind, status, delegateOrigin } = task;
-  return ['task-overview', { model, effort, turns, usage, modelUsage, durationMs, difficulty, kind, status, delegateOrigin }, data => {
+  const { model, effort, turns, usage, contextTokens, modelUsage, durationMs, difficulty, kind, status, delegateOrigin } = task;
+  return ['task-overview', { model, effort, turns, usage, contextTokens, modelUsage, durationMs, difficulty, kind, status, delegateOrigin }, data => {
     const root = section('数据概览', 'task-overview');
     root.append(taskOverview(data));
     return root;
@@ -385,9 +385,9 @@ function patchFields(list, values) {
     .map(data => [data[0], data, diagnosticField]));
 }
 
-function telemetryEntries({ usage, modelUsage }) {
-  function update(root, [totals, models]) {
-    const fields = usageFields(totals);
+function telemetryEntries({ usage, contextTokens, modelUsage }) {
+  function update(root, [totals, context, models]) {
+    const fields = usageFields(totals, context);
     const rows = usageModels(models);
     const fieldsList = values => {
       const list = el('dl', null, 'diagnostic-list');
@@ -406,7 +406,7 @@ function telemetryEntries({ usage, modelUsage }) {
       }, (model, data) => patchFields(model.querySelector('dl'), data)]),
     ]);
   }
-  return [['usage', [usage, modelUsage], data => {
+  return [['usage', [usage, contextTokens, modelUsage], data => {
     const root = section(null, 'task-usage');
     update(root, data);
     return root;

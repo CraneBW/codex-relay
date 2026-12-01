@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { codingModels, codingProfile, difficulties, efforts } from './models.mjs';
@@ -115,7 +116,34 @@ export function loadTemplates({ env = process.env, home = homedir() } = {}) {
   };
 }
 
-export const listTemplates = () => loadTemplates().list();
+let cachedList;
+
+export function templateSnapshot({ env = process.env, home = homedir() } = {}) {
+  const path = join(home, '.gemini', 'config', 'codex-relay-templates.json');
+  const override = env.CODEX_RELAY_TEMPLATES?.trim() ? env.CODEX_RELAY_TEMPLATES : '';
+  let file, statError;
+  if (!override) {
+    try { file = statSync(path, { throwIfNoEntry:false }); }
+    catch (error) { statError = error.code ?? '读取失败'; }
+  }
+  const key = JSON.stringify(override ? [override] :
+    [path, file?.mtimeMs, file?.size, file?.ctimeMs, file?.ino, statError]);
+  if (cachedList?.key !== key) {
+    let templates = [], templateError;
+    try {
+      if (statError) throw Error(`无法读取任务模板配置 ${path}（${statError}）。`);
+      templates = loadTemplates({ env, home }).list();
+    } catch (error) { templateError = error.message; }
+    cachedList = { key, view:{ templatesVersion:randomUUID(), templates, ...(templateError ? { templateError } : {}) } };
+  }
+  return cachedList.view;
+}
+
+export function listTemplates(options) {
+  const { templates, templateError } = templateSnapshot(options);
+  if (templateError) throw Error(templateError);
+  return templates.map(entry => ({ ...entry }));
+}
 
 export function renderTemplate(args, registry = loadTemplates()) {
   const t = registry.find(args.template);

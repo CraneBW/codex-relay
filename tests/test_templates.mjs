@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { loadTemplates, renderTemplate } from '../src/templates.mjs';
+import { listTemplates, loadTemplates, renderTemplate, templateSnapshot } from '../src/templates.mjs';
 
 const configured = data => ({ CODEX_RELAY_TEMPLATES: JSON.stringify(data) });
 const builtins = loadTemplates({ env: configured([]) });
@@ -55,6 +55,38 @@ test('file mapping adds and partially overrides templates, with environment JSON
   assert.equal(loadTemplates({ home, env }).find('checks'), undefined);
   writeFileSync(file, '{broken JSON');
   assert.throws(() => loadTemplates({ home, env: {} }), /codex-relay-templates\.json .*有效 JSON/);
+});
+
+test('template list caches the file and invalidates on updates, deletion and environment changes', t => {
+  const home = mkdtempSync(join(tmpdir(), 'relay-templates-'));
+  t.after(() => rmSync(home, { recursive:true, force:true }));
+  const dir = join(home, '.gemini', 'config');
+  mkdirSync(dir, { recursive:true });
+  const file = join(dir, 'codex-relay-templates.json');
+  const options = { home, env:{} };
+  const missing = templateSnapshot(options);
+  assert.equal(templateSnapshot(options), missing);
+  writeFileSync(file, '{"checks":{"name":"核对","goal":"核对变更"}}');
+  const present = templateSnapshot(options);
+  assert.notEqual(present.templatesVersion, missing.templatesVersion);
+  assert.equal(templateSnapshot(options), present);
+  assert.equal(listTemplates(options).at(-1).name, '核对');
+  listTemplates(options).at(-1).name = '副本';
+  assert.equal(listTemplates(options).at(-1).name, '核对');
+  writeFileSync(file, '{invalid');
+  const invalid = templateSnapshot(options);
+  assert.match(invalid.templateError, /有效 JSON/);
+  assert.equal(templateSnapshot(options), invalid);
+  assert.throws(() => listTemplates(options), /有效 JSON/);
+  options.env.CODEX_RELAY_TEMPLATES = '{}';
+  const override = templateSnapshot(options);
+  assert.equal(override.templates.length, 4);
+  assert.notEqual(override.templatesVersion, invalid.templatesVersion);
+  unlinkSync(file);
+  assert.equal(templateSnapshot(options), override);
+  delete options.env.CODEX_RELAY_TEMPLATES;
+  assert.equal(listTemplates(options).length, 4);
+  assert.notEqual(templateSnapshot(options).templatesVersion, override.templatesVersion);
 });
 
 test('render merges scope and extra instructions and honors all explicit dispatch overrides', () => {

@@ -13,7 +13,7 @@ import diff from 'highlight.js/lib/languages/diff';
 import yaml from 'highlight.js/lib/languages/yaml';
 import temml from 'temml';
 import DOMPurify from 'dompurify';
-import { copyButton, el } from './ui.mjs';
+import { bindCopyButton, copyButton, el } from './ui.mjs';
 
 for (const [name, language] of Object.entries({ javascript, typescript, python, bash, json, sql, css, xml, markdown, diff, yaml })) {
   hljs.registerLanguage(name, language);
@@ -197,13 +197,28 @@ export function parseMarkdown(value, formulas) {
   finally { activeFormulas = previous; }
 }
 
+const proseCache = new Map();
+const proseCacheLimit = 160;
+
 export function prose(value) {
+  if (proseCache.has(value)) {
+    const template = proseCache.get(value);
+    proseCache.delete(value);
+    proseCache.set(value, template);
+    const content = template.cloneNode(true);
+    for (const code of content.querySelectorAll('.code-box')) {
+      bindCopyButton(code.querySelector('.copy'), code.querySelector('pre').textContent, '代码');
+    }
+    return content;
+  }
   const formulas = [];
   const content = el('div', null, 'prose');
   try {
     const fragment = DOMPurify.sanitize(parseMarkdown(value, formulas), markdownPolicy);
     decorate(fragment, formulas);
     content.append(fragment);
+    proseCache.set(value, content.cloneNode(true));
+    if (proseCache.size > proseCacheLimit) proseCache.delete(proseCache.keys().next().value);
   } catch {
     content.append(el('p', value, 'step-text'));
   }

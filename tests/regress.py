@@ -1022,6 +1022,7 @@ def check_telemetry(m):
     first = m.inspect(task)
     assert first['usage'] == dict(totalTokens=27, inputTokens=18, outputTokens=9, cachedInputTokens=6,
                                   cacheWriteInputTokens=3, reasoningOutputTokens=3, modelContextWindow=100000)
+    assert first['contextTokens'] == first['modelUsage'][luna]['contextTokens'] == 18
     assert first['changedFiles'] == [dict(path='telemetry.txt', kind='add', additions=1, deletions=0)]
     assert first['diff'].endswith('+latest\n') and not first['diffTruncated']
 
@@ -1034,6 +1035,7 @@ def check_telemetry(m):
     assert (second['diff'], second['changedFiles'], second['diffTruncated']) == (first['diff'], first['changedFiles'], False)
     assert second['timeouts'] == dict(idleTimeoutMs=0, commandTimeoutMs=0)
     by_model = second['modelUsage']
+    assert second['contextTokens'] == by_model[sol]['contextTokens'] == 9 and by_model[luna]['contextTokens'] == 18
     assert (by_model[luna]['turns'], by_model[luna]['usage']['totalTokens'], by_model[luna]['durationMs']) == (1, 27, first['durationMs'])
     assert (by_model[sol]['turns'], by_model[sol]['usage']['totalTokens']) == (1, 18)
     assert by_model[sol]['durationMs'] > 0 and sum(v['durationMs'] for v in by_model.values()) == second['durationMs']
@@ -1046,10 +1048,20 @@ def check_telemetry(m):
     assert graph['stats']['models'][luna]['usage']['totalTokens'] == 27
     assert graph['stats']['difficulties'] == {'standard': 1} and graph['stats']['statuses'] == {'review': 1}
     assert 'diff' not in board['tasks'][0] and board['tasks'][0]['changedFilesCount'] == 1
+    assert board['tasks'][0]['contextTokens'] == board['selected']['contextTokens'] == second['contextTokens']
     assert board['selected']['diff'] == second['diff']
+    listing = {'query': 'telemetry-summary', 'limit': 1, 'includeGraphs': False}
+    first_packet = m.call('relay_board_changes', {**listing, 'autoSelect': True})
+    assert first_packet['selected']['id'] == task and first_packet['selected']['diff'] == second['diff']
+    hints = dict(knownRevision=first_packet['revision'], templatesVersion=first_packet['templatesVersion'],
+                 knownDiffKey=first_packet['selected']['diffKey'])
+    delta = m.call('relay_board_changes', {**listing, **hints, 'selected': task})
+    assert delta.keys() == {'revision', 'total', 'offset', 'selected'}
+    assert delta['selected']['diffUnchanged'] and 'diff' not in delta['selected']
+    assert m.call('relay_board', {}) == {'total': first_packet['total']}
     with sqlite3.connect(TEMP / 'state' / 'tasks.sqlite') as db:
         persisted = json.loads(db.execute('SELECT body FROM tasks WHERE id=?', (task,)).fetchone()[0])
-        for key in ('usage', 'modelUsage', 'diff', 'changedFiles'):
+        for key in ('usage', 'contextTokens', 'modelUsage', 'diff', 'changedFiles'):
             assert persisted[key] == second[key]
     large = m.scoped('relay_dispatch', dict(requestKey='telemetry-large', title='telemetry-large',
         cwd=str(large_cwd), goal='BLOCK TELEMETRY_LARGE', graphId='telemetry', difficulty='browser'))['id']
@@ -1067,7 +1079,7 @@ def check_telemetry(m):
     assert 'deleted.txt' not in panel['diff'] and board['tasks'][0]['changedFilesCount'] == 3
     m.control(large, 'cancel')
     assert m.control(task, 'accept')['status'] == 'done'
-    print('PASS panel telemetry, model switch, totals before pagination and truncated Diff with full file metadata')
+    print('PASS panel telemetry, initial selection and incremental MCP payload, including truncated Diff metadata')
 
 
 def git(cwd, *args):
