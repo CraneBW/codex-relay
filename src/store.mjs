@@ -57,6 +57,23 @@ function addTokens(target, source) {
 function taskStats() {
   return { total: 0, statuses: {}, durationMs: 0, usage: tokenBreakdown(), models: {}, difficulties: {} };
 }
+function taskDay(created) {
+  const date = new Date(created ?? NaN);
+  if (!Number.isFinite(date.valueOf())) return null;
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+function addDailyStats(days, date, task) {
+  if (!date) return;
+  if (!days.has(date)) days.set(date, { date, total: 0, durationMs: 0, usage: tokenBreakdown() });
+  const day = days.get(date);
+  day.total++;
+  day.durationMs += task.durationMs ?? 0;
+  addTokens(day.usage, task.usage);
+}
+const recentDays = days => [...days.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(-14);
+
 function addTaskStats(stats, task) {
   stats.total++;
   stats.statuses[task.status] = (stats.statuses[task.status] ?? 0) + 1;
@@ -386,17 +403,22 @@ export class Store {
     const workspaces = new Set();
     const matches = [];
     const stats = { global: taskStats(), filtered: taskStats() };
+    const globalDays = new Map(), filteredDays = new Map();
     let hasGraphs = false;
     for (const task of this.tasks.values()) {
       if (task.cwd) workspaces.add(task.cwd);
       hasGraphs ||= !!task.graphId;
       addTaskStats(stats.global, task);
+      const date = taskDay(task.created);
+      addDailyStats(globalDays, date, task);
       if (matchesStatus(task.status, filter) && (!workspace || (task.cwd && inside(workspace, task.cwd))) &&
           matchesQuery(task, words)) {
         matches.push(task);
         addTaskStats(stats.filtered, task);
+        addDailyStats(filteredDays, date, task);
       }
     }
+    stats.timeline = { global: recentDays(globalDays), filtered: recentDays(filteredDays) };
     matches.sort((a, b) =>
       Number(terminal.has(a.status)) - Number(terminal.has(b.status)) || b.updated.localeCompare(a.updated));
     const snapshot = this.queueSnapshot();

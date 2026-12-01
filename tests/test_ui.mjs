@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { astra, codingProfile, luna, sessionPermission, sol, terra } from '../src/models.mjs';
-import { delegateBadge, formatDuration, modelBadge, permissionBadge, plainPreview, queueText, stateBadge, worktreeBadge } from '../src/board/ui.mjs';
-import { diagnosticEntries, overviewEntries } from '../src/board/content.mjs';
+import {
+  delegateBadge, formatDuration, formatTokens, modelBadge, permissionBadge, plainPreview, queueText, stateBadge, worktreeBadge,
+} from '../src/board/ui.mjs';
+import { diagnosticEntries, goalEntry, overviewEntries, recordEntries } from '../src/board/content.mjs';
 import { diffEntries, hasDiff } from '../src/board/diff.mjs';
-import { getRounds } from '../src/board/discussion.mjs';
+import { discussionEntries, getRounds } from '../src/board/discussion.mjs';
 import { graphLayers } from '../src/board/graph.mjs';
 import { parseMarkdown } from '../src/board/markdown.mjs';
-import { createStatsDialog, graphStats } from '../src/board/stats.mjs';
+import { cacheHitRate, createStatsDialog, graphStats } from '../src/board/stats.mjs';
 import { createTemplatesDialog } from '../src/board/templates.mjs';
 
 test('coding routes apply explicit overrides and retain or reset previous choices', () => {
@@ -80,9 +82,21 @@ test('previews, queue reasons and durations handle empty and bounded values', ()
   assert.equal(formatDuration(3661999), '1 小时 1 分 1 秒');
 });
 
+test('token labels compact by thousands and cache ratios adapt to separated input counters', () => {
+  assert.deepEqual([0, 850, 999, 1000, 12400, 100000, 1250300].map(formatTokens),
+    ['0', '850', '999', '1K', '12.4K', '100K', '1,250.3K']);
+  assert.equal(cacheHitRate({ inputTokens:1600, cachedInputTokens:800 }), 0.5);
+  assert.equal(cacheHitRate({ inputTokens:300, cachedInputTokens:900 }), 0.75);
+  assert.equal(cacheHitRate({ inputTokens:200, cachedInputTokens:0 }), 0);
+  assert.equal(cacheHitRate({ inputTokens:0, cachedInputTokens:200 }), 1);
+  assert.equal(cacheHitRate({ inputTokens:0, cachedInputTokens:0 }), null);
+  assert.equal(cacheHitRate({ inputTokens:100 }), null);
+  assert.equal(cacheHitRate(), null);
+});
+
 function mockDom(t, ids) {
   class Node {
-    constructor(tag) { this.tag = tag; }
+    constructor(tag, namespaceURI) { this.tag = tag; this.namespaceURI = namespaceURI; }
     dataset = {};
     attributes = {};
     children = [];
@@ -91,10 +105,12 @@ function mockDom(t, ids) {
     isConnected = true;
     get firstChild() { return this.children[0]; }
     get childNodes() { return this.children; }
+    get childElementCount() { return this.children.length; }
     get nextSibling() { return this.parent?.children[this.parent.children.indexOf(this) + 1]; }
     get textContent() { return (this.text || '') + this.children.map(child => child.textContent).join(''); }
     set textContent(value) { this.children = []; this.text = String(value); }
-    setAttribute(key, value) { this.attributes[key] = value; }
+    setAttribute(key, value) { this.attributes[key] = String(value); }
+    getAttribute(key) { return this.attributes[key] ?? null; }
     append(...children) { this.children.push(...children); for (const child of children) child.parent = this; }
     prepend(child) { this.insertBefore(child, this.firstChild); }
     insertBefore(child, before) {
@@ -106,10 +122,14 @@ function mockDom(t, ids) {
       if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1);
     }
     replaceChildren(...children) { this.children = []; this.append(...children); }
-    querySelector(query) {
-      if (query[0] === '.') return this.children.find(node => node.className?.split(' ').includes(query.slice(1)));
-      return this.children.find(node => node.tag === query);
+    matches(query) {
+      if (query[0] === '.') return (this.className ?? this.getAttribute('class'))?.split(' ').includes(query.slice(1));
+      return this.tag === query;
     }
+    querySelectorAll(query) {
+      return this.children.flatMap(node => [...(node.matches(query) ? [node] : []), ...node.querySelectorAll(query)]);
+    }
+    querySelector(query) { return this.querySelectorAll(query)[0]; }
     addEventListener(type, action) { (this.events[type] ??= []).push(action); }
     showModal() { this.open = true; }
     close() { this.open = false; }
@@ -120,7 +140,8 @@ function mockDom(t, ids) {
   const elements = new Map([...ids, 'feedback'].map(id => [id, new Node(id)]));
   let clipboard;
   for (const [key, value] of [
-    ['document', { createElement: tag => new Node(tag), getElementById: id => elements.get(id) }],
+    ['document', { createElement: tag => new Node(tag), createElementNS: (ns, tag) => new Node(tag, ns),
+      getElementById: id => elements.get(id) }],
     ['navigator', { clipboard: { async writeText(text) { clipboard = text; } } }],
   ]) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -169,8 +190,42 @@ test('template dialog lists built-in and custom presets, copies a phrase and rep
 
 const renderEntry = ([, data, render]) => render(data);
 
-test('task, graph and board statistics render telemetry and switch between the filtered and full dataset', t => {
-  const { elements } = mockDom(t, ['stats', 'stats-toggle', 'stats-title', 'stats-close', 'stats-scope-label', 'stats-scope', 'stats-content']);
+test('task overview shows exact KPI tooltips, disjoint token segments, context thresholds and the queued empty state', t => {
+  mockDom(t, []);
+  const task = { status:'running', model:astra, effort:'max', turns:3, durationMs:124000, difficulty:'hard',
+    modelUsage:{ [astra]:{}, [sol]:{} }, usage:{ totalTokens:12400, inputTokens:10000, cachedInputTokens:6000,
+      cacheWriteInputTokens:200, outputTokens:2400, reasoningOutputTokens:400, modelContextWindow:15000 } };
+  const running = overviewEntries(task, {});
+  assert.deepEqual(running.slice(0, 2).map(([key]) => key), ['task-overview', 'step']);
+  const view = renderEntry(running[0]);
+  const [model, tokens, cache, elapsed] = view.querySelectorAll('dd');
+  assert.match(model.className, /model-astra/);
+  assert.equal(model.textContent, 'Astra Maxmax · 3 轮 · 含多模型切换');
+  assert.equal(tokens.textContent, '12.4K输入 10K · 输出 2.4K · 推理 400');
+  assert.equal(tokens.title, '总 Token 12,400 · 输入 10,000 · 输出 2,400 · 推理 400');
+  assert.equal(cache.textContent, '60%命中 6K / 输入 10K');
+  assert.equal(elapsed.textContent, '2 分 4 秒执行中 · 复杂');
+  const [mix, context] = view.querySelectorAll('svg');
+  assert.equal(mix.namespaceURI, 'http://www.w3.org/2000/svg');
+  assert.deepEqual(mix.children.map(rect => rect.getAttribute('class')),
+    ['stat-fill cache-hit', 'stat-fill input', 'stat-fill cache-write', 'stat-fill output', 'stat-fill reasoning']);
+  assert.match(view.textContent, /缓存命中6K未命中输入3.8K缓存写入200常规输出2K推理思考400/);
+  assert.equal(context.firstChild.getAttribute('class'), 'stat-fill warning');
+  assert.match(view.textContent, /累计 Token 12,400 ÷ 最近窗口容量 15,000/);
+  for (const [window, tone] of [[20000, 'accent'], [14000, 'negative'], [10000, 'negative']]) {
+    const usage = { ...task.usage, modelContextWindow:window };
+    const bar = renderEntry(overviewEntries({ ...task, usage }, {})[0]).querySelectorAll('svg')[1].firstChild;
+    assert.equal(bar.getAttribute('class'), 'stat-fill ' + tone);
+    assert.equal(Number(bar.getAttribute('width')), Math.min(usage.totalTokens / window * 100, 100));
+  }
+  const pending = renderEntry(overviewEntries({ status:'queued', model:sol, effort:'high' }, {})[0]);
+  assert.match(pending.textContent, /Solhigh · 0 轮.*缓存命中率—.*排队中.*暂无 Token 用量/);
+  assert.equal(pending.querySelector('svg'), undefined);
+});
+
+test('diagnostics and graph stats retain telemetry while the stats dialog switches scope and trend metric', t => {
+  const { elements } = mockDom(t, ['stats', 'stats-toggle', 'stats-title', 'stats-close', 'stats-scope-label', 'stats-scope',
+    'stats-summary', 'stats-metric', 'stats-trend', 'stats-content']);
   const usage = { totalTokens: 2000, inputTokens: 1600, cachedInputTokens: 800, cacheWriteInputTokens: 12,
     outputTokens: 400, reasoningOutputTokens: 50, modelContextWindow: 10000 };
   const model = { usage, durationMs: 1000, turns: 2, tasks: 1 };
@@ -181,25 +236,107 @@ test('task, graph and board statistics render telemetry and switch between the f
     '上下文窗口占比20%（累计 token ÷ 最近窗口 10,000）',
   ]);
   assert.match(view.children.at(-1).textContent, /Astra Max执行轮次2执行耗时1 秒/);
-  const filtered = { total: 1, usage, durationMs: 1000, models: { [astra]: model }, difficulties: { hard: 1 } };
-  const global = { ...filtered, total: 3, usage: { totalTokens: 4356 }, durationMs: 68000, difficulties: { hard: 1, complex: 2 } };
+  const filtered = { total:1, usage, durationMs:1000, models:{ [astra]:model }, difficulties:{ hard:1 }, statuses:{ review:1 } };
+  const global = { ...filtered, total:3, usage:{ totalTokens:4356 }, durationMs:68000, difficulties:{ hard:1, complex:2 },
+    statuses:{ review:1, done:1, running:1 } };
+  const first = { date:'2026-01-01', total:1, usage };
+  const second = { date:'2026-01-05', total:2, usage:{ totalTokens:2356 } };
+  const timeline = { filtered:[first], global:[first, second] };
   assert.match(graphStats(filtered).textContent, /任务数1总耗时1 秒总 token2,000模型Astra Max 1难度hard 1/);
   const render = createStatsDialog();
-  const content = elements.get('stats-content'), scope = elements.get('stats-scope');
-  render({ global, filtered }, true);
+  const content = elements.get('stats-content'), scope = elements.get('stats-scope'), summary = elements.get('stats-summary');
+  const trend = elements.get('stats-trend'), metric = elements.get('stats-metric');
+  metric.value = 'tokens';
+  render({ global, filtered, timeline }, true);
   elements.get('stats-toggle').onclick();
   assert.equal(elements.get('stats').open, true);
   assert.equal(scope.value, 'filtered');
-  assert.match(content.textContent, /Astra Max12,0001 秒Sol00/);
-  assert.match(content.textContent, /simple 0browser 0standard 0hard 1exceptional 0/);
+  assert.match(summary.textContent, /任务总数1已完成 0 · 待关注 1 · 进行中 0.*总 Token2K.*50%.*主用模型Astra Max.*总耗时 1 秒 · 2 轮/);
+  assert.match(content.textContent, /状态分布等待验收1难度分布简单0浏览器操作0常规0复杂1极高0/);
+  assert.equal(content.querySelectorAll('.donut-segment').length, 5);
+  assert.equal(content.querySelector('.model-comparison').querySelectorAll('svg').length, 4);
+  assert.match(content.querySelector('table').textContent, /模型任务数总 Token缓存命中率耗时Astra Max12K50%1 秒/);
+  assert.equal(content.querySelector('tbody').children[0].children[2].title, '2,000');
+  const firstBar = trend.querySelector('.trend-day');
+  assert.equal(firstBar.getAttribute('tabindex'), '0');
+  assert.equal(firstBar.querySelector('title').textContent, '2026-01-01 · 1 个任务 · 2,000 Token · 缓存命中率 50%');
+  assert.equal(firstBar.querySelectorAll('.stat-fill').length, 5);
+  const distributions = content.firstChild;
+  metric.value = 'tasks';
+  metric.onchange();
+  assert.equal(content.firstChild, distributions);
+  assert.equal(trend.querySelector('svg').getAttribute('aria-label'), '每日任务数');
+  assert.equal(trend.querySelector('.trend-day').querySelectorAll('.stat-fill').length, 1);
   scope.value = 'global';
   scope.onchange();
-  assert.match(content.textContent, /任务数3总耗时1 分 8 秒总 token4,356/);
-  assert.match(content.textContent, /standard 2/);
+  assert.match(summary.textContent, /任务总数3已完成 1 · 待关注 1 · 进行中 1.*总 Token4.4K.*总耗时 1 分 8 秒/);
+  assert.match(content.textContent, /常规2/);
+  assert.equal(trend.querySelectorAll('.trend-day').length, 2);
+  assert.match(trend.querySelector('.trend-detail').textContent, /2026-01-05.*缓存命中率 —/);
+  trend.querySelectorAll('.trend-day')[0].events.focus[0]();
+  assert.match(trend.querySelector('.trend-detail').textContent, /2026-01-01.*缓存命中率 50%/);
   render({ global, filtered }, false);
+  assert.match(trend.textContent, /暂无按日统计/);
   assert.equal(elements.get('stats-scope-label').hidden, true);
   elements.get('stats-close').onclick();
   assert.equal(elements.get('stats').open, false);
+});
+
+test('daily token trend rounds large ticks and expands the SVG with the label gutter', t => {
+  const { elements } = mockDom(t, ['stats', 'stats-toggle', 'stats-title', 'stats-close', 'stats-scope-label', 'stats-scope',
+    'stats-summary', 'stats-metric', 'stats-trend', 'stats-content']);
+  elements.get('stats-metric').value = 'tokens';
+  const render = createStatsDialog();
+  elements.get('stats-toggle').onclick();
+  let previousX = 0;
+  for (const [totalTokens, expected] of [
+    [2000, ['0', '500', '1K', '1.5K', '2K']],
+    [12400000, ['0', '5,000K', '10,000K', '15,000K']],
+    [29529700, ['0', '10,000K', '20,000K', '30,000K']],
+    [465000000, ['0', '200,000K', '400,000K', '600,000K']],
+    [Number.MAX_SAFE_INTEGER, ['0', '2,500,000,000,000K', '5,000,000,000,000K', '7,500,000,000,000K', '10,000,000,000,000K']],
+  ]) {
+    render({ timeline: { global: [{ date:'2026-01-01', total:1, usage:{ totalTokens } }] } }, false);
+    const chart = elements.get('stats-trend').querySelector('svg');
+    const [, , width, height] = chart.getAttribute('viewBox').split(' ').map(Number);
+    const ticks = chart.firstChild.querySelectorAll('text');
+    assert.deepEqual(ticks.map(tick => tick.textContent), expected);
+    const x = Number(ticks[0].getAttribute('x'));
+    assert(x >= previousX);
+    assert.equal(Number(chart.getAttribute('width')), width);
+    assert.equal(width - (x + 7), 262);
+    previousX = x;
+    for (const tick of ticks) {
+      assert.equal(tick.getAttribute('text-anchor'), 'end');
+      assert(Number(tick.getAttribute('x')) - tick.textContent.length * 8 >= 7);
+      const y = Number(tick.getAttribute('y'));
+      assert(y - 10 >= 0 && y + 4 <= height);
+    }
+  }
+});
+
+test('task panels render semantic classes for overview, records, goal and diagnostics', t => {
+  mockDom(t, []);
+  const context = { state:{ outputs:new Map() } };
+  const task = { status:'running', goal:'实现面板修复', current:'正在验证', command:{ id:'check', text:'npm test' },
+    events:[{ kind:'command', text:'验证', time:'2026-01-01T00:00:00Z' }] };
+  const expectPanels = (entries, panels) => {
+    for (const [key, classes] of Object.entries(panels)) {
+      const node = renderEntry(entries.find(([id]) => id === key));
+      assert(node.matches('.content-block'));
+      for (const name of classes) assert(node.matches('.' + name), key + ' uses ' + name);
+    }
+  };
+  expectPanels(overviewEntries(task, context), { 'task-overview':['task-overview'], step:['current-step'],
+    'command-check':['command-block'], timeline:['activity-timeline'], goal:['goal-block', 'goal-preview'] });
+  expectPanels(recordEntries(task, context), { 'command-check':['command-block'], timeline:['activity-timeline'] });
+  expectPanels(goalEntry(task.goal, { discussion:true }), { goal:['goal-block'] });
+  expectPanels(overviewEntries({ ...task, status:'queued' }, context), { queue:['queue-block'] });
+  expectPanels(overviewEntries({ ...task, status:'blocked' }, context), { interruption:['attention-block'] });
+  expectPanels(overviewEntries({ ...task, status:'done', changedFiles:[{ path:'a.txt' }] }, context),
+    { 'delivery-result':['delivery-result'], 'review-diff':['review-diff'] });
+  expectPanels(diagnosticEntries({ ...task, upstreams:[{ id:'up', label:'前置任务' }], delivery:'sent' }, context),
+    { usage:['task-usage'], metadata:['task-metadata'], dependencies:['task-dependencies'], delivery:['delivery-diagnostics'] });
 });
 
 test('Diff index, copy and reader preserve literal unified text and unavailable files', async t => {
@@ -221,6 +358,7 @@ test('Diff index, copy and reader preserve literal unified text and unavailable 
     const view = renderEntry(overviewEntries({ ...task, status }, { showTab: (...args) => { opened = args; } })
       .find(([key]) => key === 'review-diff'));
     assert.match(view.textContent, /3 个改动文件 · \+2 \/ -3 · Diff 已截断/);
+    assert.deepEqual(view.querySelector('svg').children.map(rect => rect.getAttribute('width')), ['40', '60']);
     view.children[1].children[1].onclick();
     assert.deepEqual(opened, ['diff', true]);
   }
@@ -257,6 +395,7 @@ test('Worktree diagnostics and blocked overview expose conflict paths and timeou
   const task = { status: 'review', worktree: true, worktreePath: '/tmp/isolated', worktreeBranch: 'codex-relay/task',
     baseCommit: 'abc123', mergeStatus: 'conflict', mergeError: '无法自动合并', conflicts: ['<code>.txt'] };
   const alert = renderEntry(overviewEntries(task, {}).find(([key]) => key === 'worktree-alert'));
+  assert.deepEqual(overviewEntries(task, {}).slice(0, 2).map(([key]) => key), ['worktree-alert', 'task-overview']);
   assert.match(alert.textContent, /Worktree 合并冲突无法自动合并冲突文件<code>\.txt/);
   assert.match(alert.textContent, /处理后重新验收/);
   const metadata = renderEntry(diagnosticEntries(task, {}).find(([key]) => key === 'metadata'));
@@ -265,7 +404,9 @@ test('Worktree diagnostics and blocked overview expose conflict paths and timeou
     ['rpc_idle', '无活动超时'], ['command_idle', '命令无输出卡死'], ['turn_timeout', '总耗时超时'],
   ]) {
     const result = { timeoutReason, timeoutMs: 750, evidence: '命令输出 <final>\n' };
-    const timeout = renderEntry(overviewEntries({ status: 'blocked', result }, {})[0]);
+    const entries = overviewEntries({ status: 'blocked', result }, {});
+    assert.deepEqual(entries.slice(0, 3).map(([key]) => key), ['timeout', 'task-overview', 'interruption']);
+    const timeout = renderEntry(entries[0]);
     assert.equal(timeout.firstChild.textContent, label);
     assert.equal(timeout.querySelector('pre').textContent, result.evidence);
     assert.match(timeout.textContent, /触发阈值 750 毫秒/);
@@ -291,6 +432,40 @@ test('discussion groups consecutive replies, handles partial pages and caps only
   assert.equal(older.count, 8);
   assert.equal(getRounds({ status: 'review', discussion }).capped, true);
   assert.deepEqual(getRounds({}), { rounds: [], final: null, capped: false, count: 0 });
+});
+
+test('discussion shares the overview, prioritizes warnings and renders classed modules and speaker cards', t => {
+  mockDom(t, []);
+  const context = { state:{ rounds:new Map(), discussionMode:'recent' } };
+  const task = { kind:'discussion', status:'running', model:astra, effort:'max', turns:2, durationMs:2000,
+    usage:{ totalTokens:2000, inputTokens:1600, cachedInputTokens:800, outputTokens:400, modelContextWindow:10000 },
+    handoff:{ note:'已交接' }, result:{ summary:'本轮答复' }, discussion:[
+      { actor:'main', at:'2026-01-01T00:00:00Z', body:'问题' },
+      { actor:'subagent', at:'2026-01-01T00:01:00Z', body:'追问' },
+      { speaker:'Astra Max', at:'2026-01-01T00:02:00Z', body:'本轮答复' },
+    ] };
+  const entries = discussionEntries(task, 'discussion', context);
+  assert.deepEqual(entries.map(([key]) => key), ['task-overview', 'discussion-progress', 'handoff', 'rounds']);
+  const [overview, progress, handoff, history] = entries.map(renderEntry);
+  assert(overview.matches('.task-overview'));
+  assert.equal(overview.firstChild.textContent, '数据概览');
+  assert.deepEqual(overview.querySelectorAll('dt').map(node => node.textContent), ['模型', '总 Token', '缓存命中率', '执行耗时']);
+  assert.match(overview.textContent, /Astra Max.*2K.*50%.*2 秒讨论中 · 科研讨论.*Token 构成.*上下文窗口20%/);
+  assert.equal(overview.querySelectorAll('.stat-track').length, 2);
+  assert(progress.matches('.discussion-progress'));
+  assert(handoff.matches('.discussion-handoff'));
+  assert(history.matches('.discussion-history'));
+  assert.deepEqual(history.querySelectorAll('.message').map(message => message.className),
+    ['message speaker-main', 'message speaker-subagent', 'message speaker-astra']);
+  const done = discussionEntries({ ...task, status:'done' }, 'discussion', context);
+  assert.deepEqual(done.map(([key]) => key), ['task-overview', 'consensus', 'handoff', 'rounds']);
+  assert(renderEntry(done[1]).matches('.consensus'));
+  assert(renderEntry(done.at(-1)).querySelector('.message-source'));
+  assert.deepEqual(discussionEntries(task, 'consensus', context).map(([key]) => key), ['consensus', 'handoff']);
+  const blocked = discussionEntries({ ...task, status:'blocked', result:{ timeoutReason:'rpc_idle' } }, 'discussion', context);
+  assert.deepEqual(blocked.map(([key]) => key), ['timeout', 'interruption', 'task-overview', 'handoff', 'rounds']);
+  assert(renderEntry(blocked[0]).matches('.attention-block'));
+  assert.deepEqual(discussionEntries({ ...task, discussionOffset:8 }, 'discussion', context).map(([key]) => key), ['handoff', 'rounds']);
 });
 
 test('DAG layers handle multiple parents, external nodes, absent parents and cyclic tails', () => {

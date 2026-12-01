@@ -89,9 +89,11 @@ function diffFiles(task) {
 
 export function changeSummary(task) {
   const files = task.changedFiles?.length ? task.changedFiles : diffFiles(task);
-  const changes = files.reduce(([added, deleted], file) => [added + (file.additions || 0), deleted + (file.deletions || 0)], [0, 0]);
-  return formatCount(files.filter(file => file.path).length) + ' 个改动文件 · +' +
-    formatCount(changes[0]) + ' / -' + formatCount(changes[1]);
+  return {
+    count: files.filter(file => file.path).length,
+    added: files.reduce((sum, file) => sum + (file.additions || 0), 0),
+    deleted: files.reduce((sum, file) => sum + (file.deletions || 0), 0),
+  };
 }
 
 function filename(file) {

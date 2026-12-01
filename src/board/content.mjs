@@ -1,10 +1,10 @@
 import {
-  button, copyButton, el, formatDuration, interrupted, modeLabel, openReader, patch, plainPreview, queueLabels, running,
+  button, copyButton, el, formatCount, formatDuration, interrupted, modeLabel, openReader, patch, plainPreview, queueLabels, running,
   setText, stateBadge, taskLinks, time, withKeys,
 } from './ui.mjs';
 import { prose } from './markdown.mjs';
 import { changeSummary, hasDiff } from './diff.mjs';
-import { usageFields, usageModels } from './stats.mjs';
+import { stackedBar, taskOverview, usageFields, usageModels } from './stats.mjs';
 
 const eventLabels = {
   model:'模型', permission:'会话权限', command:'命令', file:'文件', tool:'工具', host:'反重力', accepted:'验收',
@@ -44,7 +44,7 @@ function tabLink(label, tab, showTab) {
 export function goalEntry(value, { tab, showTab, preview = false, rendered = false, discussion = false }) {
   if (!hasText(value)) return [];
   return [['goal', [value, preview, rendered, discussion], ([text, compact, rich, isDiscussion]) => {
-    const node = section(isDiscussion ? '原始议题' : '任务目标', compact ? 'goal-preview' : '');
+    const node = section(isDiscussion ? '原始议题' : '任务目标', compact ? 'goal-block goal-preview' : 'goal-block');
     if (!compact) node.append(prose(text));
     else {
       if (rich) {
@@ -184,7 +184,7 @@ function timelineEntry(events, recent = false) {
       .map(([key, event]) => [key, event, eventRow]));
   };
   return [['timeline', latest, values => {
-    const root = section(recent ? '最近动态' : '活动时间线');
+    const root = section(recent ? '最近动态' : '活动时间线', 'activity-timeline');
     root.append(el('ol', null, 'timeline'));
     update(root, values);
     return root;
@@ -214,13 +214,13 @@ export function deliveryDiagnostic(error) {
   return block;
 }
 
-function interruption(task) {
+function interruption(task, warnings = timeoutEntry(task)) {
   const focus = {
     blocked:'阻塞原因', waiting_user:'待回答的问题', host:'反重力正在排障',
   }[task.status];
   const { current, result, deliveryError, status } = task;
   if (!hasText(current) && !result && !deliveryError) return [];
-  return [...timeoutEntry(task), ['interruption', { current, result, deliveryError, status }, data => {
+  return [...warnings, ['interruption', { current, result, deliveryError, status }, data => {
     const root = section(focus, 'attention-block');
     const summary = data.result?.summary;
     if (hasText(data.current)) root.append(prose(sameText(data.current, summary) ? summary : data.current));
@@ -294,11 +294,15 @@ function deliveryResult(task) {
 
 function reviewDiff(task, { showTab }) {
   if (!hasDiff(task)) return [];
-  return [['review-diff', [changeSummary(task), task.diffTruncated], ([summary, truncated]) => {
-    const root = section('文件改动');
+  return [['review-diff', [changeSummary(task), task.diffTruncated], ([{ count, added, deleted }, truncated]) => {
+    const root = section('文件改动', 'review-diff');
     const line = el('div', null, 'section-line diff-overview');
-    line.append(el('p', truncated ? summary + ' · Diff 已截断' : summary), tabLink('查看变更 Diff', 'diff', showTab));
-    root.append(line);
+    const summary = el('p', formatCount(count) + ' 个改动文件 · ');
+    summary.append(el('span', '+' + formatCount(added), 'diff-count-add'), el('span', ' / '),
+      el('span', '-' + formatCount(deleted), 'diff-count-delete'));
+    if (truncated) summary.append(el('span', ' · Diff 已截断'));
+    line.append(summary, tabLink('查看变更 Diff', 'diff', showTab));
+    root.append(line, stackedBar([{ tone:'positive', value:added }, { tone:'negative', value:deleted }]));
     return root;
   }]];
 }
@@ -332,19 +336,30 @@ function worktreeAlert(task) {
   }]];
 }
 
+export function taskOverviewEntry(task) {
+  const { model, effort, turns, usage, modelUsage, durationMs, difficulty, kind, status, delegateOrigin } = task;
+  return ['task-overview', { model, effort, turns, usage, modelUsage, durationMs, difficulty, kind, status, delegateOrigin }, data => {
+    const root = section('数据概览', 'task-overview');
+    root.append(taskOverview(data));
+    return root;
+  }];
+}
+
 export function overviewEntries(task, context) {
   const goal = (rendered = false) => goalEntry(task.goal, { ...context, tab:'goal', preview:true, rendered });
+  const overview = [...worktreeAlert(task), ...timeoutEntry(task), taskOverviewEntry(task)];
   if (running.has(task.status)) {
-    return [...activeStep(task), ...commandEntry(task, context), ...timelineEntry(task.events, true), ...goal()];
+    return [...overview, ...activeStep(task), ...commandEntry(task, context), ...timelineEntry(task.events, true), ...goal()];
   }
   if (task.status === 'review' || task.status === 'done') {
-    return [...worktreeAlert(task), ...deliveryResult(task), ...reviewDiff(task, context), ...recordLink(task, context)];
+    return [...overview, ...deliveryResult(task), ...reviewDiff(task, context), ...recordLink(task, context)];
   }
   if (interrupted.has(task.status)) {
-    return [...worktreeAlert(task), ...interruption(task), ...commandEntry(task, context), ...recordLink(task, context)];
+    return [...overview, ...interruption(task, []), ...commandEntry(task, context), ...recordLink(task, context)];
   }
-  if (task.status === 'queued') return [...queuedEntries(task, context), ...goal(true)];
+  if (task.status === 'queued') return [...overview, ...queuedEntries(task, context), ...goal(true)];
   return [
+    ...overview,
     ...(hasText(task.current) ? [['current', task.current, value => {
       const root = section('任务状态');
       root.append(el('p', value, 'step-text'));
@@ -418,7 +433,7 @@ export function diagnosticEntries(task, { onSelect }) {
     ['工作树清理时间', task.worktreeCleanedAt, 'time'],
   );
   entries.push(['metadata', values, data => {
-    const root = section('任务信息');
+    const root = section('任务信息', 'task-metadata');
     const list = el('dl', null, 'diagnostic-list');
     patchFields(list, data);
     root.append(list);
@@ -426,7 +441,7 @@ export function diagnosticEntries(task, { onSelect }) {
   }, (root, data) => patchFields(root.querySelector('dl'), data)]);
   if (task.upstreams?.length || task.downstreams?.length) {
     entries.push(['dependencies', [task.upstreams, task.downstreams], ([before, after]) => {
-      const root = section('依赖关系');
+      const root = section('依赖关系', 'task-dependencies');
       for (const [label, refs] of [['前置任务', before], ['后续任务', after]]) {
         if (!refs?.length) continue;
         root.append(el('h4', label), taskLinks(refs, onSelect));
@@ -436,7 +451,7 @@ export function diagnosticEntries(task, { onSelect }) {
   }
   if (task.delivery || task.noticeId || task.deliveryError) {
     entries.push(['delivery', [task.delivery, task.noticeId, task.deliveryError], ([delivery, noticeId, error]) => {
-      const root = section('投递诊断');
+      const root = section('投递诊断', 'delivery-diagnostics');
       const list = el('dl', null, 'diagnostic-list');
       patchFields(list, [['唤醒通知', deliveryLabels[delivery] || delivery], ['通知 ID', noticeId, 'raw']]);
       if (list.childElementCount) root.append(list);

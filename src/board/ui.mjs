@@ -31,6 +31,13 @@ export function el(tag, text, classes) {
   return node;
 }
 
+export function svg(tag, attrs = {}, text) {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  if (text != null) node.textContent = text;
+  return node;
+}
+
 export function setText(node, text) {
   if (node.textContent !== text) node.textContent = text;
 }
@@ -49,9 +56,11 @@ export function stateBadge(task, dotOnly = false) {
   return node;
 }
 
+export const modelClass = id => 'model-' + (modelTones.get(id) || 'sol');
+
 export function modelBadge(task) {
   const name = modelName(task.model);
-  return el('span', [name, task.effort].filter(Boolean).join(' · '), `model-badge model-${modelTones.get(task.model) || 'sol'}`);
+  return el('span', [name, task.effort].filter(Boolean).join(' · '), 'model-badge ' + modelClass(task.model));
 }
 
 export const worktreeBadge = () => el('span', '独立 Worktree', 'worktree-badge');
@@ -66,6 +75,10 @@ export function formatDuration(ms) {
 
 const numbers = new Intl.NumberFormat('zh-CN');
 export const formatCount = value => numbers.format(value ?? 0);
+const compactNumbers = new Intl.NumberFormat('zh-CN', { maximumFractionDigits:1 });
+export const formatTokens = value => value >= 1000 ? compactNumbers.format(value / 1000) + 'K' : formatCount(value);
+const percentages = new Intl.NumberFormat('zh-CN', { style:'percent', maximumFractionDigits:2 });
+export const formatPercent = value => Number.isFinite(value) ? percentages.format(value) : '—';
 
 export function delegateLabel(task) {
   if (task.kind !== 'discussion') return '';

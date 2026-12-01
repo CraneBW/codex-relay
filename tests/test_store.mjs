@@ -188,6 +188,38 @@ test('graph and board stats cover all members and the unpaginated filtered view'
   assert.deepEqual(store.board({ query: 'missing' }).stats.filtered.usage, tokens(0));
 });
 
+test('board timeline aggregates local creation dates before pagination and keeps the latest 14 active days per scope', t => {
+  const store = fixture(t).open();
+  const at = (day, hour = 0) => new Date(2026, 0, day, hour, 15).toISOString();
+  for (const record of [
+    task({ created:at(3), durationMs:110, usage:usage(100), cwd:'/repo', status:'done' }),
+    task({ created:at(3, 23), durationMs:80, usage:usage(200), cwd:'/repo/sub', status:'done' }),
+    task({ created:at(3, 12), durationMs:10, usage:usage(5), cwd:'/other', status:'done' }),
+    task({ created:at(5), durationMs:5, usage:usage(1), cwd:'/repo', status:'queued' }),
+  ]) store.persist(record);
+  const options = { workspace:'/repo', filter:'done', limit:1, offset:1, includeGraphs:false };
+  const board = store.board(options);
+  assert.equal(board.tasks.length, 1);
+  assert.deepEqual(board.stats.timeline, {
+    global:[
+      { date:'2026-01-03', total:3, durationMs:200, usage:tokens(305) },
+      { date:'2026-01-05', total:1, durationMs:5, usage:tokens(1) },
+    ],
+    filtered:[{ date:'2026-01-03', total:2, durationMs:190, usage:tokens(300) }],
+  });
+  assert.deepEqual(board.stats.timeline.filtered[0].usage, board.stats.filtered.usage);
+  assert.equal(board.stats.timeline.filtered[0].total, board.stats.filtered.total);
+  for (let day = 6; day <= 19; day++) store.persist(task({ created:at(day), status:'queued', cwd:'/other' }));
+  const recent = store.board(options).stats.timeline;
+  assert.equal(recent.global.length, 14);
+  assert.equal(recent.global[0].date, '2026-01-06');
+  assert.equal(recent.global.at(-1).date, '2026-01-19');
+  assert.deepEqual(recent.filtered, board.stats.timeline.filtered);
+  const all = store.board().stats.timeline;
+  assert.deepEqual(all.global, all.filtered);
+  assert.deepEqual(store.board({ query:'missing' }).stats.timeline.filtered, []);
+});
+
 test('diff files and line counts survive truncation, persistence and a new snapshot', t => {
   const f = fixture(t), store = f.open();
   const record = task({ cwd: '/repo' });

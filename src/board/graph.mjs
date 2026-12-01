@@ -1,6 +1,6 @@
 import {
   $, button, delegateBadge, delegateLabel, el, graphKey, graphName, modelBadge, patch, permissionBadge, plainPreview, queueText,
-  stateBadge, statusLabel, taskLabel, worktreeBadge,
+  stateBadge, statusLabel, svg, taskLabel, worktreeBadge,
 } from './ui.mjs';
 import { graphStats } from './stats.mjs';
 
@@ -32,12 +32,6 @@ export function graphLayers(graph) {
   }
   if (placed.size !== nodes.length) layers.push(nodes.filter(node => !placed.has(node.id)));
   return { layers, parents, external:new Set(external.map(node => node.id)) };
-}
-
-function svg(tag, attrs) {
-  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
-  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
-  return node;
 }
 
 function marker(id, tone) {

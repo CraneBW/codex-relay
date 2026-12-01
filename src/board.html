@@ -102,7 +102,23 @@
           <option value="global">全部任务</option>
         </select>
       </label>
-      <div id="stats-content"></div>
+      <div class="stats-content">
+        <div id="stats-summary"></div>
+        <section class="stat-panel" aria-labelledby="stats-trend-title">
+          <div class="stat-heading">
+            <h3 id="stats-trend-title">每日趋势</h3>
+            <label class="stats-metric"><span class="sr-only">趋势指标</span>
+              <select id="stats-metric" aria-controls="stats-trend">
+                <option value="tokens">Token 用量</option>
+                <option value="tasks">任务数</option>
+              </select>
+            </label>
+          </div>
+          <p class="stat-note">按创建日期归组，显示最近 14 个活跃日。</p>
+          <div id="stats-trend"></div>
+        </section>
+        <div id="stats-content"></div>
+      </div>
     </div>
   </dialog>
   <dialog id="templates" class="reader templates" aria-labelledby="templates-title">

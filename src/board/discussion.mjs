@@ -1,5 +1,5 @@
 import { button, el, interrupted, patch, plainPreview, queueText, stateBadge, statusLabel, time, withKeys } from './ui.mjs';
-import { field, hasText, interruption, sameText, section } from './content.mjs';
+import { field, hasText, interruption, sameText, section, taskOverviewEntry } from './content.mjs';
 import { prose } from './markdown.mjs';
 
 const speakers = { main:'反重力 · 主对话', subagent:'反重力 · 子代理', astra:'Astra Max' };
@@ -57,7 +57,6 @@ function consensusEntry(task, final, showEmpty) {
 
 function progressEntry(task, count, capped) {
   if (task.status === 'done' || task.status === 'cancelled') return [];
-  if (interrupted.has(task.status)) return interruption(task);
   const focus = task.status === 'review' ? task.result?.next : queueText(task) || task.current;
   return [['discussion-progress', [task.status, statusLabel(task), count, capped, focus], () => {
     const root = section(null, 'discussion-progress');
@@ -171,13 +170,19 @@ export function discussionEntries(task, tab, { state, onDiscussionWindow }) {
     return root;
   }]] : [];
   if (tab === 'consensus') return [...consensus, ...handoff];
+  const latest = [];
+  if (!task.discussionOffset) {
+    if (interrupted.has(task.status)) latest.push(...interruption(task));
+    latest.push(taskOverviewEntry(task));
+    if (!interrupted.has(task.status)) latest.push(...progressEntry(task, rounds.length, capped));
+  }
   const result = task.result;
   const last = rounds.at(-1)?.messages.at(-1)?.[1];
   const concatenated = [result?.summary, result?.evidence, result?.disagreement, result?.next].filter(Boolean).join('\n\n');
   const repeated = task.status === 'done' && last && actorOf(last) === 'astra' && last.body === concatenated.slice(0, 16000)
     ? last.body : '';
   return [
-    ...(!task.discussionOffset ? progressEntry(task, rounds.length, capped) : []),
+    ...latest,
     ...(task.status === 'done' ? consensus : []),
     ...handoff,
     ...historyEntry({ rounds, capped, count, repeated, offset:task.discussionOffset }, state, latest => onDiscussionWindow(task, latest)),
