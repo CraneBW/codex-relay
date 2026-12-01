@@ -6,6 +6,8 @@ import {
   delegateBadge, formatDuration, formatTokens, modelBadge, patch, permissionBadge, plainPreview, queueText, stateBadge, worktreeBadge,
 } from '../src/board/ui.mjs';
 import { diagnosticEntries, goalEntry, overviewEntries, recordEntries } from '../src/board/content.mjs';
+import { App, applyDocumentTheme, applyHostStyleVariables } from '../src/board/client.mjs';
+import { createDetail } from '../src/board/detail.mjs';
 import { diffEntries, diffFiles, hasDiff } from '../src/board/diff.mjs';
 import { mergeBoard } from '../src/board/snapshot.mjs';
 import { discussionEntries, getRounds } from '../src/board/discussion.mjs';
@@ -103,7 +105,11 @@ function mockDom(t, ids) {
     attributes = {};
     children = [];
     events = {};
-    classList = { toggle() {} };
+    classList = { toggle() {}, remove() {} };
+    style = { setProperty: (name, value) => { this.style[name] = value; } };
+    scrollTop = 0;
+    scrollHeight = 300;
+    clientHeight = 100;
     isConnected = true;
     get firstChild() { return this.children[0]; }
     get childNodes() { return this.children; }
@@ -113,6 +119,11 @@ function mockDom(t, ids) {
     set textContent(value) { this.children = []; this.text = String(value); }
     setAttribute(key, value) { this.attributes[key] = String(value); }
     getAttribute(key) { return this.attributes[key] ?? null; }
+    removeAttribute(key) { delete this.attributes[key]; }
+    getBoundingClientRect() { return { top:0, bottom:100 }; }
+    contains(node) {
+      return !!node && (node === this || this.children.some(child => child.contains(node)));
+    }
     append(...children) {
       for (const child of children) {
         if (child.tag === '#fragment') { this.append(...child.children); child.children = []; }
@@ -139,7 +150,12 @@ function mockDom(t, ids) {
       if (index >= 0) this.parent.children.splice(index, 1);
       this.parent = undefined;
     }
-    replaceChildren(...children) { this.children = []; this.append(...children); }
+    replaceChildren(...children) {
+      for (const child of this.children) child.parent = undefined;
+      this.children = [];
+      this.text = '';
+      this.append(...children);
+    }
     matches(query) {
       if (query[0] === '.') return (this.className ?? this.getAttribute('class'))?.split(' ').includes(query.slice(1));
       if (query === 'a[href]') return this.tag === 'a' && this.getAttribute('href') !== null;
@@ -161,6 +177,8 @@ function mockDom(t, ids) {
   for (const [key, value] of [
     ['document', { createElement: tag => new Node(tag), createElementNS: (ns, tag) => new Node(tag, ns),
       createDocumentFragment: () => new Node('#fragment'),
+      createTextNode: text => Object.assign(new Node('#text'), { text }), documentElement: new Node('html'),
+      getSelection: () => null, addEventListener() {},
       getElementById: id => elements.get(id) }],
     ['navigator', { clipboard: { async writeText(text) { clipboard = text; } } }],
   ]) {
@@ -174,6 +192,103 @@ function mockDom(t, ids) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   return { elements, node: tag => new Node(tag), copied: () => clipboard };
 }
+
+test('MCP Apps client authenticates the parent and handles initialization, calls, notifications and cancellation', async t => {
+  mockDom(t, []);
+  const sent = [], listeners = new Set();
+  const host = { postMessage(message, origin) { sent.push(message); assert.equal(origin, '*'); } };
+  globalThis.window = {
+    parent:host,
+    addEventListener(type, listener) { assert.equal(type, 'message'); listeners.add(listener); },
+    removeEventListener(type, listener) { assert.equal(type, 'message'); listeners.delete(listener); },
+  };
+  t.after(() => { delete globalThis.window; });
+  const receive = (message, source = host) => {
+    for (const listener of listeners) listener({ source, data:{ jsonrpc:'2.0', ...message } });
+  };
+  const info = { name:'任务', version:'1.0.0' };
+  const app = new App(info);
+  const connected = app.connect();
+  assert.equal(app.connect(), connected);
+  const init = sent[0];
+  assert.deepEqual(init, { jsonrpc:'2.0', id:init.id, method:'ui/initialize',
+    params:{ protocolVersion:'2026-01-26', appInfo:info, appCapabilities:{} } });
+  const result = { protocolVersion:'2026-01-26', hostCapabilities:{ openLinks:{} }, hostContext:{ theme:'dark' } };
+  receive({ id:init.id, result }, {});
+  receive({ id:init.id, result, jsonrpc:'1.0' });
+  assert.equal(app.getHostCapabilities(), undefined);
+  receive({ id:init.id, result });
+  await connected;
+  assert.deepEqual(app.getHostCapabilities(), result.hostCapabilities);
+  assert.deepEqual(app.getHostContext(), result.hostContext);
+  assert.deepEqual(sent.at(-1), { jsonrpc:'2.0', method:'ui/notifications/initialized' });
+
+  const notifications = [];
+  app.ontoolresult = value => notifications.push(value);
+  app.onhostcontextchanged = value => notifications.push(value);
+  const toolOutput = { content:[], structuredContent:{ total:1 } };
+  const contextUpdate = { locale:'zh-CN' };
+  receive({ method:'ui/notifications/tool-result', params:toolOutput }, {});
+  receive({ method:'ui/notifications/tool-result', params:toolOutput });
+  receive({ method:'ui/notifications/host-context-changed', params:contextUpdate });
+  assert.deepEqual(notifications, [toolOutput, contextUpdate]);
+  assert.deepEqual(app.getHostContext(), { theme:'dark', locale:'zh-CN' });
+
+  const args = { name:'relay_board_changes', arguments:{ includeDiff:false } };
+  const call = app.callServerTool(args);
+  const { id } = sent.at(-1);
+  assert.deepEqual(sent.at(-1), { jsonrpc:'2.0', id, method:'tools/call', params:args });
+  receive({ id, result:toolOutput });
+  assert.equal(await call, toolOutput);
+  const link = app.openLink({ url:'https://example.test' });
+  assert.equal(sent.at(-1).method, 'ui/open-link');
+  receive({ id:sent.at(-1).id, error:{ code:-32602, message:'无效参数' } });
+  await assert.rejects(link, { code:-32602, message:'无效参数' });
+
+  const timeout = app.callServerTool(args, { timeout:20 });
+  const timedOutId = sent.at(-1).id;
+  const timedOut = assert.rejects(timeout, { name:'TimeoutError' });
+  t.mock.timers.tick(20);
+  await timedOut;
+  assert.equal(sent.at(-1).method, 'notifications/cancelled');
+  assert.equal(sent.at(-1).params.requestId, timedOutId);
+
+  const controller = new AbortController();
+  const aborted = assert.rejects(app.callServerTool(args, { signal:controller.signal }), { name:'AbortError' });
+  const abortedId = sent.at(-1).id;
+  controller.abort();
+  await aborted;
+  assert.equal(sent.at(-1).method, 'notifications/cancelled');
+  assert.equal(sent.at(-1).params.requestId, abortedId);
+  receive({ id:abortedId, result:toolOutput });
+  const count = sent.length;
+  await assert.rejects(app.callServerTool(args, { signal:controller.signal }), { name:'AbortError' });
+  assert.equal(sent.length, count);
+
+  receive({ id:'ping', method:'ping' });
+  assert.deepEqual(sent.at(-1), { jsonrpc:'2.0', id:'ping', result:{} });
+  receive({ id:'end', method:'ui/resource-teardown' });
+  assert.deepEqual(sent.at(-1), { jsonrpc:'2.0', id:'end', result:{} });
+  assert.equal(listeners.size, 0);
+});
+
+test('host theme and CSS custom properties are applied to the document or provided element', t => {
+  const { node } = mockDom(t, []);
+  const root = document.documentElement;
+  applyDocumentTheme('dark');
+  applyDocumentTheme('invalid');
+  assert.equal(root.getAttribute('data-theme'), 'dark');
+  assert.equal(root.style.colorScheme, 'dark');
+  applyDocumentTheme('light');
+  applyHostStyleVariables({ '--color-text-primary':'#171717', '--missing':undefined, display:'none' });
+  const child = node('div');
+  applyHostStyleVariables({ '--font-sans':'system-ui' }, child);
+  assert.equal(root.style.colorScheme, 'light');
+  assert.equal(root.style['--color-text-primary'], '#171717');
+  assert.equal(root.style['--missing'], undefined);
+  assert.equal(root.style.display, undefined);
+  assert.equal(child.style['--font-sans'], 'system-ui');
+});
 
 test('template dialog lists built-in and custom presets, copies a phrase and reports configuration errors', async t => {
   const { elements, copied } = mockDom(t, ['templates', 'templates-list', 'templates-error', 'templates-toggle', 'templates-close']);
@@ -232,6 +347,114 @@ test('partial board results keep the acknowledged listing and diff while replaci
   assert.equal(mergeBoard(merged, full).tasks, full.tasks);
 });
 
+test('deferred Diff only reuses a complete body for the same task and Diff key', () => {
+  const selected = { id:'one', diffKey:'key', diffDeferred:true, detailVersion:'v1' };
+  const incoming = { tasks:[], selected };
+  const full = { id:selected.id, diffKey:selected.diffKey, diff:'-old\n+new' };
+  assert.deepEqual(mergeBoard(null, incoming).selected, selected);
+  for (const stale of [{ ...full, id:'two' }, { ...full, diffKey:'other' }, { ...full, diff:undefined }]) {
+    assert.deepEqual(mergeBoard(null, incoming, stale).selected, selected);
+  }
+  assert.deepEqual(mergeBoard(null, incoming, full).selected, { ...full, detailVersion:'v1' });
+  assert.equal(mergeBoard(null, { ...incoming, selected:full }).selected, full);
+});
+
+function mockDetail(t, onNeedDiff) {
+  const { elements } = mockDom(t, ['detail-scroll', 'detail-content', 'tabs', 'new-activity',
+    'task-head', 'task-title', 'task-badges', 'task-meta']);
+  return {
+    detail:createDetail({ onNeedDiff }),
+    panel:elements.get('detail-content'),
+    scroll:elements.get('detail-scroll'),
+    switchTab:id => elements.get('tabs').children.find(control => control.dataset.tab === id).onclick(),
+  };
+}
+
+test('detail requests deferred Diff when opening its tab and upgrades the same detail version', t => {
+  const requests = [];
+  const { detail, panel, switchTab } = mockDetail(t, id => requests.push({ id, includeDiff:detail.needsDiff() }));
+  const task = { id:'one', title:'任务', status:'done', diffDeferred:true, diffKey:'key', detailVersion:'v1',
+    changedFiles:[{ path:'a.txt', additions:1, deletions:1 }] };
+  detail.render({ id:task.id, task });
+  assert.equal(detail.needsDiff(), false);
+  assert.deepEqual(requests, []);
+  switchTab('diff');
+  assert.equal(detail.needsDiff(), true);
+  assert.equal(panel.textContent, '正在读取变更 Diff…');
+  assert.deepEqual(requests, [{ id:'one', includeDiff:true }]);
+  const diff = '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n';
+  detail.render({ id:task.id, task:{ ...task, diffDeferred:undefined, diff } });
+  assert.equal(panel.querySelector('pre').textContent, diff);
+  assert.equal(requests.length, 1);
+  switchTab('overview');
+  assert.equal(detail.needsDiff(), false);
+  assert.equal(detail.needsDiff('other'), false);
+  detail.render({ id:task.id, task:{ ...task, diffKey:'new-key', changedFiles:[] } });
+  assert.equal(detail.needsDiff(), true);
+  assert.equal(requests.length, 1);
+});
+
+test('detail remounts cached tab trees with scroll positions and patches changed or evicted views', t => {
+  const { detail, panel, scroll, switchTab } = mockDetail(t);
+  const task = { id:'one', title:'任务', status:'done', detailVersion:'v1', goal:'先核对原始资料' };
+  detail.render({ id:task.id, task });
+  const overview = panel.firstChild;
+  scroll.scrollTop = 37;
+  switchTab('goal');
+  const goal = panel.firstChild;
+  const paragraph = goal.querySelector('.prose').firstChild;
+  scroll.scrollTop = 82;
+  switchTab('overview');
+  assert.equal(panel.firstChild, overview);
+  assert.equal(scroll.scrollTop, 37);
+  switchTab('goal');
+  assert.equal(panel.firstChild, goal);
+  assert.equal(goal.querySelector('.prose').firstChild, paragraph);
+  assert.equal(scroll.scrollTop, 82);
+  detail.render({ id:'two', task:{ ...task, id:'two' } });
+  detail.render({ id:task.id, task:{ ...task, detailVersion:'v2', goal:'更新后核对原始资料' } });
+  assert.equal(panel.firstChild, goal);
+  assert.notEqual(goal.querySelector('.prose').firstChild, paragraph);
+  assert.match(goal.textContent, /更新后核对原始资料/);
+  for (let i = 0; i < 12; i++) detail.render({ id:'next-' + i, task:{ ...task, id:'next-' + i } });
+  detail.render({ id:task.id, task });
+  assert.notEqual(panel.firstChild, goal);
+  assert.equal(scroll.scrollTop, 0);
+});
+
+test('large Diff appends in batches, cancels on Tab switch and resumes cached nodes', t => {
+  const { detail, panel, switchTab } = mockDetail(t);
+  const frames = [];
+  globalThis.requestAnimationFrame = callback => frames.push(callback);
+  t.after(() => { delete globalThis.requestAnimationFrame; });
+  const content = Array.from({ length:1100 }, (_, i) => `-old ${i}\n+new ${i}\n`).join('');
+  const diff = '--- a/a.txt\n+++ b/a.txt\n@@ -1,1100 +1,1100 @@\n' + content;
+  const task = { id:'chunked', title:'大 Diff', status:'done', diff, changedFiles:[{ path:'a.txt' }] };
+  detail.render({ id:task.id, task });
+  switchTab('diff');
+  const pre = panel.querySelector('pre');
+  const first = pre.firstChild;
+  const firstBatch = pre.textContent;
+  assert.ok(firstBatch.length > 0 && firstBatch.length < diff.length);
+  assert.equal(frames.length, 1);
+  switchTab('overview');
+  frames.shift()();
+  assert.equal(pre.textContent, firstBatch);
+  switchTab('diff');
+  assert.equal(panel.querySelector('pre'), pre);
+  assert.equal(pre.firstChild, first);
+  assert.ok(pre.textContent.length > firstBatch.length);
+  while (frames.length) frames.shift()();
+  assert.equal(pre.textContent, diff);
+  assert.equal(pre.querySelectorAll('.add').length, 1100);
+  assert.equal(pre.querySelectorAll('.delete').length, 1100);
+  delete globalThis.requestAnimationFrame;
+  const another = { ...task, id:'no-raf' };
+  detail.render({ id:another.id, task:another });
+  switchTab('diff');
+  assert.equal(panel.querySelector('pre').textContent, diff);
+});
+
 test('patch can retain nodes across large immutable payloads using an explicit signature', t => {
   const { node } = mockDom(t, []);
   const root = node('div');
@@ -271,9 +494,38 @@ test('markdown cache reuses sanitized content with independent links and copy ha
   assert.equal(copied(), 'echo cache');
   assert.equal(first.querySelector('button').textContent, '复制');
   for (let i = 0; i < 160; i++) prose('Cache eviction ' + i);
-  assert.equal(sanitizations, 161);
+  assert.equal(sanitizations, 1);
   prose(source);
-  assert.equal(sanitizations, 162);
+  assert.equal(sanitizations, 2);
+});
+
+test('plain paragraphs match Markdown text while HTML and unsafe links go through the sanitizer', t => {
+  const { node } = mockDom(t, []);
+  const old = Object.getOwnPropertyDescriptor(DOMPurify, 'sanitize');
+  const calls = [];
+  Object.defineProperty(DOMPurify, 'sanitize', { configurable:true, value:(html, policy) => {
+    calls.push({ html, policy });
+    return node('#fragment');
+  } });
+  t.after(() => {
+    if (old) Object.defineProperty(DOMPurify, 'sanitize', old);
+    else delete DOMPurify.sanitize;
+  });
+  const value = '\n第一段正文\n仍是第一段\n\n第二段正文\n';
+  const text = prose(value);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(text.children.map(child => child.tag), ['p', 'p']);
+  assert.equal(text.children.map(child => `<p>${child.textContent}</p>\n`).join(''), parseMarkdown(value, []));
+  assert.notEqual(prose(value).firstChild, text.firstChild);
+  const dangerous = prose('<img src=x onerror=alert(1)>\n\n[恶意链接](javascript:alert(1))');
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].html, /onerror/);
+  assert.match(calls[0].html, /javascript:/);
+  assert.equal(calls[0].policy.ALLOWED_URI_REGEXP.test('javascript:alert(1)'), false);
+  assert.equal(calls[0].policy.ALLOWED_TAGS.includes('img'), false);
+  assert.equal(calls[0].policy.ALLOWED_ATTR.includes('onerror'), false);
+  assert.equal(calls[0].policy.RETURN_DOM_FRAGMENT, true);
+  assert.equal(dangerous.children.length, 0);
 });
 
 test('task overview shows exact KPI tooltips, disjoint token segments, context thresholds and the queued empty state', t => {

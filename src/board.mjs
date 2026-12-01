@@ -1,4 +1,4 @@
-import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
+import { App, applyDocumentTheme, applyHostStyleVariables } from './board/client.mjs';
 import 'temml/dist/Temml-Local.css';
 import './board/board.css';
 import { $, graphName, setText } from './board/ui.mjs';
@@ -13,7 +13,7 @@ import { version } from './version.mjs';
 const app = new App({ name:'Codex 任务', version }, {});
 const limit = 30;
 const maxDiscussionLimit = 100;
-let selected, offset = 0, connected = false, generation = 0, poll;
+let selected, offset = 0, connected = false, generation = 0, poll, diffRequestedFor;
 let board, listingKey, taskIndex = new Map(), groups = new Map(), frame, queued;
 const details = new Map();
 const discussionWindows = new Map();
@@ -21,7 +21,10 @@ let criteria = { query:'', filter:'all', workspace:'' };
 
 const nav = createNavigation({ onSelect:selectTask, onCriteriaChange:filterTasks });
 const graph = createGraph({ onSelect:selectTask, showDetail:nav.showDetail, onExpansionChange:restart });
-const detail = createDetail({ onSelect:selectTask, onOpenGraph:id => selectTask(id, true), onDiscussionWindow:changeDiscussionWindow });
+const detail = createDetail({
+  onSelect:selectTask, onOpenGraph:id => selectTask(id, true), onDiscussionWindow:changeDiscussionWindow,
+  onNeedDiff:requestDiff,
+});
 const renderTemplates = createTemplatesDialog();
 const renderStats = createStatsDialog();
 const filtered = () => !!(criteria.query || criteria.workspace || criteria.filter !== 'all');
@@ -117,6 +120,7 @@ function receive(data, answeredSelection, key) {
     graph.render(data.graphs || [], data.hasGraphs ?? !!data.graphs?.length, selected);
   }
   showSelected(answeredSelection !== selected);
+  if (data.selected?.diffDeferred && detail.needsDiff(data.selected.id)) requestDiff(data.selected.id);
 }
 
 function queueBoard(data, token, requestedId, key) {
@@ -132,7 +136,12 @@ function queueBoard(data, token, requestedId, key) {
 function restart() {
   generation++;
   poll?.abort();
+  diffRequestedFor = undefined;
   if (connected && !document.hidden) void follow(generation);
+}
+
+function requestDiff(id) {
+  if (id === selected && id !== diffRequestedFor) restart();
 }
 
 async function follow(token) {
@@ -144,6 +153,8 @@ async function follow(token) {
       const requestedId = selected;
       const args = { offset, limit, ...criteria, includeGraphs:graph.expanded };
       const key = JSON.stringify(args);
+      args.includeDiff = !!requestedId && detail.needsDiff(requestedId);
+      diffRequestedFor = args.includeDiff ? requestedId : undefined;
       const pending = queued?.token === token ? queued : undefined;
       const base = pending?.data ?? board;
       const knownDetail = requestedId && pending?.data.selected?.id === requestedId
@@ -153,7 +164,9 @@ async function follow(token) {
       if (useHints) {
         if (key === (pending?.key ?? listingKey)) args.knownRevision = base.revision;
         args.templatesVersion = base?.templatesVersion ?? '';
-        if (knownDetail?.diffKey) args.knownDiffKey = knownDetail.diffKey;
+        if (knownDetail?.diffKey && typeof knownDetail.diff === 'string' && !knownDetail.diffDeferred) {
+          args.knownDiffKey = knownDetail.diffKey;
+        }
       }
       if (revision) args.revision = revision;
       const incoming = await readBoard(args, poll.signal);
@@ -171,7 +184,8 @@ async function follow(token) {
         selected = data.selected?.id ?? orderTasks(data.tasks)[0].id;
         queueBoard(data, token, data.selected?.id, key);
         if (!data.selected) continue; // Older workers still need a second request.
-      } else if (data.revision !== revision || data.templatesVersion !== base?.templatesVersion) {
+      } else if (data.revision !== revision || data.templatesVersion !== base?.templatesVersion ||
+          data.selected?.diffDeferred !== knownDetail?.diffDeferred || data.selected?.diffKey !== knownDetail?.diffKey) {
         queueBoard(data, token, requestedId, key);
       } else {
         showError('');
@@ -220,6 +234,7 @@ app.ontoolresult = response => {
   if (connected) restart();
 };
 app.onhostcontextchanged = theme;
+app.onteardown = () => { connected = false; restart(); };
 document.addEventListener('visibilitychange', restart);
 window.addEventListener('pagehide', () => {
   generation++;

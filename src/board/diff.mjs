@@ -2,6 +2,7 @@ import { $, button, copyButton, el, formatCount, openReader, sameView } from './
 
 const statuses = { add:'新增', delete:'删除', rename:'重命名', update:'修改' };
 const hunkRange = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
+const diffHeader = /(?:diff --git |--- |\+\+\+ |index |(?:new|deleted) file mode |(?:old|new) mode |(?:rename|copy) (?:to|from) |(?:dis)?similarity index )/y;
 const gitPaths = /^diff --git ("(?:[^"\\]|\\.)+"|a\/.*) ("(?:[^"\\]|\\.)+"|b\/.*)$/;
 const isHunkLine = first => first === ' ' || first === '+' || first === '-';
 function lineEnd(value, start) {
@@ -74,7 +75,7 @@ function splitDiff(value, roots) {
   }));
 }
 
-export const hasDiff = task => !!(task?.changedFiles?.length || task?.diff || task?.diffTruncated);
+export const hasDiff = task => !!(task?.changedFiles?.length || task?.diff || task?.diffTruncated || task?.diffDeferred);
 
 const parsedDiffs = new Map();
 const diffCacheLimit = 16;
@@ -138,34 +139,74 @@ function fileLabel(file) {
   return label;
 }
 
-function paintDiff(pre, value) {
-  const fragment = document.createDocumentFragment();
-  let oldLines = 0, newLines = 0, previous, groupStart = 0;
-  for (let start = 0; start < value.length;) {
-    const end = lineEnd(value, start);
-    const line = value.slice(start, end);
-    let tone = '';
-    const range = line.startsWith('@@ ') && hunkRange.exec(line);
-    if (range) {
-      [oldLines, newLines] = [Number(range[1] ?? 1), Number(range[2] ?? 1)];
-      tone = 'hunk';
-    } else if ((oldLines || newLines) && isHunkLine(line[0])) {
-      if (line[0] !== '+') oldLines = Math.max(oldLines - 1, 0);
-      if (line[0] !== '-') newLines = Math.max(newLines - 1, 0);
-      tone = { '+':'add', '-':'delete' }[line[0]] || '';
-    } else if (/^(diff --git |--- |\+\+\+ |index |(?:new|deleted) file mode |(?:old|new) mode |(?:rename|copy) (?:to|from) |(?:dis)?similarity index )/.test(line)) tone = 'header';
-    if (tone !== previous && start > groupStart) {
-      fragment.append(el('span', value.slice(groupStart, start), 'diff-line ' + previous));
-      groupStart = start;
-    }
-    previous = tone;
-    start = end;
-  }
-  if (groupStart < value.length) fragment.append(el('span', value.slice(groupStart), 'diff-line ' + previous));
-  pre.replaceChildren(fragment);
+const filePainters = new WeakMap();
+const readerPainters = new WeakMap();
+
+export function resumeDiff(root) {
+  for (const block of root.querySelectorAll('.diff-file')) filePainters.get(block)?.();
 }
 
-function renderFile(file, id, key, folds) {
+function createDiffPainter(pre, value) {
+  let start = 0, oldLines = 0, newLines = 0, pending;
+  const batchSize = typeof requestAnimationFrame === 'function' ? 384 : Infinity;
+  return (visible, signal) => {
+    if (start >= value.length || (pending && !pending.signal?.aborted)) return;
+    const job = { signal };
+    const batch = () => {
+      const fragment = document.createDocumentFragment();
+      let previous, groupStart = start;
+      const append = (tone, from, to) => {
+        const text = value.slice(from, to);
+        fragment.append(tone ? el('span', text, 'diff-line ' + tone) : document.createTextNode(text));
+      };
+      for (let lines = 0; lines < batchSize && start < value.length; lines++) {
+        const end = lineEnd(value, start);
+        const first = value[start];
+        const range = first === '@' && hunkRange.exec(value.slice(start, end));
+        let tone = '';
+        if (range) {
+          oldLines = Number(range[1] ?? 1);
+          newLines = Number(range[2] ?? 1);
+          tone = 'hunk';
+        } else if ((oldLines || newLines) && isHunkLine(first)) {
+          if (first !== '+' && oldLines) oldLines--;
+          if (first !== '-' && newLines) newLines--;
+          tone = first === '+' ? 'add' : first === '-' ? 'delete' : '';
+        } else {
+          diffHeader.lastIndex = start;
+          if (diffHeader.test(value)) tone = 'header';
+        }
+        if (tone !== previous && start > groupStart) {
+          append(previous, groupStart, start);
+          groupStart = start;
+        }
+        previous = tone;
+        start = end;
+      }
+      if (groupStart < start) append(previous, groupStart, start);
+      pre.append(fragment);
+      if (start < value.length) {
+        pending = job;
+        requestAnimationFrame(() => {
+          if (pending !== job) return;
+          pending = undefined;
+          if (!signal?.aborted && visible()) batch();
+        });
+      }
+    };
+    if (!signal?.aborted) batch();
+  };
+}
+
+function paintReader(pre, value) {
+  pre.replaceChildren();
+  const paint = createDiffPainter(pre, value);
+  readerPainters.set(pre, paint);
+  paint(() => readerPainters.get(pre) === paint && $('reader').open && pre.classList.contains('diff-code'));
+}
+
+function renderFile(file, id, key, state) {
+  const folds = state.diffFolds;
   const block = el('details', null, 'diff-file');
   block.id = id;
   block.dataset.scrollAnchor = '';
@@ -180,13 +221,17 @@ function renderFile(file, id, key, folds) {
     reader.setAttribute('aria-label', '独立阅读 ' + filename(file) + ' 的 Diff');
     reader.setAttribute('aria-haspopup', 'dialog');
     reader.setAttribute('aria-controls', 'reader');
-    reader.onclick = () => openReader(filename(file), file.diff, true, paintDiff);
+    reader.onclick = () => openReader(filename(file), file.diff, true, paintReader);
     actions.append(copyButton(file.diff, filename(file) + ' 的 Diff'), reader);
     const pre = el('pre', null, 'diff-code');
     pre.tabIndex = 0;
     pre.setAttribute('aria-label', filename(file) + ' 的 Diff');
     block.append(actions, pre);
-    const paint = () => { if (block.open && !pre.firstChild) paintDiff(pre, file.diff); };
+    const render = createDiffPainter(pre, file.diff);
+    const paint = () => {
+      if (block.open) render(() => block.isConnected && block.open, state.diffController?.signal);
+    };
+    filePainters.set(block, paint);
     block.addEventListener('toggle', paint);
     paint();
   }
@@ -224,7 +269,7 @@ export function diffEntries(task, { state }) {
     ...files.map((file, index) => {
       const key = 'diff-' + JSON.stringify(file.path || index);
       const id = 'diff-file-' + index;
-      return [key, [file, id], ([value, target]) => renderFile(value, target, key, state.diffFolds)];
+      return [key, [file, id], ([value, target]) => renderFile(value, target, key, state)];
     }),
   ];
 }

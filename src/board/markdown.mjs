@@ -15,10 +15,7 @@ import temml from 'temml';
 import DOMPurify from 'dompurify';
 import { bindCopyButton, copyButton, el } from './ui.mjs';
 
-for (const [name, language] of Object.entries({ javascript, typescript, python, bash, json, sql, css, xml, markdown, diff, yaml })) {
-  hljs.registerLanguage(name, language);
-}
-hljs.registerAliases(['sh', 'shell', 'zsh'], { languageName:'bash' });
+let highlightingReady = false;
 
 const replaceHtml = { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' };
 const escapeHtml = text => text.replace(/[&<>"']/g, char => replaceHtml[char]);
@@ -125,6 +122,13 @@ function code({ text, lang }) {
   const name = lang?.trim().split(/\s+/, 1)[0].toLowerCase();
   const safeName = name && /^[a-z0-9_+#.-]{1,24}$/.test(name) ? name : '';
   const language = safeName ? ` class="language-${safeName}"` : '';
+  if (safeName && !highlightingReady) {
+    for (const [name, language] of Object.entries({ javascript, typescript, python, bash, json, sql, css, xml, markdown, diff, yaml })) {
+      hljs.registerLanguage(name, language);
+    }
+    hljs.registerAliases(['sh', 'shell', 'zsh'], { languageName:'bash' });
+    highlightingReady = true;
+  }
   const highlighted = safeName && hljs.getLanguage(safeName) ? hljs.highlight(text, {
     language:safeName, ignoreIllegals:true,
   }).value : escapeHtml(text);
@@ -184,13 +188,14 @@ function decorate(fragment, formulas) {
   }
 }
 
-const parser = new Marked({
-  gfm:true, async:false,
-  renderer:{ code, image:({ text }) => escapeHtml(text) },
-  extensions:[mathExtension(true), mathExtension(false), cjkStrong],
-});
+let parser;
 
 export function parseMarkdown(value, formulas) {
+  parser ??= new Marked({
+    gfm:true, async:false,
+    renderer:{ code, image:({ text }) => escapeHtml(text) },
+    extensions:[mathExtension(true), mathExtension(false), cjkStrong],
+  });
   const previous = activeFormulas;
   activeFormulas = formulas;
   try { return parser.parse(value); }
@@ -199,6 +204,9 @@ export function parseMarkdown(value, formulas) {
 
 const proseCache = new Map();
 const proseCacheLimit = 160;
+
+// Leave all Markdown syntax, entities and GFM autolinks to the full parser.
+const markdownSyntax = /[<>&`~*_$\\[\]|:@\r\0]|www\.|^[ \t#+=\-]|^\d+[.)]| {2}\n/im;
 
 export function prose(value) {
   if (proseCache.has(value)) {
@@ -211,12 +219,17 @@ export function prose(value) {
     }
     return content;
   }
-  const formulas = [];
   const content = el('div', null, 'prose');
   try {
-    const fragment = DOMPurify.sanitize(parseMarkdown(value, formulas), markdownPolicy);
-    decorate(fragment, formulas);
-    content.append(fragment);
+    if (!markdownSyntax.test(value)) {
+      const paragraphs = value.replace(/^\n+|\n+$/g, '');
+      if (paragraphs) for (const text of paragraphs.split(/\n{2,}/)) content.append(el('p', text));
+    } else {
+      const formulas = [];
+      const fragment = DOMPurify.sanitize(parseMarkdown(value, formulas), markdownPolicy);
+      decorate(fragment, formulas);
+      content.append(fragment);
+    }
     proseCache.set(value, content.cloneNode(true));
     if (proseCache.size > proseCacheLimit) proseCache.delete(proseCache.keys().next().value);
   } catch {

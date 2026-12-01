@@ -4,7 +4,7 @@ import {
 } from './ui.mjs';
 import { diagnosticEntries, goalEntry, overviewEntries, recordEntries } from './content.mjs';
 import { discussionEntries } from './discussion.mjs';
-import { diffEntries, hasDiff } from './diff.mjs';
+import { diffEntries, hasDiff, resumeDiff } from './diff.mjs';
 import { executionLocation } from '../execution.mjs';
 
 const tabsFor = {
@@ -12,6 +12,7 @@ const tabsFor = {
   discussion: [['discussion', '讨论'], ['consensus', '共识与方案'], ['issue', '议题'], ['process', '详情与过程']],
 };
 const endStates = new Set(['done', 'cancelled']);
+const viewLimit = 12;
 
 function shortPath(value) {
   if (value.length <= 36) return value;
@@ -91,20 +92,23 @@ function preserveScroll(scroll, previous, anchor) {
   } else scroll.scrollTop = previous;
 }
 
-export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow }) {
+export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow, onNeedDiff }) {
   const scroll = $('detail-scroll');
   const panel = $('detail-content');
   const tabs = $('tabs');
   const activity = $('new-activity');
+  panel.classList.remove('detail-content');
   const views = new Map();
   const lastTabs = new Map();
   let current = {};
-  let tab, viewKey, tabOptions, state, ready, rendered, marker, wasLive, deferred;
+  let tab, viewKey, tabOptions, state, deferred;
 
   const nearBottom = () => scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 48;
+  const needsDiff = (id = current.id) => id === current.id && hasDiff(current.task) &&
+    (tab === 'diff' || !current.task.changedFiles?.length);
   function updateActivity() {
-    if (ready && state && nearBottom()) state.unread = false;
-    activity.hidden = !state?.unread || !ready;
+    if (state?.rendered && nearBottom()) state.unread = false;
+    activity.hidden = !state?.unread || !state.rendered;
   }
   scroll.addEventListener('scroll', updateActivity, { passive:true });
   activity.onclick = () => {
@@ -117,6 +121,7 @@ export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow }) {
     if (id === tab) return;
     lastTabs.set(current.id, id);
     paint();
+    if (current.task?.diffDeferred && needsDiff()) onNeedDiff?.(current.id);
     if (focus) $('tab-' + tab)?.focus({ preventScroll:true });
   }
 
@@ -182,16 +187,19 @@ export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow }) {
     const key = JSON.stringify([id, active]);
     const switched = viewKey !== key;
     if (switched) {
-      if (ready) state.top = scroll.scrollTop;
-      if (!views.has(key)) views.set(key, {
-        top:0, unread:false, outputs:new Map(), rounds:new Map(), discussionMode:'recent', diffFolds:new Map(),
-      });
-      state = views.get(key);
+      if (state?.rendered) state.top = scroll.scrollTop;
+      state?.diffController?.abort();
+      state = views.get(key) || {
+        body:el('div', null, 'detail-content'), top:0, unread:false, outputs:new Map(), rounds:new Map(),
+        discussionMode:'recent', diffFolds:new Map(),
+      };
+      views.delete(key);
+      views.set(key, state);
+      if (views.size > viewLimit) views.delete(views.keys().next().value);
       viewKey = key;
       tab = active;
-      ready = false;
-      rendered = marker = wasLive = undefined;
-      patch(panel, []);
+      if (tab === 'diff') state.diffController = new AbortController();
+      panel.replaceChildren(state.body);
     }
     const signature = options.map(([key]) => key).join();
     if (switched || tabOptions !== signature) {
@@ -205,44 +213,55 @@ export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow }) {
     if (!readingHeader) showHeader(task, group, canOpenGraph, onOpenGraph);
     deferred = readingHeader;
     if (!task || pending) {
-      if (ready) state.top = scroll.scrollTop;
-      ready = false;
-      rendered = marker = wasLive = undefined;
+      if (!switched && state.rendered) state.top = scroll.scrollTop;
+      state.rendered = state.marker = state.wasLive = undefined;
       const message = pending ? '正在读取任务详情…' : id ? '这项任务的详情已不可用。' : '从任务列表选择一项任务。';
-      patch(panel, [['placeholder', message, text => el('p', text, 'empty-note')]]);
+      patch(state.body, [['placeholder', message, text => el('p', text, 'empty-note')]]);
       updateActivity();
       return;
     }
 
-    if (task.detailVersion ? rendered?.detailVersion === task.detailVersion : sameView(rendered, task)) return;
+    const { rendered, marker, wasLive } = state;
+    if (task.detailVersion
+      ? rendered?.detailVersion === task.detailVersion && rendered.diffKey === task.diffKey && rendered.diffDeferred === task.diffDeferred
+      : sameView(rendered, task)) {
+      if (switched) {
+        if (tab === 'diff') resumeDiff(state.body);
+        scroll.scrollTop = state.top;
+        updateActivity();
+      }
+      return;
+    }
     if (!switched && hasSelection(panel)) {
       deferred = true;
       return;
     }
     const previous = scroll.scrollTop;
     const atTail = nearBottom();
-    const anchor = ready ? captureAnchor(scroll) : null;
+    const anchor = rendered && !switched ? captureAnchor(scroll) : null;
     const live = tab === 'discussion' ? !endStates.has(task.status) :
       (tab === 'records' || tab === 'process') && running.has(task.status);
     const nextMarker = tab === 'discussion' ? task.discussion
       : ['records', 'process'].includes(tab) ? [task.events, task.commands ?? task.command] : null;
-    const changed = ready && (live || wasLive) && !sameView(marker, nextMarker);
+    const changed = !switched && rendered && (live || wasLive) && !sameView(marker, nextMarker);
     if (changed && tab === 'discussion' && !atTail) {
       const round = anchor?.node.closest('.round');
       if (round?.open) state.rounds.set(round.dataset.roundKey, true);
     }
-    const entries = viewEntries(task);
-    patch(panel, entries.length ? entries : [['empty', tab, () => el('p', '暂无记录。', 'empty-note')]]);
-    if (!ready) scroll.scrollTop = state.top;
+    const entries = tab === 'diff' && task.diffDeferred
+      ? [['diff-loading', true, () => el('p', '正在读取变更 Diff…', 'empty-note')]]
+      : viewEntries(task);
+    patch(state.body, entries.length ? entries : [['empty', tab, () => el('p', '暂无记录。', 'empty-note')]]);
+    if (switched && tab === 'diff') resumeDiff(state.body);
+    if (switched || !rendered) scroll.scrollTop = state.top;
     else if (changed && atTail) scroll.scrollTop = scroll.scrollHeight;
     else {
       preserveScroll(scroll, previous, anchor);
       if (changed) state.unread = true;
     }
-    rendered = task;
-    marker = nextMarker;
-    wasLive = live;
-    ready = true;
+    state.rendered = task;
+    state.marker = nextMarker;
+    state.wasLive = live;
     updateActivity();
   }
 
@@ -255,6 +274,7 @@ export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow }) {
       current = value;
       paint();
     },
+    needsDiff,
     focusHeading: () => ($('task-head').hidden ? scroll : $('task-title')).focus({ preventScroll:true }),
   };
 }
