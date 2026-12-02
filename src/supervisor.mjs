@@ -10,8 +10,9 @@ import { checkAdoption, checkContext, checkConversationAdoption, normalizeSource
 import { recordDiff, recordFileChanges } from './diffs.mjs';
 import { conversationWorkspacePaths, requireDirectChild } from './lineage.mjs';
 import { renderTemplate } from './templates.mjs';
-import { captureWorktreeDiff, createWorktree, mergeWorktree, planWorktree, removeWorktree, worktreeCwd, worktreeRepo } from './worktrees.mjs';
-import { executionHost, executionLocation, remoteCwd, sessionTitle } from './execution.mjs';
+import { runWorktreeJob } from './worktree-job.mjs';
+import { createWorktree, legacyWorktreePlan, planWorktree, removeWorktree, worktreeCwd, worktreeDestination, worktreeRepo } from './worktrees.mjs';
+import { executionHost, executionLocation, releaseTarget, remoteCwd, reserveTarget, sessionTitle } from './execution.mjs';
 import { readReviewPrompt, withoutReview } from './review.mjs';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -114,6 +115,7 @@ function taskPermission(a, mode, discussion, previous) {
 export class Supervisor {
   constructor(store) {
     this.store = store; this.runs = new Map(); this.closing = false;
+    this.acceptances = new Map(); this.repoAcceptances = new Map();
     this.idleMs = envTimeout('CODEX_RELAY_TURN_IDLE_MS', 1800000);
     this.commandIdleMs = envTimeout('CODEX_RELAY_COMMAND_IDLE_MS', 600000);
   }
@@ -121,7 +123,16 @@ export class Supervisor {
   async recover() {
     for (const t of this.store.tasks.values()) {
       if (!active.has(t.status)) {
-        if (t.status === 'cancelled' || t.mergeStatus === 'merged' && t.status === 'done') this.cleanupFinishedWorktree(t);
+        if (t.worktreeAcceptance?.releasePending) {
+          try { await this.releaseAcceptanceTarget(t); }
+          catch (error) { console.error('恢复工作树目标锁：', error.message); continue; }
+        }
+        if (t.worktreeAcceptance?.status === 'running' && t.status === 'review') {
+          const retry = this.newAcceptanceAttempt(this.store.tasks.get(t.id), t.worktreeAcceptance.note);
+          void this.queueAcceptance(retry).catch(error => console.error('恢复工作树验收：', error.message));
+        } else if (t.mergeStatus === 'merged' && t.status === 'done') {
+          await this.cleanupAcceptedWorktree(this.store.tasks.get(t.id));
+        } else if (t.status === 'cancelled') this.cleanupFinishedWorktree(t);
         else if (t.worktreePath && ['review', 'host', 'waiting_user'].includes(t.status) && !existsSync(t.worktreePath)) {
           t.savedOutcome = worktreeBlocked(Error('任务 Worktree 已丢失。 ' + t.worktreePath));
           this.settle(t, true);
@@ -134,6 +145,7 @@ export class Supervisor {
         await delay(200);
         if (birth(t.pid) === t.birth) { try { process.kill(-t.pid, 'SIGKILL'); } catch {} }
       }
+      await this.captureDelivery(t);
       this.settle(t, true);
     }
     this.schedule();
@@ -250,7 +262,7 @@ export class Supervisor {
       ...(host && Array.isArray(a.roots) ? { originRoots:a.roots.filter(root => typeof root === 'string' && isAbsolute(root)) } : {}),
       ...(templated ? { template, acceptanceCriteria: a.acceptanceCriteria, initialDifficulty: difficulty } : {}),
       ...(notifyGroup ? { notifyGroup, initialNotifyGroup: notifyGroup } : {}),
-      kind, mode, worktree, ...(worktree ? { repoRoot: worktreeRepo(cwd) } : {}),
+      kind, mode, worktree, ...(worktree ? { repoRoot: worktreeRepo(cwd), worktreeTarget:worktreeDestination(cwd) } : {}),
       model, effort, difficulty, initialModel:model, initialEffort:effort,
       ...access, initialSandbox:access.sandbox, initialApprovalPolicy:access.approvalPolicy,
       timeouts, initialTimeouts: timeouts, modelUsage: {},
@@ -518,6 +530,8 @@ export class Supervisor {
     for (const t of this.store.tasks.values()) {
       if (this.runs.size >= this.store.maxConcurrent) break;
       if (t.status !== 'queued' || t.awaitingDelegate || this.runs.has(t.id)) continue;
+      if (!t.host && !t.worktree && t.mode === 'write' && [...this.repoAcceptances.keys()].some(
+        root => inside(root, t.cwd) || inside(t.cwd, root))) continue;
       if (this.store.pendingUpstreams(t).length || this.store.writeBlockers(t, owners).length) continue;
       if (t.mode === 'write' && !t.worktree && !t.lease) owners.push(t);
       t.lease = true;
@@ -567,9 +581,16 @@ export class Supervisor {
           if (!t.worktreePath) {
             planWorktree(t, this.store.worktreesDir);
             this.store.persist(t);
+          }
+          if (t.worktreePhase === 'planned' || legacyWorktreePlan(t)) {
             createWorktree(t);
+            this.store.persist(t);
           }
           cwd = worktreeCwd(t);
+          if (t.worktreePhase !== 'used') {
+            t.worktreePhase = 'used';
+            this.store.persist(t);
+          }
         } catch (error) {
           t.savedOutcome = worktreeBlocked(error); return;
         }
@@ -669,6 +690,7 @@ export class Supervisor {
     } finally {
       clearWatchdogs(run);
       if (run.rpc) await run.rpc.close();
+      await this.captureDelivery(t);
       this.runs.delete(t.id);
       this.settle(t, false);
       closed();
@@ -872,10 +894,6 @@ export class Supervisor {
       t.status = 'host'; t.current = '反重力正在临时排障'; this.store.log(t, 'host', intent.details);
     } else if (intent?.kind === 'native' || intent?.kind === 'stall' || t.savedOutcome) {
       t.result = ['native', 'stall'].includes(intent?.kind) ? intent.details : t.savedOutcome;
-      if (t.worktree && t.result.outcome === 'done') {
-        try { captureWorktreeDiff(t); }
-        catch (error) { t.result = stoppedResult('采集 Worktree Diff 失败。', error.message, '请反重力检查任务 Worktree 后续跑。'); }
-      }
       if (intent?.kind === 'stall') {
         t.lease = false;
         if (t.delegateOrigin) {
@@ -913,31 +931,107 @@ export class Supervisor {
     this.store.persist(t);
   }
 
-  acceptWorktree(t, strategy) {
-    if (strategy !== 'skip') {
-      try {
-        const writers = this.store.writeOwners().filter(other => !other.host && (active.has(other.status) || other.status === 'host') &&
-          (inside(t.repoRoot, other.cwd) || inside(other.cwd, t.repoRoot)));
-        if (writers.length) {
-          throw Object.assign(Error('主工作区有共享写任务正在执行或由反重力接手，请等写入停止后重新验收。'), { mergeStatus: 'blocked' });
-        }
-        mergeWorktree(t);
-      } catch (error) {
-        t.mergeStatus = error.mergeStatus || 'failed';
-        t.mergeError = clip(error.message);
-        t.conflicts = error.conflicts || [];
-        this.store.log(t, 'worktree_merge', t.mergeError);
-        this.store.persist(t);
-        const files = t.conflicts.length ? '\n涉及文件 ' + t.conflicts.join('、') : '';
-        const paths = '\n任务 Worktree ' + t.worktreePath + '\n任务分支 ' + t.worktreeBranch;
-        throw Object.assign(Error(t.mergeError + files + paths), { details: {
-          id: t.id, status: t.status, repoRoot: t.repoRoot, worktreePath: t.worktreePath, worktreeBranch: t.worktreeBranch,
-          mergeStatus: t.mergeStatus, mergeError: t.mergeError, conflicts: t.conflicts,
-        } });
-      }
+  async captureDelivery(task) {
+    if (!task.worktree || task.intent || task.savedOutcome?.outcome !== 'done') return;
+    try {
+      const result = await runWorktreeJob('capture', task);
+      Object.assign(task, result.fields);
+    } catch (error) {
+      task.savedOutcome = stoppedResult('采集 Worktree Diff 失败。', error.message, '请检查任务 Worktree 后续跑。');
     }
-    t.mergeStatus = strategy === 'skip' ? 'skipped' : 'merged';
-    t.mergeError = null; t.conflicts = [];
+  }
+
+  async cleanupAcceptedWorktree(task) {
+    if (!task.worktreePath || task.worktreeCleanedAt) return;
+    try {
+      await runWorktreeJob('cleanup', task);
+      task.worktreeCleanedAt = now(); task.worktreeCleanupError = null;
+    } catch (error) {
+      if (task.worktreeCleanupError === error.message) return;
+      task.worktreeCleanupError = error.message;
+      this.store.log(task, 'worktree_cleanup', error.message);
+    }
+    this.store.persist(task);
+  }
+
+  newAcceptanceAttempt(task, note) {
+    const epoch = (task.worktreeEpoch ?? 0) + 1;
+    const next = { ...task, worktreeEpoch:epoch, worktreeAcceptance:{
+      id:task.noticeId, noticeId:task.noticeId, status:'running', epoch, releasePending:true, note,
+    } };
+    this.store.persist(next);
+    return next;
+  }
+
+  async releaseAcceptanceTarget(task) {
+    const op = task.worktreeAcceptance;
+    if (!op?.releasePending) return;
+    await releaseTarget(task.repoRoot, 'merge/' + task.id, op.epoch);
+    const latest = this.store.tasks.get(task.id);
+    if (latest.worktreeAcceptance?.epoch === op.epoch && latest.worktreeAcceptance.releasePending)
+      this.store.persist({ ...latest, worktreeAcceptance:{ ...latest.worktreeAcceptance, releasePending:false } });
+  }
+
+  queueAcceptance(task) {
+    const pending = this.acceptances.get(task.id);
+    if (pending) return pending;
+    const repo = task.repoRoot;
+    const prior = this.repoAcceptances.get(repo) ?? Promise.resolve();
+    // Keep this operation in the queue while releasing its target-machine lease. A restart can replay this release.
+    const operation = prior.catch(() => {}).then(async () => {
+      try { return await this.finishAcceptance(task.id); }
+      finally { await this.releaseAcceptanceTarget(this.store.tasks.get(task.id)); }
+    }).finally(() => {
+      this.acceptances.delete(task.id);
+      if (this.repoAcceptances.get(repo) === operation) this.repoAcceptances.delete(repo);
+      this.schedule();
+    });
+    this.acceptances.set(task.id, operation);
+    this.repoAcceptances.set(repo, operation);
+    return operation;
+  }
+
+  acceptanceResult(task, wait) {
+    const operation = this.queueAcceptance(task);
+    if (wait !== false) return operation;
+    void operation.catch(() => {}); // Errors and the operation ID are available through relay_inspect.
+    return this.store.view(task, true);
+  }
+
+  async finishAcceptance(id) {
+    const task = this.store.tasks.get(id), operation = task.worktreeAcceptance;
+    if (task.status !== 'review' || task.noticeId !== operation.noticeId || task.reviewedNoticeId !== operation.noticeId)
+      throw Error('工作树验收事件已改变。');
+    let commit;
+    try {
+      const writers = this.store.writeOwners().filter(other => !other.host && (active.has(other.status) || other.status === 'host') &&
+        (inside(task.repoRoot, other.cwd) || inside(other.cwd, task.repoRoot)));
+      if (writers.length) throw Object.assign(Error('主工作区有共享写任务正在执行或由反重力接手，请等写入停止后重新验收。'), { mergeStatus:'blocked' });
+      await reserveTarget(task.repoRoot, 'merge/' + task.id, operation.epoch);
+      ({ result:commit } = await runWorktreeJob('merge', task));
+    } catch (error) {
+      const changed = error.mergeStatus === 'changed';
+      const next = { ...this.store.tasks.get(id), ...error.fields, events:[...task.events],
+        mergeStatus:error.mergeStatus || 'failed', mergeError:clip(error.message), conflicts:error.conflicts ?? [],
+        worktreeAcceptance:{ ...operation, status:changed ? 'superseded' : 'failed' } };
+      if (changed) delete next.reviewedNoticeId;
+      this.store.log(next, 'worktree_merge', next.mergeError);
+      this.store.persist(next, changed);
+      throw Object.assign(Error(next.mergeError + (next.conflicts.length ? '\n涉及文件 ' + next.conflicts.join('、') : '') +
+        '\n任务 Worktree ' + next.worktreePath + '\n任务分支 ' + next.worktreeBranch), { details:{
+        id, status:next.status, repoRoot:next.repoRoot, worktreePath:next.worktreePath, worktreeBranch:next.worktreeBranch,
+        mergeStatus:next.mergeStatus, mergeError:next.mergeError, conflicts:next.conflicts,
+        noticeId:next.noticeId, worktreeAcceptance:next.worktreeAcceptance,
+      } });
+    }
+    // Keep the durable intent until both Git and the task commit agree. Recovery uses the recorded Git ref.
+    const done = { ...this.store.tasks.get(id), status:'done', current:clip(operation.note), lease:false,
+      mergeStatus:'merged', mergeError:null, conflicts:[], worktreeAcceptance:{ ...operation, status:'done', commit },
+      events:[...task.events] };
+    this.store.log(done, 'accepted', done.current);
+    this.store.persist(done);
+    await this.cleanupAcceptedWorktree(done);
+    return this.store.view(done, true);
   }
 
   cancelQueuedDownstreams(root) {
@@ -981,6 +1075,8 @@ export class Supervisor {
       throw Error('会话权限参数仅用于 resume。');
     if (a.action !== 'resume' && timeoutKeys.some(key => a[key] !== undefined)) throw Error('超时参数仅用于 resume。');
     if (a.action !== 'resume' && a.notifyGroup !== undefined) throw Error('notifyGroup 仅用于派单或续跑。');
+    if (a.waitForMerge !== undefined && (a.action !== 'accept' || !t.worktree || a.mergeStrategy === 'skip'))
+      throw Error('waitForMerge 仅用于工作树合并验收。');
     if (a.mergeStrategy !== undefined && (a.action !== 'accept' || !t.worktree || !['merge', 'skip'].includes(a.mergeStrategy)))
       throw Error('mergeStrategy 仅用于 Worktree 任务的 accept，取值为 merge 或 skip。');
     if (a.action === 'claim' && t.delegateOrigin !== caller) {
@@ -988,6 +1084,21 @@ export class Supervisor {
       if (this.closing) throw Error('反重力正在关闭，进度已保存。');
     }
     if (a.expectedNotice && a.expectedNotice !== t.noticeId) throw Error('这条通知已过期，请检查任务的最新状态。');
+    if (this.acceptances.has(t.id)) {
+      if (a.action === 'accept' && a.mergeStrategy !== 'skip' && a.expectedNotice === t.noticeId)
+        return this.acceptanceResult(t, a.waitForMerge);
+      throw Error('这项工作树验收正在进行，请用 relay_inspect 查看操作状态。');
+    }
+    if (t.worktreeAcceptance?.releasePending) {
+      // A failed IPC reply can leave a retained lease even after the Git result was committed.
+      await this.releaseAcceptanceTarget(t);
+      return this.control(a);
+    }
+    if (t.worktreeAcceptance?.status === 'running') {
+      if (a.action !== 'accept' || a.mergeStrategy === 'skip' || a.expectedNotice !== t.noticeId)
+        throw Error('上次工作树验收需要恢复，请使用原事件重新提交验收。');
+      return this.acceptanceResult(this.newAcceptanceAttempt(t, t.worktreeAcceptance.note), a.waitForMerge);
+    }
     const run = this.runs.get(t.id);
     if (a.action === 'claim') {
       if (terminal.has(t.status)) throw Error('讨论已结束，无法认领。');
@@ -1057,6 +1168,10 @@ export class Supervisor {
       t.timeouts = timeouts;
       if (notifyGroup) t.notifyGroup = notifyGroup;
       else delete t.notifyGroup;
+      if (t.worktree) {
+        delete t.worktreeAcceptance;
+        delete t.worktreeReviewDelta;
+      }
       if (reopening && t.worktree) {
         t.mergeStatus = null; t.mergeError = null; t.conflicts = [];
         // An accepted worktree can be recreated at the same location from the current HEAD.
@@ -1083,7 +1198,7 @@ export class Supervisor {
       t.status = 'waiting_user'; t.current = clip(a.note); this.store.log(t, 'user', a.note); this.store.persist(t);
     } else if (a.action === 'accept') {
       if (t.status === 'done') {
-        if (t.mergeStatus === 'merged') this.cleanupFinishedWorktree(t);
+        if (t.mergeStatus === 'merged') await this.cleanupAcceptedWorktree(t);
         return this.store.view(t);
       }
       if (t.status !== 'review') throw Error('只有 Codex 已交付并待验收的任务可以标为完成。');
@@ -1093,13 +1208,16 @@ export class Supervisor {
           throw Error('请先用 relay_inspect(id, review: true, expectedNotice) 核对这笔任务的当前结果。');
         if (!a.note?.trim()) throw Error('验收需要记录实际核对的依据和结论。');
       }
+      if (t.worktree && a.mergeStrategy !== 'skip') {
+        const accepting = this.newAcceptanceAttempt(t, a.note);
+        return this.acceptanceResult(accepting, a.waitForMerge);
+      }
       const accepted = { ...t, events: [...t.events] };
       if (discussion) { accepted.delegateOrigin = null; accepted.awaitingDelegate = false; }
-      if (accepted.worktree) this.acceptWorktree(accepted, a.mergeStrategy);
+      if (accepted.worktree) Object.assign(accepted, { mergeStatus:'skipped', mergeError:null, conflicts:[] });
       accepted.status = 'done'; accepted.current = clip(a.note); accepted.lease = false;
       this.store.log(accepted, 'accepted', accepted.current);
       this.store.persist(accepted, false, discussion ? { key:t.runKey+'/conclusion', speaker:'反重力', actor:'main', text:a.note } : null);
-      if (accepted.mergeStatus === 'merged') this.cleanupFinishedWorktree(accepted);
       this.schedule();
       return this.store.view(accepted, true);
     } else throw Error('未知操作。');
@@ -1108,6 +1226,7 @@ export class Supervisor {
 
   async stop() {
     this.closing = true;
+    await Promise.allSettled(this.acceptances.values());
     await Promise.all([...this.runs].map(async ([id, run]) => {
       const t = this.store.tasks.get(id);
       if (!t.intent && !t.savedOutcome) this.markStop(t, 'shutdown', '');

@@ -95,6 +95,7 @@ register('relay_inspect', '读取本对话派发或当前委托给本对话的�
 register('relay_control', 'steer 追加指令，takeover 等 Codex 停止后交出工作区，resume 在原主机的原会话续跑（含已验收任务），ask_user 标记等待用户，accept 在实际核对后验收并放行下游。编码任务先逐项调用 relay_inspect 的 review，再带同一 expectedNotice 和核对依据，cancel 取消。讨论任务的直系子代理可 claim、resume、handover。交接填写结论、证据与剩余分歧。主对话审核开始后用 accept 写定论，或用 resume 提交具体追问。讨论的 accept 或 cancel 由主对话负责。编码续跑可独立覆盖 model 和 effort。给出 difficulty 时，省略的参数按新难度取默认值，否则沿用上一轮对应值。权限参数仅用于 resume。给出 permission 时，省略的权限项按预设取值，否则逐项沿用上轮。' + permissionPresets + ' 讨论续跑固定 Astra/max、read-only、on-request。', {
   id: taskId, action: z.enum(['steer','takeover','resume','ask_user','accept','cancel','claim','handover']),
   cascade: z.boolean().optional().describe('用于 cancel。为 true 时一并取消同一对话内仍在排队的直接和间接下游。默认 false。'),
+  waitForMerge: z.boolean().optional().describe('仅用于工作树的合并验收。false 立即返回验收操作 ID 和状态，可用 relay_inspect 查询结果；省略时等待合并完成。'),
   mergeStrategy: z.enum(['merge','skip']).optional().describe('仅用于 Worktree 任务的 accept。默认 merge，冲突时保持 review 并交由反重力处理。skip 只验收，保留副本至保留期清理。'),
   delegate:z.enum(['subagent']).optional().describe('主对话续跑讨论时可传入，等待直系子代理 claim 后在同一 Astra 会话追问。'),
   note: z.string().max(10000).optional(), expectedNotice: z.string().uuid().optional().describe('从通知操作任务时填写通知事件 ID。'), ...context,

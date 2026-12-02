@@ -385,6 +385,8 @@ export class Store {
 
   adoptTasks(tasks, newOrigin, conversation = null) {
     if (!tasks.length && !conversation) return [];
+    if (tasks.some(task => task.worktreeAcceptance?.status === 'running' || task.worktreeAcceptance?.releasePending))
+      throw Error('工作树验收正在进行，请在验收结束后重新接管。');
     const usedKeys = new Set();
     for (const task of this.tasks.values()) {
       if (task.origin === newOrigin) usedKeys.add(task.requestKey);
@@ -620,6 +622,9 @@ export class Store {
       dependsOn: task.dependsOn || [], waitInfo: this.waitInfo(task, snapshot), holdsWriteLock: holdsWriteLock(task),
       worktree: !!task.worktree, repoRoot: task.repoRoot ?? null, worktreePath: task.worktreePath ?? null,
       worktreeBranch: task.worktreeBranch ?? null, worktreeSubdir: task.worktreeSubdir ?? null, baseCommit: task.baseCommit ?? null,
+      ...(task.worktree ? { worktreeTarget:task.worktreeTarget, deliveryTree:task.deliveryTree,
+        worktreeAcceptance:task.worktreeAcceptance ? { id:task.worktreeAcceptance.id, status:task.worktreeAcceptance.status,
+          commit:task.worktreeAcceptance.commit } : null } : {}),
       mergeStatus: task.mergeStatus ?? null, mergeError: task.mergeError ?? null, conflicts: task.conflicts ?? [],
       worktreeCleanedAt: task.worktreeCleanedAt ?? null, worktreeCleanupError: task.worktreeCleanupError ?? null,
       usage: task.usage ?? emptyUsage(), contextTokens: task.contextTokens ?? null, modelUsage: taskModels(task),
@@ -711,7 +716,7 @@ export class Store {
     const { discussion, discussionTotal } = this.#discussion(task,
       Math.min(maxDiscussionLimit, Math.max(1, limit)), discussionOffset, pages);
     const upstreams = summary.dependsOn.map(id => this.tasks.get(id)).filter(t => t?.origin === task.origin).map(reference);
-    return { ...summary, goal: task.goal, threadId: task.threadId, upstreams, downstreams: downstreams.map(reference),
+    return { ...summary, ...(task.worktreeReviewDelta ? { worktreeReviewDelta:task.worktreeReviewDelta } : {}), goal: task.goal, threadId: task.threadId, upstreams, downstreams: downstreams.map(reference),
       ...(task.template ? { acceptanceCriteria: task.acceptanceCriteria } : {}),
       ...(task.originalOrigin ? { originalOrigin: task.originalOrigin, adoptedAt: task.adoptedAt } : {}),
       result: task.result, command: task.command, commands: task.commands, events: task.events, noticeId: task.noticeId,

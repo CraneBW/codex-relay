@@ -1,0 +1,173 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
+import test from 'node:test';
+
+const root = realpathSync(mkdtempSync('/tmp/relay-git-review-'));
+process.env.CODEX_RELAY_SOCKET_DIR = root;
+process.env.CODEX_RELAY_TARGET_DATA = join(root, 'target-leases');
+writeFileSync(join(root, 'context.key'), 'fixture key');
+process.on('exit', () => rmSync(root, {recursive:true, force:true}));
+const { sign } = await import('../src/context.mjs');
+const { Store } = await import('../src/store.mjs');
+const { Supervisor } = await import('../src/supervisor.mjs');
+const { createWorktree, legacyWorktreePlan, mergeWorktree, planWorktree, worktreeCwd } = await import('../src/worktrees.mjs');
+const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], {encoding:'utf8'}).trim();
+
+function fixture(t) {
+  const state = mkdtempSync(join(root, 'state-')), repo = join(state, 'project');
+  mkdirSync(repo);
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@localhost');
+  writeFileSync(join(repo, 'base'), 'origin\n'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'init');
+  const store = new Store(state), sup = new Supervisor(store);
+  t.after(() => store.close());
+  const origin = randomUUID(), roots = [repo], context = { origin, roots, hostProof:sign(origin, roots) };
+  const plan = () => {
+    const id = randomUUID();
+    const task = { id, origin, requestKey:id, cwd:repo, repoRoot:repo, title:'patch', model:'gpt-6.2-sol',
+      effort:'high', worktree:true, kind:'execution', mode:'write', status:'running', commands:[], events:[],
+      created:new Date().toISOString(), savedOutcome:{outcome:'done', summary:'done'} };
+    planWorktree(task, store.worktreesDir);
+    return task;
+  };
+  const deliver = async (filename = 'result', content = 'first\n') => {
+    const task = plan();
+    createWorktree(task); task.worktreePhase = 'used';
+    writeFileSync(join(task.worktreePath, filename), content);
+    await sup.captureDelivery(task); sup.settle(task, false);
+    assert.equal(task.status, 'review');
+    return task;
+  };
+  const review = id => sup.inspect({...context, id, review:true, expectedNotice:store.tasks.get(id).noticeId});
+  const accept = (id, notice, more = {}) => sup.control({...context, id, action:'accept', expectedNotice:notice, note:'verified', ...more});
+  return {repo, state, store, sup, context, plan, deliver, review, accept};
+}
+
+test('creation checkpoints replay an uncreated plan, partial branch, empty directory and completed add', t => {
+  const f = fixture(t);
+  for (const phase of ['planned', 'branch', 'empty', 'checkout']) {
+    const task = f.plan();
+    f.store.persist(task);
+    if (phase === 'branch') git(f.repo, 'branch', task.worktreeBranch, task.baseCommit);
+    if (phase === 'empty') mkdirSync(task.worktreePath);
+    if (phase === 'checkout') {
+      createWorktree(task); task.worktreePhase = 'planned';
+      writeFileSync(join(task.worktreePath, 'existing'), 'keep');
+    }
+    createWorktree(task);
+    assert.equal(worktreeCwd(task), task.worktreePath);
+    assert.equal(task.worktreePhase, 'created');
+    if (phase === 'checkout') assert.equal(readFileSync(join(task.worktreePath, 'existing'), 'utf8'), 'keep');
+  }
+  const legacy = f.plan(); delete legacy.worktreePhase;
+  assert(legacyWorktreePlan(legacy)); legacy.threadId = randomUUID(); assert(!legacyWorktreePlan(legacy));
+  const used = f.plan(); createWorktree(used); rmSync(used.worktreePath, {recursive:true});
+  assert(!legacyWorktreePlan(used)); assert.throws(() => worktreeCwd(used), /已丢失/);
+});
+
+test('accept stays on the dispatched branch, allows newer compatible commits, and checks detached HEAD', async t => {
+  const f = fixture(t), task = await f.deliver(), reviewed = f.review(task.id);
+  const main = git(f.repo, 'rev-parse', 'HEAD');
+  git(f.repo, 'switch', '-q', '-c', 'other');
+  await assert.rejects(f.accept(task.id, reviewed.noticeId), /refs\/heads\/main/);
+  assert.equal(git(f.repo, 'rev-parse', 'main'), main);
+  assert.equal(git(f.repo, 'rev-parse', 'other'), main);
+  assert(!existsSync(join(f.repo,'result')));
+  git(f.repo, 'switch', '-q', 'main');
+  writeFileSync(join(f.repo, 'later'), 'unrelated'); git(f.repo, 'add', '.'); git(f.repo, 'commit', '-qm', 'other work');
+  assert.equal((await f.accept(task.id, reviewed.noticeId)).status, 'done');
+  assert.equal(readFileSync(join(f.repo,'result'),'utf8'), 'first\n');
+  git(f.repo, 'switch', '-q', '--detach');
+  const detached = await f.deliver('d'), event = f.review(detached.id);
+  assert.equal(event.worktreeTarget.ref, null);
+  git(f.repo, 'switch', '-q', 'main');
+  await assert.rejects(f.accept(detached.id, event.noticeId), /目标已改变/);
+});
+
+test('changed worktree issues a fresh notice and an old-to-new Diff; legacy checkouts require a new review', async t => {
+  const f = fixture(t), initialHead = git(f.repo, 'rev-parse', 'HEAD');
+  const task = await f.deliver(), old = f.review(task.id);
+  assert.equal(git(f.repo, 'cat-file', '-t', old.deliveryTree), 'tree');
+  assert.equal(git(f.repo, 'rev-parse', 'refs/codex-relay/tasks/' + task.id + '/trees/' + old.deliveryTree), old.deliveryTree);
+  writeFileSync(join(task.worktreePath,'result'), 'second\n');
+  await assert.rejects(f.accept(task.id, old.noticeId), /交付后有新改动/);
+  const fresh = f.review(task.id);
+  assert.match(fresh.worktreeReviewDelta.diff, /-first\n\+second/); assert.notEqual(fresh.noticeId, old.noticeId);
+  assert.equal(git(f.repo, 'rev-parse', 'HEAD'), initialHead);
+  await assert.rejects(f.accept(task.id, old.noticeId), /过期/);
+  assert.equal((await f.accept(task.id, fresh.noticeId)).status, 'done');
+  assert.equal(readFileSync(join(f.repo,'result'),'utf8'), 'second\n');
+
+  const legacy = await f.deliver('legacy');
+  delete legacy.deliveryTree; delete legacy.worktreeTarget; f.store.persist(legacy);
+  const stale = f.review(legacy.id);
+  await assert.rejects(f.accept(legacy.id, stale.noticeId), /旧版任务/);
+  const upgrade = f.review(legacy.id);
+  assert.equal(upgrade.worktreeTarget.ref, 'refs/heads/main'); assert.notEqual(stale.noticeId, upgrade.noticeId);
+  assert.equal((await f.accept(legacy.id, upgrade.noticeId)).status, 'done');
+});
+
+test('in-flight merge can be inspected and joined; another merge waits without blocking the event loop', async t => {
+  const f = fixture(t);
+  const a = await f.deliver('a'), b = await f.deliver('b'), first = f.review(a.id), second = f.review(b.id);
+  const bin = join(f.state,'bin'), mark = join(f.state,'running'), release = join(f.state,'go');
+  mkdirSync(bin);
+  const realGit = execFileSync('/bin/sh',['-c','command -v git'],{encoding:'utf8'}).trim();
+  const realPath = process.env.PATH;
+  writeFileSync(join(bin, 'git'), '#!/bin/sh\ncase " $* " in *" status "*)\necho entered >> "$RELAY_GIT_TEST_MARK"\n' +
+    'i=0; while [ ! -f "$RELAY_GIT_TEST_RELEASE" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i+1)); done\n;; esac\nexec "$RELAY_GIT_TEST_GIT" "$@"\n', {mode:0o700});
+  Object.assign(process.env,{PATH:bin+':'+realPath, RELAY_GIT_TEST_MARK:mark, RELAY_GIT_TEST_RELEASE:release,RELAY_GIT_TEST_GIT:realGit});
+  t.after(() => { process.env.PATH = realPath; for(const k of ['RELAY_GIT_TEST_MARK','RELAY_GIT_TEST_RELEASE','RELAY_GIT_TEST_GIT']) delete process.env[k]; });
+  const pending = await f.accept(a.id, first.noticeId, {waitForMerge:false});
+  assert.deepEqual([pending.status, pending.worktreeAcceptance.status, pending.worktreeAcceptance.id], ['review','running',first.noticeId]);
+  const retry = f.accept(a.id, first.noticeId);
+  const queued = f.accept(b.id, second.noticeId);
+  try {
+    for (let i = 0; i < 400 && !existsSync(mark); i++) await wait(10);
+    assert(existsSync(mark)); assert.equal(readFileSync(mark,'utf8'), 'entered\n');
+    assert.equal(f.store.board({selected:a.id}).selected.worktreeAcceptance.status, 'running');
+    assert.equal(f.sup.inspect({...f.context,id:b.id}).worktreeAcceptance.status, 'running');
+    await assert.rejects(f.sup.control({...f.context,id:a.id,action:'resume',note:'other'}), /验收正在进行/);
+  } finally { writeFileSync(release,'go'); }
+  assert.deepEqual((await Promise.all([retry, queued])).map(x=>x.status), ['done','done']);
+  assert.equal(git(f.repo,'rev-list','--count','HEAD'), '3');
+  assert.equal((await f.accept(a.id, first.noticeId)).worktreeAcceptance.commit, git(f.repo,'rev-parse','HEAD^'));
+});
+
+test('restart reconciles a committed Git merge before SQLite finalization without double-committing', async t => {
+  const f=fixture(t), task=await f.deliver(), event=f.review(task.id);
+  const fresh=f.store.tasks.get(task.id);
+  fresh.worktreeAcceptance={id:event.noticeId,noticeId:event.noticeId,status:'running',note:'checked before shutdown'};
+  f.store.persist(fresh);
+  const oid=mergeWorktree(fresh);
+  writeFileSync(join(fresh.worktreePath,'late.txt'),'created by user after merge\n');
+  const reopened = new Store(f.state); t.after(()=>reopened.close());
+  const restored=new Supervisor(reopened);
+  await restored.recover(); await Promise.all(restored.acceptances.values());
+  const done=reopened.tasks.get(task.id);
+  assert.equal(done.status,'done'); assert.equal(done.worktreeAcceptance.commit,oid);
+  assert.equal(git(f.repo,'rev-list','--count','HEAD'),'2');
+  assert.match(done.worktreeCleanupError,/保留/);
+  assert.equal(readFileSync(join(done.worktreePath,'late.txt'),'utf8'),'created by user after merge\n');
+});
+
+test('an overlapping machine-side writer blocks the merge, then a new epoch completes the same notice', async t => {
+  const f = fixture(t), item = await f.deliver(), event = f.review(item.id);
+  const { reserveTarget, releaseTarget } = await import('../src/execution.mjs');
+  const writer = randomUUID();
+  await reserveTarget(f.repo, writer, 1);
+  try {
+    await assert.rejects(f.accept(item.id, event.noticeId), /占用|写锁/);
+    assert(!existsSync(join(f.repo, 'result')));
+  } finally { await releaseTarget(f.repo, writer, 1); }
+  const failureEpoch = f.store.tasks.get(item.id).worktreeEpoch;
+  const finished = await f.accept(item.id, event.noticeId);
+  assert.equal(finished.status, 'done');
+  assert.equal(f.store.tasks.get(item.id).worktreeEpoch, failureEpoch + 1);
+  assert.equal(f.store.tasks.get(item.id).worktreeAcceptance.releasePending, false);
+  await reserveTarget(f.repo, writer, 2); await releaseTarget(f.repo, writer, 2);
+});

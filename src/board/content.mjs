@@ -15,7 +15,7 @@ const eventLabels = {
   rpc_idle:'无活动超时', command_idle:'命令无输出卡死', turn_timeout:'总耗时超时',
 };
 const timeoutLabels = new Map(['rpc_idle', 'command_idle', 'turn_timeout'].map(reason => [reason, eventLabels[reason]]));
-const mergeLabels = { merged:'已合入', skipped:'已跳过', conflict:'合并冲突', blocked:'合并受阻', failed:'合并失败' };
+const mergeLabels = { changed:'交付已更新', merged:'已合入', skipped:'已跳过', conflict:'合并冲突', blocked:'合并受阻', failed:'合并失败' };
 const deliveryLabels = { pending:'等待投递通知', sent:'通知已送达', retry:'正在重试投递通知', failed:'通知投递失败' };
 const handoffLabels = {
   awaiting:'通知已送达，等待负责对话处理', retry:'尚未开始处理，已安排再次提醒',
@@ -342,12 +342,18 @@ function reviewDiff(task, { showTab }) {
 }
 
 function worktreeAlert(task) {
-  const { mergeStatus, mergeError, conflicts, worktreePath, worktreeCleanupError } = task;
+  const { mergeStatus, mergeError, conflicts, worktreePath, worktreeCleanupError, worktreeReviewDelta } = task;
   if (!mergeError && !conflicts?.length && !worktreeCleanupError) return [];
-  return [['worktree-alert', { mergeStatus, mergeError, conflicts, worktreePath, worktreeCleanupError }, data => {
+  return [['worktree-alert', { mergeStatus, mergeError, conflicts, worktreePath, worktreeCleanupError, worktreeReviewDelta }, data => {
     const mergeIssue = data.mergeError || data.conflicts?.length;
     const root = section(mergeIssue ? 'Worktree ' + (mergeLabels[data.mergeStatus] || '合并异常') : 'Worktree 清理异常', 'attention-block');
     if (data.mergeError) root.append(el('p', data.mergeError, 'raw-inline'));
+    if (data.mergeStatus === 'changed' && data.worktreeReviewDelta) {
+      const delta = el('details');
+      delta.append(el('summary', '查看与上次交付的差异'), el('pre', data.worktreeReviewDelta.diff, 'raw-inline'));
+      if (data.worktreeReviewDelta.truncated) delta.append(el('p', '差异仅显示前段。'));
+      root.append(delta);
+    }
     if (data.conflicts?.length) {
       const files = el('ul', null, 'conflict-files');
       for (const path of data.conflicts) {
@@ -462,6 +468,9 @@ export function diagnosticEntries(task, { onSelect }) {
   if (task.kind === 'discussion') values.push(['讨论控制权', task.awaitingDelegate ? '等待子代理认领'
     : task.delegateOrigin ? '子代理代聊' : '主对话']);
   if (task.worktree) values.push(
+    ['目标分支或分离提交', task.worktreeTarget?.ref || task.worktreeTarget?.head, 'raw'],
+    ['本次交付树', task.deliveryTree, 'raw'], ['验收操作', task.worktreeAcceptance?.id, 'raw'],
+    ['验收操作状态', ({ running:'合并中', done:'已完成', failed:'需要处理', superseded:'已生成新交付' })[task.worktreeAcceptance?.status], 'raw'],
     ['工作树路径', task.worktreePath, 'raw'], ['工作树分支', task.worktreeBranch, 'raw'], ['起始提交', task.baseCommit, 'raw'],
     ['工作树合并', mergeLabels[task.mergeStatus] || '待验收'],
     ['工作树清理时间', task.worktreeCleanedAt, 'time'],

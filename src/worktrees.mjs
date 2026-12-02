@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readSync, rmSync, statSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import { maxDiffSize, storeDiff } from './diffs.mjs';
 import { inside, realWorkspacePath } from './paths.mjs';
@@ -33,6 +33,19 @@ export function worktreeRepo(cwd) {
   throw Error(`Worktree 写任务的 cwd 必须位于 Git 仓库的工作区。 ${cwd}`);
 }
 
+export function worktreeDestination(cwd) {
+  const ref = git(cwd, ['symbolic-ref', '-q', 'HEAD'], { exits:[0, 1] }).stdout.trim() || null;
+  return { ref, head:gitText(cwd, ['rev-parse', '--verify', 'HEAD^{commit}']) };
+}
+
+function checkDestination(task) {
+  const current = worktreeDestination(task.repoRoot), expected = task.worktreeTarget;
+  if (!expected || expected.ref !== current.ref || (!expected.ref && expected.head !== current.head))
+    throw mergeError('blocked', '主工作区目标已改变，请切回派单时的目标 ' +
+      (expected?.ref ?? expected?.head ?? '（尚未绑定）') + ' 后重新验收。');
+  return current.head;
+}
+
 export function planWorktree(task, directory) {
   const parent = join(realWorkspacePath(dirname(directory)), basename(directory));
   const error = 'Worktree 数据目录必须位于项目仓库之外，请调整 CODEX_RELAY_DATA。';
@@ -40,20 +53,43 @@ export function planWorktree(task, directory) {
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   const root = realWorkspacePath(parent);
   if (inside(task.repoRoot, root)) throw Error(error);
-  Object.assign(task, { baseCommit: gitText(task.repoRoot, ['rev-parse', '--verify', 'HEAD^{commit}']),
+  task.worktreeTarget ??= worktreeDestination(task.repoRoot);
+  const { ref, head } = task.worktreeTarget;
+  Object.assign(task, { baseCommit: gitText(task.repoRoot, ['rev-parse', '--verify', (ref || head) + '^{commit}']),
+    worktreePhase:'planned',
     worktreeBranch: 'codex-relay/' + task.id, worktreePath: join(root, task.id),
     worktreeSubdir: relative(task.repoRoot, task.cwd) });
 }
 
+export function legacyWorktreePlan(task) {
+  if (task.worktreePhase || !task.worktreePath || existsSync(task.worktreePath) || task.threadId || task.turnId ||
+      task.turns || task.deliveryTree || task.commands?.length || task.result?.outcome === 'done') return false;
+  const registered = gitText(task.repoRoot, ['worktree', 'list', '--porcelain', '-z']).split('\0');
+  return !registered.includes('worktree ' + task.worktreePath);
+}
+
 export function createWorktree(task) {
-  git(task.repoRoot, ['worktree', 'add', '-b', task.worktreeBranch, '--', task.worktreePath, task.baseCommit]);
+  const entry = lstatSync(task.worktreePath, { throwIfNoEntry:false });
+  if (entry && (!entry.isDirectory() || readdirSync(task.worktreePath).length)) {
+    checkWorktree(task);
+  } else {
+    const ref = 'refs/heads/' + task.worktreeBranch;
+    const branch = git(task.repoRoot, ['show-ref', '--verify', '--quiet', ref], { exits:[0, 1] }).status === 0;
+    if (branch && gitText(task.repoRoot, ['rev-parse', ref]) !== task.baseCommit)
+      throw Error('已存在的任务分支偏离创建计划，已保留现场。');
+    // Git may have created the branch before the worker exited. Ordinary add refuses a branch used elsewhere.
+    git(task.repoRoot, branch ? ['worktree', 'add', '--', task.worktreePath, task.worktreeBranch] :
+      ['worktree', 'add', '-b', task.worktreeBranch, '--', task.worktreePath, task.baseCommit]);
+  }
+  task.worktreePhase = 'created';
 }
 
 export function checkWorktree(task) {
   const { repoRoot, worktreePath } = task;
   if (!existsSync(worktreePath)) throw Error(`任务 Worktree 已丢失，请让反重力恢复原目录。 ${worktreePath}`);
   const commonDir = cwd => realWorkspacePath(gitText(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']));
-  if (worktreeRepo(worktreePath) !== worktreePath || commonDir(worktreePath) !== commonDir(repoRoot))
+  if (worktreeRepo(worktreePath) !== worktreePath || commonDir(worktreePath) !== commonDir(repoRoot) ||
+      git(worktreePath, ['symbolic-ref', '-q', 'HEAD'], { exits:[0, 1] }).stdout.trim() !== 'refs/heads/' + task.worktreeBranch)
     throw Error(`任务 Worktree 与原仓库不匹配。 ${worktreePath}`);
 }
 
@@ -107,10 +143,7 @@ function changedFiles(cwd, base, tree) {
   return files;
 }
 
-export function captureWorktreeDiff(task) {
-  const tree = snapshot(task);
-  const cwd = task.worktreePath, base = task.baseCommit;
-  const files = changedFiles(cwd, base, tree);
+function readPatch(cwd, base, tree) {
   const path = gitPath(cwd, 'codex-relay-diff');
   const fd = openSync(path, 'w+');
   try {
@@ -119,11 +152,26 @@ export function captureWorktreeDiff(task) {
     // Read enough for the existing character cap even when the patch starts with multi-byte UTF-8.
     const buffer = Buffer.alloc(maxDiffSize * 4 + 4);
     const size = readSync(fd, buffer, 0, buffer.length, 0);
-    storeDiff(task, task.turnId, buffer.toString('utf8', 0, size), files, size === buffer.length);
+    return { text:buffer.toString('utf8', 0, size), truncated:size === buffer.length };
   } finally {
     closeSync(fd);
     rmSync(path, { force: true });
   }
+}
+const receiptRef = task => 'refs/codex-relay/tasks/' + task.id + '/accept/' + task.worktreeAcceptance.id;
+
+export function captureWorktreeDiff(task) {
+  const tree = snapshot(task), cwd = task.worktreePath;
+  const patch = readPatch(cwd, task.baseCommit, tree);
+  storeDiff(task, task.turnId, patch.text, changedFiles(cwd, task.baseCommit, tree), patch.truncated);
+  if (task.deliveryTree && task.deliveryTree !== tree) {
+    const delta = readPatch(cwd, task.deliveryTree, tree);
+    task.worktreeReviewDelta = { from:task.deliveryTree, to:tree, diff:delta.text.slice(0, maxDiffSize),
+      truncated:delta.truncated || delta.text.length > maxDiffSize };
+  }
+  // A tree made from unstaged files is otherwise unreachable and can disappear during Git GC.
+  git(cwd, ['update-ref', 'refs/codex-relay/tasks/' + task.id + '/trees/' + tree, tree]);
+  task.deliveryTree = tree;
   return tree;
 }
 
@@ -158,14 +206,30 @@ function checkDestinationPaths(cwd, tree) {
 
 export function mergeWorktree(task) {
   const cwd = task.repoRoot;
+  const operation = task.worktreeAcceptance;
+  if (operation) {
+    const recorded = git(cwd, ['rev-parse', '--verify', '--quiet', receiptRef(task) + '^{commit}'], { exits:[0, 1] }).stdout.trim();
+    const target = task.worktreeTarget?.ref || 'HEAD';
+    if (recorded && (task.worktreeTarget?.ref || !worktreeDestination(cwd).ref) &&
+        git(cwd, ['merge-base', '--is-ancestor', recorded, target], { exits:[0, 1] }).status === 0)
+      return recorded;
+  }
+  const head = checkDestination(task);
   const dirty = gitText(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'])
     .split('\0').filter(Boolean).map(line => line.slice(3));
   if (existsSync(gitPath(cwd, 'MERGE_HEAD')) || existsSync(gitPath(cwd, 'CHERRY_PICK_HEAD')) ||
       existsSync(gitPath(cwd, 'REVERT_HEAD')) || existsSync(gitPath(cwd, 'rebase-merge')) || existsSync(gitPath(cwd, 'rebase-apply')))
     throw mergeError('blocked', '主工作区正在合并、变基或应用提交，请由反重力完成当前 Git 操作后重新验收。');
-  const tree = captureWorktreeDiff(task);
-  if (!task.changedFiles.length) return;
-  const head = gitText(cwd, ['rev-parse', '--verify', 'HEAD^{commit}']);
+  const reviewed = task.deliveryTree;
+  const tree = operation ? snapshot(task) : captureWorktreeDiff(task);
+  if (operation && tree !== reviewed) {
+    captureWorktreeDiff(task);
+    throw mergeError('changed', '任务工作树在交付后有新改动，已生成新的待验收结果。');
+  }
+  const record = commit => {
+    if (operation) git(cwd, ['update-ref', receiptRef(task), commit]);
+    return commit;
+  };
   const headTree = gitText(cwd, ['rev-parse', head + '^{tree}']);
   // Give both snapshots the same frozen parent, even if the destination branch has since been rebased.
   const ours = commitTree(cwd, headTree, task.baseCommit, 'Codex Relay destination snapshot');
@@ -177,28 +241,34 @@ export function mergeWorktree(task) {
     const conflicts = entries.slice(0, end < 0 ? entries.length : end);
     throw mergeError('conflict', 'Worktree 合并冲突，请由反重力处理冲突文件后重新验收，或已在主工作区手工合入后用 skip 验收。', conflicts);
   }
-  if (mergedTree === headTree) return;
+  if (mergedTree === headTree) { checkDestination(task); return record(head); }
   checkDestinationPaths(cwd, mergedTree);
   const changes = gitText(cwd, ['diff', '--name-only', '--no-renames', '-z', headTree, mergedTree]).split('\0').filter(Boolean);
   const overlaps = dirty.filter(path => changes.some(change => inside(path, change) || inside(change, path)));
   if (overlaps.length)
     throw mergeError('blocked', '主工作区有会被合并覆盖的未提交改动，请由反重力保存或处理现场后重新验收。', overlaps);
   const commit = commitTree(cwd, mergedTree, head, 'Codex Relay: ' + task.title + '\n\n任务 ' + task.id);
-  if (gitText(cwd, ['rev-parse', '--verify', 'HEAD']) !== head)
+  if (checkDestination(task) !== head)
     throw mergeError('blocked', '主工作区 HEAD 在验收期间发生变化，请重新验收。');
   // Git checks the index and filesystem again, including ignored files, before updating the checkout.
+  record(commit);
   try { git(cwd, ['-c', 'submodule.recurse=false', 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', commit]); }
   catch (error) {
     throw mergeError('blocked', '主工作区无法安全更新，请由反重力检查 Git 状态和本地文件。\n' + error.message);
   }
+  return commit;
 }
 
 export function removeWorktree(task) {
   if (!task.worktree || !task.worktreePath || task.worktreeCleanedAt) return;
   const { repoRoot, worktreePath, worktreeBranch } = task;
   const registered = gitText(repoRoot, ['worktree', 'list', '--porcelain', '-z']).split('\0');
+  if (task.mergeStatus === 'merged' && existsSync(worktreePath) && task.deliveryTree && snapshot(task) !== task.deliveryTree)
+    throw Error('工作树在验收后还有新的本地改动，已保留目录。');
   if (registered.includes('worktree ' + worktreePath))
     git(repoRoot, ['worktree', 'remove', '--force', '--', worktreePath]);
   const branch = git(repoRoot, ['branch', '--list', '--format=%(refname:short)', '--', worktreeBranch]).stdout;
   if (branch) git(repoRoot, ['branch', '-D', '--', worktreeBranch]);
+  const refs = gitText(repoRoot, ['for-each-ref', '--format=%(refname)', 'refs/codex-relay/tasks/' + task.id + '/']);
+  for (const ref of refs.split('\n').filter(Boolean)) git(repoRoot, ['update-ref', '-d', ref]);
 }
