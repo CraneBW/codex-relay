@@ -11,8 +11,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { WorkerClient } from '../src/worker-client.mjs';
 
+// Keep nested Unix socket paths short on macOS, where TMPDIR can already be long.
+const base = realpathSync(mkdtempSync(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'relay-supervisor-')));
+
 // paths.mjs resolves the socket directory at import time, so configure it before loading the modules.
-const base = realpathSync(mkdtempSync(join(tmpdir(), 'relay-supervisor-')));
 process.env.CODEX_RELAY_SOCKET_DIR = join(base, 'socket');
 mkdirSync(process.env.CODEX_RELAY_SOCKET_DIR, { mode: 0o700 });
 writeFileSync(join(process.env.CODEX_RELAY_SOCKET_DIR, 'context.key'), 'k'.repeat(32), { mode: 0o600 });
