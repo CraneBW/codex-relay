@@ -52,6 +52,8 @@ description: 为编码派单、换号接管、阻塞接手、实验设计、结�
 
 调用 `resume` 时可单独改 `model` 或 `effort`，也可同时改。给出 `difficulty` 时，省略的参数按新难度取默认值。省略 `difficulty` 时，省略的参数沿用上一轮。
 
+恢复上一次中断时，用 `resumeIntent: 'recover'` 核对原轮次。需要根据新证据继续工作时，用 `resumeIntent: 'followup'` 把新指令放进 `note`。
+
 `resume` 可分别调整 `sandbox` 和 `approvalPolicy`。显式传 `permission` 时，省略项按新预设取值；省略 `permission` 时，未指定的项沿用上一轮。遇 `requestApproval` 且请求超出已授权范围时，先用 `ask_user` 并在原对话中确认授权，禁止静默升级到 `full`。
 
 ## 与 Astra Max 讨论

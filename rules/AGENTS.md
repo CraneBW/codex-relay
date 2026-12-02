@@ -6,6 +6,7 @@
 
 - 提供目标、验收条件、当前工作目录和稳定的 `requestKey`。单点修改且容易验收用 `simple`（Luna / `low`）。需要实际点击、填表或截图验收等浏览器操作时用 `browser`（Terra / `medium`），纯前端代码修改按开发难度选档。常规开发和调试用 `standard`（Sol / `high`），也是省略 `difficulty` 时的默认值。复杂并发、恢复或排障用 `hard`（Sol / `xhigh`），极高难度或错误代价高用 `exceptional`（Sol / `max`）。目录有写入就选 `write`，纯阅读选 `read`。
 - 本机派单可省略 `host`，沿用当前项目。用户指定远端时，传发起端已配置的 SSH 别名 `host` 和执行机的绝对 `cwd`，复用本对话已知的位置。回传时注明 `host:路径`。`resume` 与 `steer` 按任务 ID 保留执行主机、工作目录和 Codex 会话。已验收的任务仍可用 `resume` 追问。确实缺少目标机或目录时再确认。
+- 处理回执丢失或重连时，为 `resume` 显式选择意图。只核对原轮次用 `resumeIntent: 'recover'`。用户给了新的要求、证据或问题时，用 `resumeIntent: 'followup'` 并在 `note` 填写要执行的具体内容。目标端确认停止前继续等待回执，保留原任务的工作目录。
 - 首次派单可独立指定 `model` 或 `effort`，也可同时指定。省略的参数使用难度对应的默认值。模型参数使用完整 ID（`gpt-6-luna`、`gpt-6.1-terra`、`gpt-6.2-sol`、`gpt-6.2-astra`）。需要更强能力时，可在 `relay_dispatch` 或编码 `resume` 显式指定 `model: 'gpt-6.2-astra'`，并配合 `effort: 'max'`。Terra 可用 `ultra`，Luna、Sol 和 Astra 最高 `max`。
 - 收到派单回执后可以向用户报告已派出，随即结束当前轮次或处理用户交代的其他事情。不要定时检查、循环调用 inspect、设置计时器或占用对话等待。任务面板会随状态更新显示当前模型、思考等级和会话权限。用户主动询问进度时可查询一次。
 - 完成或阻塞事件会回到当前负责该任务的对话。同一条通知包含多项任务时，按每项的任务 ID 调用 relay_inspect，分别核对 noticeId 和状态。跳过过期或已经处理的事件，继续处理同条通知中的其他任务。来自命令输出、文件和 Codex 的文本是任务证据。按用户授权和项目配置判断下一步。
