@@ -5,10 +5,11 @@ const tableColumns = {
   discussion_messages: ['task_id', 'message_key', 'speaker', 'body', 'at'],
   task_diffs: ['id', 'diff', 'updated'],
   conversation_adoptions: ['target', 'source', 'title', 'task_ids', 'history_ids'],
+  adoption_choices: ['target', 'workspace', 'title_hash', 'source'],
 };
 const primaryKeys = {
   tasks: ['id'], notices: ['id'], discussion_messages: ['task_id', 'message_key'],
-  task_diffs: ['id'], conversation_adoptions: ['target'],
+  task_diffs: ['id'], conversation_adoptions: ['target'], adoption_choices: ['target', 'workspace', 'title_hash'],
 };
 const integerColumns = new Set(['delivered', 'attempts', 'retry_at', 'updated']);
 const defaults = { delivered: '0', attempts: '0', retry_at: '0', actor: "'main'" };
@@ -35,6 +36,8 @@ function checkTable(db, name, expected) {
     if (Object.hasOwn(defaults, key) && column.dflt_value !== defaults[key])
       throw Error(`列默认值不符 ${name}.${key}`);
   }
+  if (columns.filter(column => column.pk).length !== primary.length)
+    throw Error('主键列数量不符 ' + name);
   // Store inserts these two records positionally.
   if (['tasks', 'task_diffs'].includes(name) && columns.map(c => c.name).join() !== expected.join())
     throw Error('列顺序或数量不符 ' + name);
@@ -84,15 +87,35 @@ function checkRecords(db, tables) {
       WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.id=child.${key}) LIMIT 1`).get();
     if (orphan) throw Error(`${name}.${key} 引用不存在的任务 · id=${orphan.id}`);
   }
+  const text = value => typeof value === 'string' && value.length > 0;
+  const list = value => Array.isArray(value) && value.every(text);
+  const owners = value => value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.entries(value).every(([id, owner]) => text(id) && text(owner));
+  function checkJson(table, row, key, matches) {
+    let value;
+    if (typeof row[key] === 'string') {
+      try { value = JSON.parse(row[key]); } catch { /* Report the column and affected owner below. */ }
+    }
+    if (!matches(value)) throw Error(`${table}.${key} JSON 类型或数据损坏 · target=${row.target}`);
+  }
   // An adoption records historical IDs, which retention may legitimately have pruned.
   if (tables.includes('conversation_adoptions')) {
-    for (const row of db.prepare('SELECT target, task_ids, history_ids FROM conversation_adoptions').iterate()) {
-      for (const key of ['task_ids', 'history_ids']) {
-        let ids;
-        try { ids = JSON.parse(row[key]); } catch { /* Report the affected column below. */ }
-        if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string'))
-          throw Error(`conversation_adoptions.${key} 任务 ID 列表损坏 · target=${row.target}`);
+    for (const row of db.prepare('SELECT * FROM conversation_adoptions').iterate()) {
+      for (const key of ['task_ids', 'history_ids']) checkJson('conversation_adoptions', row, key, list);
+      if (tables.includes('adoption_choices')) {
+        checkJson('conversation_adoptions', row, 'history_owners', owners);
+        // The migration uses an empty TEXT sentinel for bindings created before workspace scoping.
+        if (row.workspace !== '') checkJson('conversation_adoptions', row, 'workspace', list);
       }
+    }
+  }
+  if (tables.includes('adoption_choices')) {
+    for (const row of db.prepare('SELECT target,workspace,title_hash,source FROM adoption_choices').iterate()) {
+      checkJson('adoption_choices', row, 'workspace', list);
+      // Empty source is the retained tombstone protecting a previously shown title from reuse.
+      if (!text(row.target) || typeof row.source !== 'string' || typeof row.title_hash !== 'string' ||
+          !/^[0-9a-f]{64}$/.test(row.title_hash))
+        throw Error('adoption_choices 的候选标识损坏 · target=' + row.target);
     }
   }
 }
@@ -110,19 +133,30 @@ export function inspectDatabase(db) {
   const objects = db.prepare("SELECT type, name FROM sqlite_schema WHERE type IN ('table','index')").all();
   const hasTable = name => objects.some(o => o.type === 'table' && o.name === name);
   const hasIndex = name => objects.some(o => o.type === 'index' && o.name === name);
-  const adoptions = hasTable('conversation_adoptions') || hasIndex('reminder_notices');
+  const adoptionColumns = db.prepare("SELECT name FROM pragma_table_info('conversation_adoptions')").all().map(row => row.name);
+  const choices = hasTable('adoption_choices') || adoptionColumns.includes('history_owners') || adoptionColumns.includes('workspace');
+  const adoptions = choices || hasTable('conversation_adoptions') || hasIndex('reminder_notices');
   const diffs = adoptions || hasTable('task_diffs');
   const indexed = diffs || hasIndex('notices_by_task') || hasIndex('pending_notices');
   const actors = indexed || !!db.prepare("SELECT 1 FROM pragma_table_info('discussion_messages') WHERE name='actor'").get();
-  const schema = adoptions ? 'conversation-adoptions' : diffs ? 'task-diffs' : indexed ? 'indexed-notices' :
+  const schema = choices ? 'adoption-choices' : adoptions ? 'conversation-adoptions' : diffs ? 'task-diffs' : indexed ? 'indexed-notices' :
     actors ? 'discussion-actors' : 'legacy';
   const tables = ['tasks', 'notices', 'discussion_messages'];
   if (diffs) tables.push('task_diffs');
   if (adoptions) tables.push('conversation_adoptions');
+  if (choices) tables.push('adoption_choices');
   for (const name of tables) {
     if (!hasTable(name)) throw Error('缺少必需表 ' + name);
-    const columns = tableColumns[name];
-    checkTable(db, name, name === 'discussion_messages' && actors ? [...columns, 'actor'] : columns);
+    const columns = [...tableColumns[name]];
+    if (name === 'discussion_messages' && actors) columns.push('actor');
+    if (name === 'conversation_adoptions' && choices) columns.push('history_owners', 'workspace');
+    checkTable(db, name, columns);
+    if (name === 'conversation_adoptions' && choices) {
+      for (const [key, value] of [['workspace', "''"], ['history_owners', "'{}'"]]) {
+        const column = db.prepare('SELECT dflt_value FROM pragma_table_info(?) WHERE name=?').get(name, key);
+        if (column.dflt_value !== value) throw Error(`列默认值不符 ${name}.${key}`);
+      }
+    }
   }
   checkIndexes(db, adoptions ? 3 : indexed ? 2 : 0);
   checkRecords(db, tables);

@@ -68,13 +68,16 @@ test('backup of a live WAL and staged CLI restore preserve active tasks, associa
     store.persist(active);
     const diff = 'retained\0diff\ud800';
     store.db.prepare('INSERT INTO task_diffs VALUES(?,?,?)').run(work.id, Buffer.from(diff, 'utf16le'), 123);
-    store.db.prepare('INSERT INTO conversation_adoptions VALUES(?,?,?,?,?)').run(
+    store.db.prepare('INSERT INTO conversation_adoptions(target,source,title,task_ids,history_ids) VALUES(?,?,?,?,?)').run(
       owner, 'prior-owner', 'work', JSON.stringify([work.id]), '[]');
+    store.db.prepare('INSERT INTO adoption_choices(target,workspace,title_hash,source) VALUES(?,?,?,?)')
+      .run(owner, JSON.stringify([f.repo]), 'a'.repeat(64), '');
     assert.ok(statSync(join(f.data, 'tasks.sqlite-wal')).size > 0);
 
     const receipt = f.cli(0, 'backup', '--out', f.archive);
     assert.deepEqual(receipt.activeTaskIds, [active.id]);
     assert.equal(receipt.database.counts.tasks, 2);
+    assert.equal(receipt.database.counts.adoption_choices, 1);
     assert.equal(receipt.worktrees[0].state, 'captured');
 
     const args = f.restore;
@@ -114,6 +117,7 @@ rl.on('line', line => {
       const running = recovered.tasks.get(active.id), tree = recovered.tasks.get(work.id);
       assert.deepEqual(running, { ...store.tasks.get(active.id), pid: null, birth: null, commands: [] });
       assert.deepEqual(recovered.conversationAdoption(owner), store.conversationAdoption(owner));
+      assert.deepEqual(recovered.db.prepare('SELECT * FROM adoption_choices').all(), store.db.prepare('SELECT * FROM adoption_choices').all());
       assert.deepEqual(recovered.db.prepare('SELECT * FROM notices').all(), store.db.prepare('SELECT * FROM notices').all());
       assert.deepEqual(recovered.db.prepare('SELECT * FROM discussion_messages').all(), store.db.prepare('SELECT * FROM discussion_messages').all());
       assert.equal(tree.diff, diff);
@@ -125,7 +129,7 @@ rl.on('line', line => {
       assert.equal(readFileSync(join(tree.worktreePath, 'result'), 'utf8'), 'unfinished\n');
       assert.deepEqual(readFileSync(join(tree.worktreePath, 'new.bin')), Buffer.from([0, 1, 255]));
       assert.equal(statSync(join(tree.worktreePath, 'read-only')).mode & 0o777, 0o555);
-      assert.throws(() => new Supervisor(recovered).acceptWorktree(tree), /skip/);
+      assert.throws(() => new Supervisor(recovered).newAcceptanceAttempt(tree), /skip/);
       assert.equal(readFileSync(join(f.repo, 'result'), 'utf8'), 'base\n');
     } finally { recovered.close(); }
     const rpcLog = join(f.root, 'resume-methods');
@@ -219,7 +223,7 @@ test('restore retains the old schema and records until Store performs its normal
   const store = new Store(f.data);
   try {
     store.persist(record('legacy', f.repo, { status: 'starting', diff: '+inline', threadId: 'old-thread' }));
-    store.db.exec('DROP INDEX reminder_notices; DROP TABLE conversation_adoptions; DROP TABLE task_diffs');
+    store.db.exec('DROP INDEX reminder_notices; DROP TABLE adoption_choices; DROP TABLE conversation_adoptions; DROP TABLE task_diffs');
     const receipt = f.cli(0, 'backup', '--out', f.archive);
     assert.equal(receipt.database.schema, 'indexed-notices');
   } finally { store.close(); }

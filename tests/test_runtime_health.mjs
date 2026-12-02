@@ -50,15 +50,51 @@ test('legacy host evidence must identify Relay and its complete tool list', () =
 
 test('matching fingerprints surface protocol drift and missing capabilities independently', () => {
   const installed = { buildId: 'same' };
-  const runtime = { buildId: 'same', protocol: { name: 'relay-worker', min: 1, max: 4 },
+  const runtime = { buildId: 'same', protocol: { name: 'relay-worker', min: 1, max: 5 },
     capabilities: ['health', 'inspect.acknowledge', 'adopt.scope', 'dispatch.worktree'] };
   const wire = diagnoseRuntime('worker', installed, { runtime });
   assert.equal(wire.status, 'incompatible');
-  assert.match(wire.detail, /v1–v5/);
-  const host = { ...runtime, protocol: { ...runtime.protocol, max: 5 }, capabilities: ['relay_health'] };
+  assert.match(wire.detail, /v1–v6/);
+  const host = { ...runtime, protocol: { ...runtime.protocol, max: 6 }, capabilities: ['relay_health'] };
   const features = diagnoseRuntime('mcp', installed, hostObservation({ mcp: host }));
   assert.equal(features.status, 'incompatible');
   assert.match(features.detail, /缺少能力 .*inspect\.acknowledge/);
+  for (const capability of ['inspect.waitForUser', 'control.resumeIntent', 'control.waitForMerge', 'board.workspaceHost'])
+    assert.ok(features.detail.includes(capability));
+});
+
+test('parameters introduced in v6 never fall back to a v5 application call', async () => {
+  const dir = temp(), path = join(dir, 'events.sock'), requests = [];
+  const server = net.createServer(socket => {
+    let input = '';
+    socket.setEncoding('utf8').on('data', part => {
+      input += part;
+      const frames = input.split('\n');
+      input = frames.pop();
+      for (const frame of frames) {
+        const { id, method } = JSON.parse(frame);
+        const reply = id === 0 ? { id, result: {} } : { id, error: '未知方法。' };
+        if (id !== 0) requests.push(method);
+        socket.write(JSON.stringify(reply) + '\n');
+      }
+    });
+  });
+  const client = new WorkerClient(path);
+  try {
+    server.listen(path);
+    await once(server, 'listening');
+    for (const [method, args] of [
+      ['control', { action: 'resume', resumeIntent: 'followup' }],
+      ['control', { action: 'accept', waitForMerge: false }],
+      ['board', { workspaceHost: 'local' }],
+      ['inspect', { waitForUser: false }],
+    ]) await assert.rejects(client.request(method, args), /旧版/);
+    assert.deepEqual(requests, ['v6/control', 'v6/control', 'v6/board', 'v6/inspect']);
+  } finally {
+    client.close();
+    await new Promise(resolve => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('health uses one read-only socket frame and distinguishes a pre-health worker from a broken response', async () => {
@@ -136,7 +172,8 @@ test('live bundled MCP, sidecar and doctor distinguish upgrades, legacy host, of
     finally { multiplexed.close(); }
     installBuild('release-b');
     await startMcp();
-    const healthTool = (await mcp.listTools()).tools.find(tool => tool.name === 'relay_health');
+    const tools = new Map((await mcp.listTools()).tools.map(tool => [tool.name, tool]));
+    const healthTool = tools.get('relay_health');
     assert.equal(healthTool.annotations.readOnlyHint, true);
     const first = await observations('current', 'stale');
     assert.equal(first.worker.buildId, 'release-a');
@@ -145,6 +182,17 @@ test('live bundled MCP, sidecar and doctor distinguish upgrades, legacy host, of
     assert.ok(first.worker.capabilities.includes('health'));
     assert.ok(first.mcp.mcpProtocolVersions.includes('2025-11-25'));
     assert.deepEqual(first.mcp.protocol, first.worker.protocol);
+    assert.equal(first.worker.protocol.max, 6);
+    for (const [name, field, capability] of [
+      ['relay_inspect', 'waitForUser', 'inspect.waitForUser'],
+      ['relay_control', 'resumeIntent', 'control.resumeIntent'],
+      ['relay_control', 'waitForMerge', 'control.waitForMerge'],
+      ['relay_board_changes', 'workspaceHost', 'board.workspaceHost'],
+    ]) {
+      assert.ok(Object.hasOwn(tools.get(name).inputSchema.properties, field), field);
+      assert.ok(first.mcp.capabilities.includes(capability));
+      assert.ok(first.worker.capabilities.includes(capability));
+    }
 
     await stopWorker();
     installBuild('release-c');

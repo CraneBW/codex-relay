@@ -51,7 +51,6 @@ export function resolveSocketDir() {
     }
   }
   const live = [...candidates].filter(privateEndpoint);
-  if (live.includes(workerSocketDir)) return workerSocketDir;
   if (live.length > 1) throw Error('发现多个旧 Relay 套接字，请用 CODEX_RELAY_SOCKET_DIR 指定原 worker：' + live.join(', '));
   return live[0] ?? workerSocketDir;
 }

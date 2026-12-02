@@ -32,6 +32,9 @@ test('Linux hooks, SSH clients and workers share the default and discover a list
     fs.lstatSync = function(path, ...args) {
       if (process.env.FIXTURE_ALIAS && path.startsWith(process.env.FIXTURE_ALIAS))
         path = process.env.FIXTURE_OLD + path.slice(process.env.FIXTURE_ALIAS.length);
+      // Hide production endpoints in the restricted-procfs fallback as well.
+      if (typeof path === 'string' && path.includes('/codex-relay-' + process.getuid()) &&
+          !path.startsWith(process.env.FIXTURE_ROOT + '/')) throw Object.assign(Error('fixture only'), {code:'ENOENT'});
       return stat(path, ...args);
     };
     require('node:module').syncBuiltinESMExports();
@@ -80,6 +83,8 @@ test('Linux hooks, SSH clients and workers share the default and discover a list
     const known = join('/run/user', String(process.getuid()), name);
     writeFileSync(proc, listening + join(known, 'events.sock') + '\n');
     assert.equal(readDir({ ...hook, XDG_RUNTIME_DIR:'', FIXTURE_KERNEL:'simulated', FIXTURE_ALIAS:known }), known);
+    writeFileSync(proc, listening + path + '\n' + listening + join(canonical, 'events.sock') + '\n');
+    assert.throws(() => readDir({ ...hook, FIXTURE_KERNEL:'simulated', FIXTURE_ALIAS:canonical }), /多个旧 Relay 套接字/);
     assert.equal(readDir({ ...hook, TMPDIR:dirname(legacy), FIXTURE_DENY_PROC:'1' }), legacy);
   } finally {
     old.kill('SIGKILL');
