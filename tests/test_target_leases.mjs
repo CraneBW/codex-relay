@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { releaseTarget, reserveTarget, targetCommand, targetPrefix } from '../src/execution.mjs';
@@ -56,15 +57,17 @@ test('different senders, host aliases, symlinks and renamed paths share target l
 
 test('a crashed target helper leaves an identifiable group that a reconnect can stop and release', async t => {
   const {tmp,project,ask} = fixture(t);
-  const cli = join(tmp,'fixture-cli');
-  writeFileSync(cli,'#!/bin/sh\ntrap "" TERM\nwhile :; do sleep 1; done\n',{mode:0o700});
+  const cli = join(tmp,'fixture-cli'), ready = join(tmp,'cli-started');
+  writeFileSync(cli,'#!/bin/sh\ntrap "" TERM\n: > "$CLI_READY"\nwhile :; do sleep 1; done\n',{mode:0o700});
   const {file,args} = targetCommand('arch-a',project,'old-run',1,'run');
-  const wrapper = spawn(file,args,{env:{...process.env,CODEX_RELAY_CODEX:cli},stdio:['ignore','pipe','pipe']});
+  const wrapper = spawn(file,args,{env:{...process.env,CODEX_RELAY_CODEX:cli,CLI_READY:ready},stdio:['ignore','pipe','pipe']});
   const exited = once(wrapper,'exit');
   const lines = createInterface({input:wrapper.stdout});
   try {
     const [line] = await once(lines,'line');
     assert.equal(JSON.parse(line.slice(targetPrefix.length)).status,'ready');
+    for (let i = 0; i < 200 && !existsSync(ready); i++) await delay(10);
+    assert.ok(existsSync(ready),'the writer must be running and ignoring TERM before the launcher dies');
     wrapper.kill('SIGKILL'); await exited;
     assert.equal((await ask(null,project,'new-run',1,'reserve')).status,'busy');
     const receipt = await ask('arch-b',project,'old-run',1,'stop');
