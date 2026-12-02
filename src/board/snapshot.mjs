@@ -2,7 +2,7 @@
 export function mergeBoard(previous, incoming, knownDetail) {
   const board = { ...incoming };
   if (!Object.hasOwn(incoming, 'tasks')) {
-    for (const key of ['tasks', 'graphs', 'stats', 'workspaces', 'hasGraphs', 'filteredTotal']) board[key] = previous[key];
+    for (const key of ['tasks', 'graphs', 'stats', 'workspaces', 'workspaceLocations', 'hasGraphs', 'filteredTotal']) board[key] = previous[key];
   }
   if (!Object.hasOwn(incoming, 'templates') && previous) {
     for (const key of ['templates', 'templatesVersion', 'templateError']) board[key] = previous[key];

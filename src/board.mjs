@@ -44,19 +44,26 @@ async function readBoard(args, signal) {
 }
 
 function filterTasks(value) {
-  if (value.query === criteria.query && value.filter === criteria.filter && value.workspace === criteria.workspace) return;
+  if (value.query === criteria.query && value.filter === criteria.filter &&
+      value.workspace === criteria.workspace && value.workspaceHost === criteria.workspaceHost) return;
   criteria = value;
+  listingKey = undefined;
   offset = 0;
   selected = undefined;
+  showSelected(false);
   restart();
 }
 
 function showSelected(loading) {
-  const task = details.get(selected) || (loading ? taskIndex.get(selected) : undefined);
+  // Graphs can link across workspaces. Wait for the scoped detail response before
+  // previewing a linked task outside the list, even if another view cached it.
+  const waitForScope = loading && criteria.workspaceHost !== undefined &&
+    (!listingKey || !board?.tasks.some(task => task.id === selected));
+  const task = waitForScope ? undefined : details.get(selected) || (loading ? taskIndex.get(selected) : undefined);
   detail.render({
     id:selected, task, group:groups.get(selected) || task?.graphTitle || task?.graphId,
     canOpenGraph:!!task?.graphId,
-    pending:!!selected && loading && !details.has(selected),
+    pending:!!selected && loading && (waitForScope || !details.has(selected)),
   });
 }
 

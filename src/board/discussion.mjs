@@ -1,6 +1,7 @@
 import { button, el, interrupted, patch, plainPreview, queueText, stateBadge, statusLabel, time, withKeys } from './ui.mjs';
-import { field, handoffEntry, hasText, interruption, sameText, section, taskOverviewEntry } from './content.mjs';
+import { field, handoffEntry, hasText, interruption, section, taskOverviewEntry } from './content.mjs';
 import { prose } from './markdown.mjs';
+import { acceptedDiscussionConclusion } from '../discussion.mjs';
 
 const speakers = { main:'反重力 · 主对话', subagent:'反重力 · 子代理', astra:'Astra Max' };
 const actorOf = message => Object.hasOwn(speakers, message.actor) ? message.actor : message.speaker === 'Astra Max' ? 'astra' : 'main';
@@ -10,11 +11,16 @@ const characters = text => [...text.replace(/\s/g, '')].length;
 
 export function getRounds(task) {
   const messages = task.discussion || [];
-  const last = messages.at(-1);
-  const final = task.status === 'done' && !task.discussionOffset && last && actorOf(last) === 'main' ? last : null;
-  const replies = final ? messages.slice(0, -1) : messages;
+  const final = Object.hasOwn(task, 'discussionConclusion') ? task.discussionConclusion : acceptedDiscussionConclusion(task);
+  const replies = final ? messages.filter((message, index) => {
+    if (final.messageKey) return message.messageKey !== final.messageKey;
+    // Old workers expose the acceptance event and transcript separately, without message keys.
+    const closing = !message.messageKey && !task.discussionOffset && index === messages.length - 1 &&
+      actorOf(message) === actorOf(final) && message.body === final.body;
+    return !closing;
+  }) : messages;
   const rounds = [];
-  const keys = withKeys(replies, message => [message.at, actorOf(message), message.body.slice(0, 80)]);
+  const keys = withKeys(replies, message => message.messageKey ?? [message.at, actorOf(message), message.body.slice(0, 80)]);
   for (const [key, message] of keys) {
     if (!rounds.length || actorOf(message) !== 'astra') rounds.push({ key, messages:[] });
     rounds.at(-1).messages.push([key, message]);
@@ -22,13 +28,18 @@ export function getRounds(task) {
   return { rounds, final, capped:task.discussionTruncated ?? messages.length >= 8, count:replies.length };
 }
 
-function messageBody(message, repeated = false) {
-  const actor = actorOf(message);
+function speakerCard(actor, at) {
   const article = el('article', null, `message speaker-${actor}`);
   article.dataset.scrollAnchor = '';
   const head = el('header', null, 'message-head');
-  head.append(speakerBadge(actor), time(message.at));
+  head.append(speakerBadge(actor));
+  if (at) head.append(time(at));
   article.append(head);
+  return article;
+}
+
+function messageBody(message, repeated = false) {
+  const article = speakerCard(actorOf(message), message.at);
   if (repeated) {
     const source = el('details', null, 'message-source');
     source.append(el('summary', '查看 Astra Max 原始发言'), prose(message.body));
@@ -38,21 +49,30 @@ function messageBody(message, repeated = false) {
 }
 
 function consensusEntry(task, final, showEmpty) {
-  const { status, result } = task;
-  if (!final && ![result?.summary, result?.disagreement, result?.evidence, result?.next].some(hasText)) {
-    return showEmpty ? [['no-consensus', status, () => el('p', '本轮结论将在回复后显示。', 'empty-note')]] : [];
-  }
-  return [['consensus', [status, final, result], ([state, closing, outcome]) => {
-    const root = section(state === 'done' ? '主对话最终定论' : '本轮结论', 'consensus');
-    if (closing) {
-      root.append(messageBody(closing));
-      if (!sameText(closing.body, outcome?.summary)) field(root, 'Astra Max 的结论', outcome?.summary);
-    } else if (hasText(outcome?.summary)) root.append(prose(outcome.summary));
-    field(root, '核心分歧', outcome?.disagreement);
-    field(root, '关键依据', outcome?.evidence);
-    field(root, '后续检验与行动', outcome?.next);
+  const entries = [];
+  if (final) entries.push(['consensus', final, closing => {
+    const actor = actorOf(closing);
+    const root = section(actor === 'main' ? '主对话最终定论' : speakers[actor] + ' 的结论', 'consensus');
+    root.append(messageBody(closing));
     return root;
-  }]];
+  }]);
+  const result = task.result;
+  if ([result?.summary, result?.disagreement, result?.evidence, result?.next].some(hasText)) {
+    entries.push([final ? 'discussion-outcome' : 'consensus', result, outcome => {
+      // Relay also records operational interruptions in result. Astra replies use the discussion schema.
+      const interruptedRun = outcome.outcome === 'blocked' && outcome.disagreement === undefined;
+      const root = section(interruptedRun ? '讨论中断记录' : 'Astra Max 的本轮意见', 'consensus');
+      const body = interruptedRun ? root : speakerCard('astra');
+      if (hasText(outcome.summary)) body.append(prose(outcome.summary));
+      field(body, '核心分歧', outcome.disagreement);
+      field(body, '关键依据', outcome.evidence);
+      field(body, '后续检验与行动', outcome.next);
+      if (body !== root) root.append(body);
+      return root;
+    }]);
+  }
+  return entries.length || !showEmpty ? entries :
+    [['no-consensus', task.status, () => el('p', '暂无讨论结论。', 'empty-note')]];
 }
 
 function progressEntry(task, count, capped) {
@@ -108,7 +128,7 @@ function roundEntry(round, preferences) {
 }
 
 function historyEntry(data, preferences, changeWindow) {
-  if (!data.rounds.length && !data.offset) return [];
+  if (!data.rounds.length && !data.offset && !data.capped) return [];
   const update = (root, value) => {
     const list = root.querySelector('.round-list');
     const actions = root.querySelector('.round-actions');

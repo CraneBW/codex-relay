@@ -53,6 +53,63 @@ test('persist round-trips tasks, notices and discussion messages across reopen',
   assert.deepEqual(detail.discussion.map(m => [m.speaker, m.body, m.actor]), [['反重力', 'why?', 'main']]);
 });
 
+test('completed discussion keeps its attributed conclusion outside each live and reopened history window', t => {
+  const f = fixture(t);
+  const store = f.open();
+  const result = { summary:'建议直接采用方案' };
+  const record = task({ kind:'discussion', mode:'read', status:'done', runKey:'second', cwd:f.dir, result });
+  const question = '样本是否充分？';
+  const veto = '否决该方案。需先补齐对照组。';
+  const messages = [
+    { key:'first/conclusion', actor:'main', speaker:'反重力', text:'上一轮的验收备注' },
+    { key:'second/question', actor:'main', speaker:'反重力', text:question },
+    { key:'second/reply', actor:'astra', speaker:'Astra Max', text:result.summary },
+    { key:'second/conclusion', actor:'main', speaker:'反重力', text:veto },
+  ];
+  for (const message of messages) store.persist(record, false, message);
+
+  function checkPages(db) {
+    for (const [offset, bodies] of [[0, [result.summary, veto]], [2, [messages[0].text, question]], [0, [result.summary, veto]]]) {
+      const page = { discussionLimit:2, discussionOffset:offset };
+      const selected = db.board({ selected:record.id, knownRevision:db.revision, ...page }).selected;
+      assert.deepEqual(selected.discussion.map(message => message.body), bodies);
+      assert.equal(selected.discussionTotal, messages.length);
+      assert.equal(selected.result.summary, result.summary);
+      const closing = selected.discussionConclusion;
+      assert.ok(closing, 'history windows must carry the completed round’s conclusion');
+      assert.deepEqual([closing.actor, closing.speaker, closing.body, closing.at], ['main', '反重力', veto, record.updated]);
+      assert.deepEqual(db.view(db.tasks.get(record.id), true, page).discussionConclusion, closing);
+    }
+  }
+
+  checkPages(store);
+  store.close();
+  checkPages(f.open());
+});
+
+test('discussion conclusion comes from the completed round and retains the actor on that event', t => {
+  const f = fixture(t);
+  const store = f.open();
+  const record = task({ kind:'discussion', mode:'read', status:'done', runKey:'current', cwd:f.dir,
+    result:{ summary:'本轮 Astra 的建议' } });
+  store.log(record, 'accepted', '上次已收口');
+  store.persist(record, false, { key:'previous/conclusion', actor:'main', speaker:'反重力', text:'上次已收口' });
+  store.log(record, 'host', '这次的复核问题');
+  store.persist(record, false, { key:'current/question', actor:'main', speaker:'反重力', text:'这次的复核问题' });
+  const selected = () => store.board({ selected:record.id, discussionLimit:1 }).selected;
+  assert.equal(selected().discussionConclusion, null);
+  assert.equal(selected().result.summary, record.result.summary);
+
+  store.log(record, 'accepted', '旧版数据中的最终验收备注');
+  store.persist(record);
+  const legacy = selected().discussionConclusion;
+  assert.deepEqual([legacy.actor, legacy.body], ['main', '旧版数据中的最终验收备注']);
+
+  store.persist(record, false, { key:'current/conclusion', actor:'subagent', speaker:'反重力', text:'子代理的意见' });
+  const closing = selected().discussionConclusion;
+  assert.deepEqual([closing.actor, closing.body], ['subagent', '子代理的意见']);
+});
+
 test('Store defaults to 10 concurrent tasks when CODEX_RELAY_MAX_CONCURRENT is unset', t => {
   const previous = process.env.CODEX_RELAY_MAX_CONCURRENT;
   delete process.env.CODEX_RELAY_MAX_CONCURRENT;

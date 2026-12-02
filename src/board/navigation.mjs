@@ -78,7 +78,8 @@ export function createNavigation({ onSelect, onCriteriaChange }) {
   function applyCriteria() {
     clearTimeout(searchTimer);
     scroll.scrollTop = 0;
-    onCriteriaChange({ query:search.value.trim(), filter, workspace:workspacePicker.value });
+    const [workspace = '', workspaceHost] = JSON.parse(workspacePicker.value || '[]');
+    onCriteriaChange({ query:search.value.trim(), filter, workspace, workspaceHost });
   }
   search.oninput = () => {
     clearTimeout(searchTimer);
@@ -113,16 +114,26 @@ export function createNavigation({ onSelect, onCriteriaChange }) {
     }
   }
 
-  function render({ tasks, total, filteredTotal = total, workspaces = [], offset, limit, selected, filtered }) {
+  function render({ tasks, total, filteredTotal = total, workspaces = [],
+    workspaceLocations = workspaces.map(cwd => ({ cwd })), offset, limit, selected, filtered }) {
     const selectedWorkspace = workspacePicker.value;
-    patch(workspacePicker, ['', ...workspaces].map(cwd => [cwd, cwd, value => {
-      const option = el('option', value || '全部工作区');
+    const choices = new Map([['', '全部工作区']]);
+    for (const { host, cwd } of workspaceLocations) {
+      const value = JSON.stringify(host === undefined ? [cwd] : [cwd, host]);
+      choices.set(value, host === undefined ? cwd : (host || '本机') + ':' + cwd);
+    }
+    // A running task can move from its requested SSH path to the remote physical path.
+    if (selectedWorkspace && !choices.has(selectedWorkspace)) {
+      choices.set(selectedWorkspace, workspacePicker.selectedOptions[0].textContent);
+    }
+    patch(workspacePicker, [...choices].map(([value, label]) => [value, label, name => {
+      const option = el('option', name);
       option.value = value;
-      option.title = value;
+      option.title = name;
       return option;
     }]));
-    workspacePicker.value = workspaces.includes(selectedWorkspace) ? selectedWorkspace : '';
-    workspacePicker.hidden = workspaces.length < 2;
+    workspacePicker.value = selectedWorkspace || '';
+    workspacePicker.hidden = workspaceLocations.length < 2 && !selectedWorkspace;
     const items = orderTasks(tasks);
     const grouped = { active:[], done:[], cancelled:[] };
     for (const task of items) {

@@ -7,12 +7,14 @@ import { inside, realWorkspacePath, worktreesPath } from './paths.mjs';
 import { removeWorktree } from './worktrees.mjs';
 import { templateSnapshot } from './templates.mjs';
 import { orderTasks } from './board-order.mjs';
+import { acceptedDiscussionConclusion } from './discussion.mjs';
 
 export const terminal = new Set(['done', 'cancelled']);
 export const active = new Set(['starting', 'running', 'stopping']);
 const choiceHash = label => createHash('sha256').update(label).digest('hex');
 const defaultDiscussionLimit = 8;
 const maxDiscussionLimit = 100;
+const discussionColumns = "message_key AS messageKey, speaker, body, at, CASE WHEN speaker='Astra Max' THEN 'astra' ELSE actor END AS actor";
 export const clip = (value, size = 2400) => String(value ?? '').slice(0, size);
 export const tail = (value, size = 2400) => String(value ?? '').slice(-size);
 export const now = () => new Date().toISOString();
@@ -39,6 +41,15 @@ const matchesStatus = (status, filter) => filter === 'all' ||
   (filter === 'active' && (active.has(status) || status === 'queued')) ||
   (filter === 'attention' && (blocked.has(status) || status === 'review')) ||
   (filter === 'done' && status === 'done');
+
+// Local worktrees belong to their dispatch project. SSH reports its physical cwd after connecting.
+const boardCwd = task => task.host ? task.executionCwd || task.cwd : task.cwd;
+function localWorkspace(path) {
+  if (path && process.platform === 'darwin') {
+    try { return realWorkspacePath(path); } catch { /* Retain the recorded path for removed projects. */ }
+  }
+  return path;
+}
 
 function searchText(task) {
   const { id, title, nodeLabel, graphTitle, graphId, model, effort, cwd, mode, status, template } = task;
@@ -101,7 +112,7 @@ function addTaskStats(stats, task) {
 }
 
 function topologyKey(task) {
-  return JSON.stringify([task.origin, task.cwd, task.host, task.title, task.nodeLabel, task.graphId, task.graphTitle,
+  return JSON.stringify([task.origin, task.cwd, task.host, boardCwd(task), task.title, task.nodeLabel, task.graphId, task.graphTitle,
     task.status, task.mode, task.worktree, holdsWriteLock(task), task.dependsOn, task.awaitingDelegate]);
 }
 
@@ -130,6 +141,7 @@ export class Store {
   #deleteNotices;
   #discussionCount;
   #discussionPage;
+  #discussionByKey;
 
   constructor(dir) {
     this.db = new DatabaseSync(join(dir, 'tasks.sqlite'));
@@ -190,9 +202,7 @@ export class Store {
         if (!Object.hasOwn(task, 'diff')) task.diff = diff;
         this.#coldDiffs.set(task.id, diff);
       }
-      if (process.platform === 'darwin' && !task.host) {
-        try { task.cwd = realWorkspacePath(task.cwd); } catch { /* The workspace may have been removed. */ }
-      }
+      if (!task.host) task.cwd = localWorkspace(task.cwd);
       task.commands ??= task.command ? [task.command] : [];
       if (task.commands.length) task.command = task.commands.at(-1);
       this.#rememberCommit(task);
@@ -281,6 +291,8 @@ export class Store {
     const invalidatedNotice = !!previous?.noticeId && (task.status !== previous.status || task.noticeId !== previous.noticeId);
     const resetHandoff = notice || !streaming && !actionableNotice(task) && (task.handoffState || task.handoffContinued);
     const keys = resetHandoff ? ['updated', 'noticeId', 'delivery', 'deliveryError', ...handoffFields] : ['updated'];
+    const cwd = previous || task.host ? task.cwd : localWorkspace(task.cwd);
+    if (cwd !== task.cwd) keys.push('cwd');
     const snapshot = keys.map(key => [key, Object.getOwnPropertyDescriptor(task, key)]);
     const cold = this.#coldDiffs.get(task.id);
     const split = streaming && typeof task.diff === 'string' && task.diff.length > 0;
@@ -289,6 +301,7 @@ export class Store {
       this.#sync(streaming ? 'NORMAL' : 'FULL');
       this.db.exec('BEGIN IMMEDIATE');
       inTransaction = true;
+      if (cwd !== task.cwd) task.cwd = cwd;
       task.updated = now();
       if (resetHandoff) clearHandoff(task);
       if (notice) {
@@ -701,8 +714,7 @@ export class Store {
     const discussionTotal = (this.#discussionCount ??= this.db.prepare(
       'SELECT COUNT(*) AS total FROM discussion_messages WHERE task_id=?')).get(task.id).total;
     const discussion = (this.#discussionPage ??= this.db.prepare(
-      `SELECT speaker,body,at,CASE WHEN speaker='Astra Max' THEN 'astra' ELSE actor END AS actor
-       FROM discussion_messages WHERE task_id=? ORDER BY rowid DESC LIMIT ? OFFSET ?`
+      `SELECT ${discussionColumns} FROM discussion_messages WHERE task_id=? ORDER BY rowid DESC LIMIT ? OFFSET ?`
     )).all(task.id, limit, offset).reverse();
     const page = { discussion, discussionTotal };
     if (pages) {
@@ -710,6 +722,16 @@ export class Store {
       pages.set(key, page);
     }
     return page;
+  }
+
+  #discussionConclusion(task) {
+    if (task.status !== 'done') return null;
+    // A reopened discussion keeps the previous run's conclusion in its transcript.
+    const row = task.runKey ? (this.#discussionByKey ??= this.db.prepare(
+      `SELECT ${discussionColumns} FROM discussion_messages WHERE task_id=? AND message_key=?`
+    )).get(task.id, task.runKey + '/conclusion') : this.#discussionPage.get(task.id, 1, 0);
+    if (row?.messageKey.endsWith('/conclusion') && row.body.trim()) return row;
+    return acceptedDiscussionConclusion(task);
   }
 
   #detail(task, summary, limit, discussionOffset, downstreams, pages) {
@@ -721,6 +743,7 @@ export class Store {
       ...(task.originalOrigin ? { originalOrigin: task.originalOrigin, adoptedAt: task.adoptedAt } : {}),
       result: task.result, command: task.command, commands: task.commands, events: task.events, noticeId: task.noticeId,
       discussion, discussionTotal, discussionOffset,
+      ...(task.kind === 'discussion' ? { discussionConclusion:this.#discussionConclusion(task) } : {}),
       discussionTruncated: discussionOffset + discussion.length < discussionTotal, handoff: task.handoff || null,
       deliveryError: task.deliveryError || '', turnId: task.turnId, turns: task.turns ?? null,
       startedAt: task.startedAt ?? null, finishedAt: task.finishedAt ?? null, durationMs: task.durationMs ?? null,
@@ -734,9 +757,11 @@ export class Store {
 
   #boardTopology() {
     if (this.#topology?.maxConcurrent === this.maxConcurrent) return this.#topology;
-    const snapshot = this.queueSnapshot(), workspaces = new Set(), downstreams = new Map(), groups = new Map();
+    const snapshot = this.queueSnapshot(), workspaces = new Set(), locations = new Map(), downstreams = new Map(), groups = new Map();
     for (const task of this.tasks.values()) {
       if (task.cwd) workspaces.add(task.cwd);
+      const host = task.host ?? null, cwd = boardCwd(task);
+      if (cwd) locations.set(JSON.stringify([host, cwd]), { host, cwd });
       for (const id of new Set(task.dependsOn)) {
         if (this.tasks.get(id)?.origin !== task.origin) continue;
         if (!downstreams.has(id)) downstreams.set(id, []);
@@ -749,7 +774,9 @@ export class Store {
       graph.graphTitle ||= task.graphTitle || null;
       graph.members.push(task);
     }
-    return this.#topology = { maxConcurrent:this.maxConcurrent, snapshot, workspaces:[...workspaces].sort(),
+    const workspaceLocations = [...locations.values()].sort((a, b) =>
+      (a.host ?? '').localeCompare(b.host ?? '') || a.cwd.localeCompare(b.cwd));
+    return this.#topology = { maxConcurrent:this.maxConcurrent, snapshot, workspaces:[...workspaces].sort(), workspaceLocations,
       downstreams, groups, graphsByTask:new Map() };
   }
 
@@ -804,7 +831,7 @@ export class Store {
   }
 
   board({ selected, limit = 40, offset = 0, discussionLimit = defaultDiscussionLimit, discussionOffset = 0,
-    filter = 'all', query = '', workspace, includeGraphs = true, summaryOnly = false, autoSelect = false,
+    filter = 'all', query = '', workspace, workspaceHost, includeGraphs = true, summaryOnly = false, autoSelect = false,
     knownRevision, templatesVersion, knownDiffKey, includeDiff = true } = {}) {
     const total = this.tasks.size;
     if (summaryOnly) return { total };
@@ -820,9 +847,18 @@ export class Store {
 
     const topology = this.#boardTopology();
     const { snapshot } = topology;
+    const scopedHost = workspaceHost !== undefined;
+    let localRoot;
+    const inWorkspace = task => {
+      if (scopedHost && (task.host ?? null) !== workspaceHost) return false;
+      if (!workspace) return true;
+      const root = task.host ? workspace : (localRoot ??= localWorkspace(workspace));
+      const cwd = scopedHost ? boardCwd(task) : task.cwd;
+      return !!cwd && inside(root, cwd);
+    };
     let task = this.tasks.get(selected);
     const detail = () => {
-      if (!task) return null;
+      if (!task || (scopedHost && !inWorkspace(task))) return null;
       const entry = this.#entry(task);
       let cached = entry.detail;
       if (cached?.snapshot !== snapshot || cached.limit !== discussionLimit || cached.offset !== discussionOffset) {
@@ -848,23 +884,20 @@ export class Store {
     // knownRevision describes the client's view for these same listing parameters.
     if (!autoSelect && knownRevision === this.revision) return { ...metadata, selected:detail() };
 
-    if (workspace && process.platform === 'darwin') {
-      try { workspace = realWorkspacePath(workspace); } catch { /* A removed workspace can still be filtered by path. */ }
-    }
     const words = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
     const global = this.#globalBoard();
-    const filtered = filter !== 'all' || !!workspace || words.length > 0;
+    const filtered = filter !== 'all' || !!workspace || scopedHost || words.length > 0;
     const ordered = this.#ordered ??= [...this.tasks.values()].sort(taskOrder);
     let matches = ordered, filteredStats = global.stats, timeline = global.timeline;
     if (filtered) {
       const cache = this.#boardState();
-      const key = JSON.stringify([filter, workspace, words]);
+      const key = JSON.stringify({ filter, workspace, workspaceHost, words });
       if (cache.list?.key !== key) {
         matches = [];
         filteredStats = taskStats();
         const filteredDays = new Map();
         for (const task of ordered) {
-          if (!matchesStatus(task.status, filter) || (workspace && (!task.cwd || !inside(workspace, task.cwd)))) continue;
+          if (!matchesStatus(task.status, filter) || !inWorkspace(task)) continue;
           if (words.length) {
             const entry = this.#entry(task);
             const text = entry.search ??= searchText(task);
@@ -882,7 +915,7 @@ export class Store {
       timeline:{ global:global.timeline, filtered:timeline } };
     const tasks = matches.slice(offset, offset + limit).map(t => this.#boardSummary(t, snapshot));
     if (autoSelect && selected == null && tasks.length) task = this.tasks.get(orderTasks(tasks)[0].id);
-    return { ...metadata, filteredTotal:matches.length, workspaces:topology.workspaces, hasGraphs:topology.groups.size > 0,
-      stats, tasks, graphs:includeGraphs ? this.graphs() : [], selected:detail() };
+    return { ...metadata, filteredTotal:matches.length, workspaces:topology.workspaces, workspaceLocations:topology.workspaceLocations,
+      hasGraphs:topology.groups.size > 0, stats, tasks, graphs:includeGraphs ? this.graphs() : [], selected:detail() };
   }
 }

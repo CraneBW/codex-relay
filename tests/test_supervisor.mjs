@@ -9,6 +9,8 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { WorkerClient } from '../src/worker-client.mjs';
 
 // Keep nested Unix socket paths short on macOS, where TMPDIR can already be long.
@@ -88,6 +90,60 @@ async function waitSocket(path, worker) {
 }
 
 const send = (socket, ...packets) => socket.write(packets.map(packet => JSON.stringify(packet) + '\n').join(''));
+
+test('board MCP scopes lists, counts and details to the execution host and its directory', async t => {
+  const f = fixture(t);
+  t.mock.method(f.supervisor, 'schedule', () => {});
+  async function archived(host, cwd, executionCwd) {
+    const task = await f.dispatch({ ...f.context(origin, ['/tmp']), mode:'read', host, cwd });
+    await f.control(task.id, 'cancel');
+    if (executionCwd) f.store.persist({ ...f.store.tasks.get(task.id), executionCwd });
+    return task.id;
+  }
+  const local = await archived(null, '/tmp');
+  const arch = await archived('arch', '/tmp');
+  const child = await archived('arch', '/requested', '/tmp/sub');
+  const lab = await archived('lab', '/tmp');
+  await archived('arch', '/tmp-sibling');
+  const dir = join(f.store.worktreesDir, '..'), socketDir = join(dir, 'ipc');
+  const worker = startWorker(t, dir, socketDir);
+  await waitSocket(join(socketDir, 'events.sock'), worker);
+  const client = new Client({ name:'board-test', version:'1' });
+  t.after(() => client.close());
+  await client.connect(new StdioClientTransport({ command:process.execPath,
+    args:[fileURLToPath(new URL('../src/server.mjs', import.meta.url))],
+    env:{ CODEX_RELAY_SOCKET_DIR:socketDir, CODEX_RELAY_DATA:dir } }));
+  async function board(args = {}) {
+    const reply = await client.callTool({ name:'relay_board_changes', arguments:args });
+    assert.ok(!reply.isError, reply.content[0]?.text);
+    return reply.structuredContent;
+  }
+  const all = await board();
+  const localCwd = realpathSync('/tmp');
+  if (process.platform === 'darwin') assert.equal(localCwd, '/private/tmp');
+  const pairs = all.workspaceLocations.map(({ host, cwd }) => [host, cwd]);
+  assert.deepEqual(new Set(pairs), new Set([
+    [null, localCwd], ['arch', '/tmp'], ['arch', '/tmp/sub'], ['arch', '/tmp-sibling'], ['lab', '/tmp'],
+  ]));
+  assert.ok(all.workspaces.includes('/requested'));
+  for (const [host, ids] of [[null, [local]], ['arch', [arch, child]], ['lab', [lab]]]) {
+    const args = { workspace:'/tmp', workspaceHost:host };
+    const scoped = await board({ ...args, autoSelect:true });
+    assert.deepEqual(new Set(scoped.tasks.map(task => task.id)), new Set(ids));
+    assert.equal(scoped.filteredTotal, ids.length);
+    assert.equal(scoped.stats.filtered.total, ids.length);
+    assert.equal(scoped.stats.global.total, 5);
+    assert.ok(ids.includes(scoped.selected.id));
+    assert.equal(scoped.selected.host, host);
+    const mismatch = host === null ? arch : local;
+    for (const hint of [{}, { knownRevision:scoped.revision }]) {
+      assert.equal((await board({ ...args, ...hint, selected:mismatch })).selected, null);
+    }
+  }
+  const legacy = await board({ workspace:'/tmp' });
+  assert.ok([local, arch, lab].every(id => legacy.tasks.some(task => task.id === id)));
+  assert.deepEqual((await board({ workspace:'/requested' })).tasks.map(task => task.id), [child]);
+});
 
 test('worker supports shared multiplexing, cancellation, legacy EOF and reconnect after restart', { timeout:8000 }, async t => {
   const { store } = fixture(t);

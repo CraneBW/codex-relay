@@ -37,7 +37,7 @@ const discussionWindow = {
   discussionLimit: z.number().int().min(1).max(100).optional()
     .describe('任务详情的发言条数，默认 8，最多 100；每页按发言先后顺序返回。'),
   discussionOffset: z.number().int().nonnegative().optional()
-    .describe('任务详情从最新发言向前跳过的条数，默认 0，返回最近一页。discussionTruncated 表示本页前还有更早发言。'),
+    .describe('从最新发言向前跳过的条数，默认 0。discussionTruncated 表示本页前还有更早发言。discussionConclusion 单独返回已结束讨论的结论及作者，各页相同。'),
 };
 const appOnly = { ui: { visibility: ['app'] } };
 const modelOnly = { ui: { visibility: ['model'] } };
@@ -134,6 +134,8 @@ server.registerTool('relay_board_changes', { description: '面板读取或等待
     filter: z.enum(['all', 'active', 'attention', 'done']).optional().describe('任务列表的状态筛选，默认 all。'),
     query: z.string().max(4096).optional().describe('忽略大小写，所有空白分隔的关键词均须匹配。'),
     workspace: z.string().max(4096).optional().describe('按工作目录筛选，包含该目录及子目录。'),
+    workspaceHost: z.string().trim().min(1).max(140).nullable().optional()
+      .describe('按执行机筛选，null 表示本机，SSH 别名表示目标机。省略时 workspace 按所有主机的派单目录筛选。'),
     includeGraphs: z.boolean().optional().describe('默认返回完整依赖图。为 false 时 graphs 为空数组，hasGraphs 仍表示是否有任务群。'),
     includeDiff: z.boolean().optional().describe('默认返回选中任务的 Diff。为 false 时优先返回变更文件摘要。'),
     ...discussionWindow },

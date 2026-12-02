@@ -888,8 +888,15 @@ def check_discussion_history(m):
     page = m.call('relay_board_changes', {'selected':task, 'discussionLimit':4, 'discussionOffset':4})['selected']
     assert page['discussion'] == complete['discussion'][2:6] and page['discussionTruncated'] is True
     m.review(task)
-    m.control(task, 'accept', '核对五轮讨论后定论')
-    print('PASS exact eight messages, recent ten-message window, earlier pages and board expansion')
+    veto = '主对话否决 Astra 本轮建议，先补齐对照组。'
+    m.control(task, 'accept', veto)
+    for offset in (0, 8, 0):
+        page = m.call('relay_board_changes', {'selected':task, 'discussionLimit':2, 'discussionOffset':offset})['selected']
+        closing = page['discussionConclusion']
+        assert (closing['actor'], closing['body']) == ('main', veto)
+        assert page['result']['summary'] == recent['result']['summary'] != veto
+        assert any(message['body'] == veto for message in page['discussion']) == (offset == 0)
+    print('PASS discussion paging before and after acceptance preserves the main verdict and Astra result')
 
 
 def delivery_attempts(task):

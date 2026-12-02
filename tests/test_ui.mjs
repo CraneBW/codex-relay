@@ -8,6 +8,7 @@ import {
 import { diagnosticEntries, goalEntry, overviewEntries, recordEntries } from '../src/board/content.mjs';
 import { App, applyDocumentTheme, applyHostStyleVariables } from '../src/board/client.mjs';
 import { createDetail } from '../src/board/detail.mjs';
+import { createNavigation } from '../src/board/navigation.mjs';
 import { diffEntries, diffFiles, hasDiff } from '../src/board/diff.mjs';
 import { mergeBoard } from '../src/board/snapshot.mjs';
 import { discussionEntries, getRounds } from '../src/board/discussion.mjs';
@@ -193,6 +194,37 @@ function mockDom(t, ids) {
   return { elements, node: tag => new Node(tag), copied: () => clipboard };
 }
 
+test('workspace picker sends the host with the path and supports older path-only listings', t => {
+  const groups = ['active', 'done', 'cancelled'].flatMap(id => ['group', 'list', 'count'].map(part => id + '-' + part));
+  const { elements } = mockDom(t, ['app', 'workspace', 'list-scroll', 'filters', 'search', 'workspace-filter',
+    'mobile-nav', 'splitter', 'count', 'list-empty', 'pager', 'prev', 'next', 'page', ...groups]);
+  globalThis.matchMedia = () => ({ matches:false });
+  globalThis.ResizeObserver = class { observe() {} };
+  t.after(() => { delete globalThis.matchMedia; delete globalThis.ResizeObserver; });
+  const picker = elements.get('workspace-filter');
+  Object.defineProperty(picker, 'selectedOptions', { get:() => picker.children.filter(o => o.value === picker.value) });
+  elements.get('search').value = '';
+  let criteria;
+  const nav = createNavigation({ onCriteriaChange:value => { criteria = value; } });
+  const listing = { tasks:[], total:4, limit:30, offset:0, workspaces:['/tmp', '/private/tmp'] };
+  const locations = [{ host:null, cwd:'/private/tmp' }, { host:'arch', cwd:'/tmp' }, { host:'lab', cwd:'/tmp' }];
+  nav.render({ ...listing, workspaceLocations:locations });
+  assert.equal(picker.hidden, false);
+  const choose = label => {
+    picker.value = picker.children.find(o => o.textContent === label).value;
+    picker.onchange();
+    return [criteria.workspaceHost, criteria.workspace];
+  };
+  assert.deepEqual(choose('本机:/private/tmp'), [null, '/private/tmp']);
+  assert.deepEqual(choose('arch:/tmp'), ['arch', '/tmp']);
+  assert.deepEqual(choose('lab:/tmp'), ['lab', '/tmp']);
+  nav.render({ ...listing, workspaceLocations:locations.slice(0, 2) });
+  assert.equal(picker.selectedOptions[0].textContent, 'lab:/tmp');
+  assert.deepEqual(choose('全部工作区'), [undefined, '']);
+  nav.render(listing);
+  assert.deepEqual(choose('/tmp'), [undefined, '/tmp']);
+});
+
 test('MCP Apps client authenticates the parent and handles initialization, calls, notifications and cancellation', async t => {
   mockDom(t, []);
   const sent = [], listeners = new Set();
@@ -327,7 +359,7 @@ const renderEntry = ([, data, render]) => render(data);
 
 test('partial board results keep the acknowledged listing and diff while replacing stale template errors', () => {
   const oldTask = { id:'one', diffKey:'key', diff:'-before\n+after' };
-  const base = { tasks:[{ id:'one' }], graphs:[], stats:{}, workspaces:[], hasGraphs:false, filteredTotal:1,
+  const base = { tasks:[{ id:'one' }], graphs:[], stats:{}, workspaces:[], workspaceLocations:[{ host:'arch', cwd:'/tmp' }], hasGraphs:false, filteredTotal:1,
     templates:[], templatesVersion:'old', templateError:'bad configuration', selected:oldTask };
   const incoming = { revision:'same', templates:[{ id:'new' }], templatesVersion:'new',
     selected:{ id:'one', current:'running', diffKey:'key', diffUnchanged:true } };
@@ -335,6 +367,7 @@ test('partial board results keep the acknowledged listing and diff while replaci
   assert.equal(merged.tasks, base.tasks);
   assert.equal(merged.graphs, base.graphs);
   assert.equal(merged.stats, base.stats);
+  assert.equal(merged.workspaceLocations, base.workspaceLocations);
   assert.equal(merged.selected.diff, oldTask.diff);
   assert.equal(merged.selected.current, 'running');
   assert.equal(Object.hasOwn(merged.selected, 'diffUnchanged'), false);
@@ -359,11 +392,11 @@ test('deferred Diff only reuses a complete body for the same task and Diff key',
   assert.equal(mergeBoard(null, { ...incoming, selected:full }).selected, full);
 });
 
-function mockDetail(t, onNeedDiff) {
+function mockDetail(t, onNeedDiff, onDiscussionWindow) {
   const { elements } = mockDom(t, ['detail-scroll', 'detail-content', 'tabs', 'new-activity',
     'task-head', 'task-title', 'task-badges', 'task-meta']);
   return {
-    detail:createDetail({ onNeedDiff }),
+    detail:createDetail({ onNeedDiff, onDiscussionWindow }),
     panel:elements.get('detail-content'),
     scroll:elements.get('detail-scroll'),
     switchTab:id => elements.get('tabs').children.find(control => control.dataset.tab === id).onclick(),
@@ -861,7 +894,7 @@ test('discussion groups consecutive replies, handles partial pages and caps only
   const follow = { actor: 'subagent', at: '3', body: '追问' };
   const closing = { speaker: '反重力', at: '4', body: '定论' };
   const discussion = [reply, first, reply, reply, follow, reply, reply, closing];
-  const latest = getRounds({ status: 'done', discussion, discussionTruncated: false });
+  const latest = getRounds({ status: 'done', discussion, discussionConclusion: closing, discussionTruncated: false });
   assert.equal(latest.final, closing);
   assert.equal(latest.capped, false);
   assert.equal(latest.count, 7);
@@ -937,4 +970,68 @@ test('Markdown keeps CJK emphasis and escaped code, isolates math and leaves lit
   assert.match(parseMarkdown('~~~invalid@tag\n<>& $ENV$\n~~~', literal), /<code>&lt;&gt;&amp; \$ENV\$<\/code>/);
   assert.equal(parseMarkdown('![a < b](https://example.test/x)', literal), '<p>a &lt; b</p>\n');
   assert.deepEqual(literal, []);
+});
+
+test('discussion and consensus tabs keep the main veto and the opposing Astra recommendation when paging', t => {
+  const { detail, panel, switchTab } = mockDetail(t, undefined, (selected, latest) => {
+    assert.equal(selected.id, task.id);
+    renderWindow(latest);
+  });
+  const closing = { actor:'main', speaker:'反重力', body:'否决该方案。需先补齐对照组。', at:'2026-01-01T04:00:00Z' };
+  const proposal = { actor:'astra', speaker:'Astra Max', body:'建议直接采用方案', at:'2026-01-01T03:00:00Z' };
+  const earlier = { actor:'main', speaker:'反重力', body:'样本是否充分？', at:'2026-01-01T02:00:00Z' };
+  const task = { id:'veto', kind:'discussion', title:'评估方案', status:'done',
+    discussionConclusion:closing, discussionTotal:3, result:{ summary:proposal.body } };
+  function renderWindow(latest) {
+    detail.render({ id:task.id, task:{ ...task, discussion:latest ? [proposal, closing] : [earlier],
+      discussionOffset:latest ? 0 : 2, discussionTruncated:latest } });
+  }
+  function checkVerdict() {
+    const sections = panel.querySelectorAll('.consensus');
+    const mainSection = sections.find(section => section.querySelector('.speaker-main'));
+    assert.ok(mainSection, 'the main verdict must appear on each page');
+    assert.equal(mainSection.querySelector('h3').textContent, '主对话最终定论');
+    assert.ok(!mainSection.textContent.includes(proposal.body));
+    const main = mainSection.querySelector('.speaker-main');
+    assert.equal(main.querySelector('.model-badge').textContent, '反重力 · 主对话');
+    assert.equal(main.querySelector('.prose').textContent, closing.body);
+    const astraSection = sections.find(section => section.querySelector('.speaker-astra'));
+    assert.ok(astraSection, 'the dissenting recommendation must retain its own author');
+    assert.match(astraSection.querySelector('h3').textContent, /Astra Max/);
+    const astra = astraSection.querySelector('.speaker-astra');
+    assert.equal(astra.querySelector('.prose').textContent, proposal.body);
+  }
+
+  renderWindow(true);
+  checkVerdict();
+  panel.querySelector('.earlier-messages').onclick();
+  assert.match(panel.querySelector('.discussion-history').textContent, /样本是否充分/);
+  checkVerdict();
+  switchTab('consensus');
+  checkVerdict();
+  switchTab('discussion');
+  panel.querySelector('.latest-messages').onclick();
+  checkVerdict();
+  switchTab('consensus');
+  checkVerdict();
+});
+
+test('discussion without a main conclusion attributes the result to Astra and leaves a main question in history', t => {
+  const { detail, panel, switchTab } = mockDetail(t);
+  const question = { actor:'main', speaker:'反重力', body:'还有什么其他解释？', at:'2026-01-01T02:00:00Z' };
+  const task = { id:'astra-only', kind:'discussion', title:'评估方案', status:'done', discussion:[question],
+    discussionConclusion:null, discussionTruncated:false, result:{ summary:'有样本偏差的可能' } };
+  detail.render({ id:task.id, task });
+  const history = panel.querySelector('.discussion-history');
+  assert.ok(history, 'an ordinary question belongs in the discussion history');
+  assert.equal(history.querySelector('.speaker-main').querySelector('.prose').textContent, question.body);
+  for (const tab of ['discussion', 'consensus']) {
+    switchTab(tab);
+    const consensus = panel.querySelector('.consensus');
+    assert.doesNotMatch(consensus.textContent, /主对话最终定论/);
+    assert.ok(!consensus.querySelector('.speaker-main'));
+    const astra = consensus.querySelector('.speaker-astra');
+    assert.match(astra.textContent, /Astra Max/);
+    assert.equal(astra.querySelector('.prose').textContent, task.result.summary);
+  }
 });
