@@ -608,6 +608,7 @@ export class Supervisor {
     const retry = this.targetReleaseRetries.get(t.id);
     if (retry?.epoch === epoch && retry.after > Date.now()) { this.wakeTargetQueue(); return; }
     const release = (async () => {
+      let released = false;
       try {
         await stopTarget(t, 'release');
         this.targetReleaseRetries.delete(t.id);
@@ -616,6 +617,7 @@ export class Supervisor {
           const cleared = { ...latest };
           delete cleared.targetReleasePending;
           this.store.persist(cleared);
+          released = true;
         }
       } catch {
         const interval = Math.min(300000, (retry?.epoch === epoch ? retry.interval * 2 : 5000));
@@ -626,6 +628,7 @@ export class Supervisor {
         const latest = this.store.tasks.get(t.id);
         if (latest?.targetReleasePending && latest.targetEpoch !== epoch) this.wakeTargetQueue();
       }
+      if (released) this.schedule();
     })();
     this.targetReleases.set(t.id, release);
     return release;

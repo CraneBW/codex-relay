@@ -116,3 +116,36 @@ test('a delayed release reply from the first epoch also drains the reopened task
     await sup.stop();
   }
 });
+
+test('only overlapping shared writers wait for the sender’s target-release receipt', async t => {
+  const {tmp, project, sub, peer} = fixture(t);
+  const {Store} = await import('../src/store.mjs');
+  const {Supervisor} = await import('../src/supervisor.mjs');
+  const store = new Store(tmp);
+  const sup = new Supervisor(store), started = [];
+  t.mock.method(sup, 'execute', task => { started.push(task.id); });
+  const make = (id, cwd, extra = {}) => ({ id, cwd, host:'fixture', origin:'test', requestKey:id, title:id,
+    status:'queued', mode:'write', created:new Date().toISOString(), events:[], ...extra });
+  const owner = make('owner', project, {status:'done', lease:false, targetEpoch:1, targetReleasePending:true});
+  const first = make('first', project), nested = make('nested', sub);
+  const unrelated = [make('sibling', peer), make('reader', project, {mode:'read'}), make('different-host', project, {host:'other'})];
+  try {
+    await reserveTarget(project, owner.id, 1);
+    for (const row of [owner, first, nested, ...unrelated]) store.persist(row);
+    const ssh = process.env.CODEX_RELAY_SSH;
+    writeFileSync(ssh, '#!/bin/sh\nexit 1\n');
+    await sup.releaseTarget(owner);
+    sup.schedule();
+    assert.deepEqual(started, unrelated.map(task => task.id));
+    assert.equal(store.tasks.get(owner.id).targetReleasePending, true);
+    assert.equal(store.view(store.tasks.get(nested.id)).waitInfo.blockers[0].id, owner.id);
+
+    writeFileSync(ssh, '#!/bin/sh\nfor command; do :; done\nexec /bin/sh -c "$command"\n');
+    sup.targetReleaseRetries.get(owner.id).after = 0;
+    await sup.releaseTarget(owner);
+    assert.deepEqual(started, [...unrelated.map(task => task.id), first.id]);
+    assert.equal(store.tasks.get(owner.id).targetReleasePending, undefined);
+    assert.equal(store.tasks.get(nested.id).status, 'queued');
+    assert.equal(store.view(store.tasks.get(nested.id)).waitInfo.blockers[0].id, first.id);
+  } finally { await sup.stop(); store.close(); }
+});

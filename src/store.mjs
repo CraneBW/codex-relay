@@ -39,6 +39,9 @@ export function retentionDays(value = process.env.CODEX_RELAY_RETENTION_DAYS) {
 }
 const reference = task => ({ id: task.id, label: taskLabel(task), status: task.status });
 const holdsWriteLock = task => task.mode === 'write' && !task.worktree && !!task.lease;
+// The sender lease completes before its asynchronous target release is acknowledged.
+const reservesWritePath = task => holdsWriteLock(task) ||
+  (task.mode === 'write' && !task.worktree && !!task.targetReleasePending);
 const blocked = new Set(['blocked', 'waiting_user', 'host']);
 const matchesStatus = (status, filter) => filter === 'all' ||
   (filter === 'active' && (active.has(status) || status === 'queued')) ||
@@ -116,7 +119,7 @@ function addTaskStats(stats, task) {
 
 function topologyKey(task) {
   return JSON.stringify([task.origin, task.cwd, task.host, boardCwd(task), task.title, task.nodeLabel, task.graphId, task.graphTitle,
-    task.status, task.mode, task.worktree, holdsWriteLock(task), task.dependsOn, task.awaitingDelegate]);
+    task.status, task.mode, task.worktree, holdsWriteLock(task), reservesWritePath(task), task.dependsOn, task.awaitingDelegate]);
 }
 
 function statsKey(task) {
@@ -645,7 +648,7 @@ export class Store {
   }
 
   writeOwners() {
-    return [...this.tasks.values()].filter(holdsWriteLock);
+    return [...this.tasks.values()].filter(reservesWritePath);
   }
 
   writeBlockers(task, owners) {
@@ -657,7 +660,7 @@ export class Store {
   queueSnapshot() {
     const owners = [], running = [];
     for (const task of this.tasks.values()) {
-      if (holdsWriteLock(task)) owners.push(task);
+      if (reservesWritePath(task)) owners.push(task);
       if (active.has(task.status)) running.push(task);
     }
     const concurrency = running.length >= this.maxConcurrent ? { kind: 'concurrency', blockers: running.map(reference) } : null;
