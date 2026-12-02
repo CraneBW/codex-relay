@@ -360,10 +360,12 @@ export class Store {
     if (noticeState) this.db.prepare(`UPDATE notices SET delivered=coalesce(?,delivered),
       attempts=coalesce(?,attempts),retry_at=? WHERE id=?`)
       .run(noticeState.delivered ?? null, noticeState.attempts ?? null, noticeState.retryAt, task.noticeId);
-    if (message) this.db.prepare(`INSERT INTO discussion_messages(task_id,message_key,speaker,body,at,actor) VALUES(?,?,?,?,?,?)
-      ON CONFLICT(task_id,message_key) DO UPDATE SET body=excluded.body WHERE ?`)
-      .run(task.id, message.key, message.speaker, clip(message.text, 16000), task.updated,
-        message.actor ?? (message.speaker === 'Astra Max' ? 'astra' : 'main'), Number(!!message.amend));
+    for (const entry of Array.isArray(message) ? message : message ? [message] : []) {
+      this.db.prepare(`INSERT INTO discussion_messages(task_id,message_key,speaker,body,at,actor) VALUES(?,?,?,?,?,?)
+        ON CONFLICT(task_id,message_key) DO UPDATE SET body=excluded.body WHERE ?`)
+        .run(task.id, entry.key, entry.speaker, clip(entry.text, 16000), task.updated,
+          entry.actor ?? (entry.speaker === 'Astra Max' ? 'astra' : 'main'), Number(!!entry.amend));
+    }
     if (split && task.diff !== cold) {
       const diff = task.diff.isWellFormed() && !task.diff.includes('\0') ? task.diff : Buffer.from(task.diff, 'utf16le');
       (this.#upsertDiff ??= this.db.prepare(`INSERT INTO task_diffs VALUES(?,?,?)

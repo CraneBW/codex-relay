@@ -1109,8 +1109,7 @@ export class Supervisor {
       // Commit the handoff before the new RPC. Crash recovery will now search for the new marker.
       const plan = t.resumePlan;
       const reply = discussionReply(t, t.savedOutcome);
-      if (reply) this.store.persist(t, false, reply);
-      message = plan.question ?? null;
+      message = [reply, plan.question].filter(Boolean);
       t.runKey = plan.runKey; t.prompt = plan.prompt; t.turnId = null; t.turnIntent = 'followup';
       t.recovering = false; t.status = 'queued'; t.current = '等待执行追加指令';
       delete t.resumePlan;
