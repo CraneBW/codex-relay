@@ -191,16 +191,37 @@ export class Supervisor {
     const initialDelegate = discussion ? a.delegate ?? null : null;
     const initialDelegateOrigin = discussion ? a.delegateOrigin ?? null : null;
     if (initialDelegate && initialDelegateOrigin) throw Error('delegate 与 delegateOrigin 只能传一个。');
-    const ownByRequest = () => new Map([...this.store.tasks.values()].filter(t => t.origin === origin).map(t => [t.requestKey, t]));
-    let ownTasks = ownByRequest();
-    if (initialDelegateOrigin && !ownTasks.has(a.requestKey)) {
+    const requestMaps = () => {
+      const owned = new Map(), dispatched = new Map();
+      for (const task of this.store.tasks.values()) {
+        if (task.origin === origin) owned.set(task.requestKey, task);
+        if ((task.originalOrigin ?? task.origin) !== origin) continue;
+        const key = task.originalRequestKey ?? task.requestKey;
+        // Older databases can already contain duplicate dispatches. Preserve the earliest receipt.
+        if (!dispatched.has(key)) dispatched.set(key, task);
+      }
+      return { owned, dispatched };
+    };
+    let requests = requestMaps();
+    if (initialDelegateOrigin && !requests.owned.has(a.requestKey) && !requests.dispatched.has(a.requestKey)) {
       await requireDirectChild(origin, initialDelegateOrigin);
       if (this.closing) throw Error('反重力正在关闭，进度已保存。');
-      ownTasks = ownByRequest();
+      requests = requestMaps();
     }
-    const known = ownTasks.get(a.requestKey), id = known?.id || randomUUID();
+    const known = requests.dispatched.get(a.requestKey) ?? requests.owned.get(a.requestKey);
+    const id = known?.id || randomUUID();
+    const transferred = !!known && known.origin !== origin;
     const graphId = a.graphId ?? null, graphTitle = a.graphTitle ?? null, nodeLabel = a.nodeLabel ?? null;
-    const dependsOn = this.resolveDependencies(a.dependsOn || [], ownTasks, origin, id, a.requestKey);
+    const parentIds = new Set(known?.dependsOn ?? []);
+    const dependencyKeys = a.dependsOn || [];
+    const recordedKeys = new Map(known?.dependencyKeys ?? []);
+    // A previously admitted parent can move independently. A retry still refers to the
+    // same initial edges, including request-key aliases used in the dispatching chat.
+    const retryParents = known && [...new Set(dependencyKeys.map(key => parentIds.has(key) ? key :
+      recordedKeys.get(key) ?? requests.dispatched.get(key)?.id ?? requests.owned.get(key)?.id))];
+    const originalEdges = retryParents && retryParents.length === parentIds.size && retryParents.every(id => parentIds.has(id));
+    if (transferred && !originalEdges) throw Error('这个 requestKey 的前置依赖不同。变更任务参数需要新的 requestKey。');
+    const dependsOn = originalEdges ? retryParents : this.resolveDependencies(dependencyKeys, requests.owned, origin, id, a.requestKey);
     if (known) {
       if (!!known.worktree !== worktree) throw Error('这个 requestKey 的首次 worktree 设置不同。变更设置需要新的 requestKey。');
       const originalParents = known.dependsOn || [];
@@ -214,16 +235,18 @@ export class Supervisor {
         throw Error('这个 requestKey 的首次超时配置不同。变更派单超时需要新的 requestKey。');
       if ((known.initialNotifyGroup ?? null) !== notifyGroup)
         throw Error('这个 requestKey 的首次回传组不同。变更派单需要新的 requestKey。');
-      if ((known.template ?? null) !== template ||
+      if ((known.kind ?? 'execution') !== kind || (known.template ?? null) !== template ||
           (templated && (known.title !== title || known.initialDifficulty !== difficulty)) ||
           (known.host ?? null) !== host || known.cwd !== cwd || known.goal !== goal || known.mode !== mode || (known.initialModel ?? known.model) !== model ||
           (known.initialEffort ?? known.effort) !== effort || (known.graphId ?? null) !== graphId ||
           (known.graphTitle ?? null) !== graphTitle || (known.nodeLabel ?? null) !== nodeLabel ||
           originalParents.length !== dependsOn.length || dependsOn.some(parent => !originalParents.includes(parent)))
         throw Error('这个 requestKey 已用于另一个任务。变更任务参数需要新的 requestKey。');
-      return this.store.view(known);
+      return transferred ? { id, requestKey:a.requestKey, transferred:true } : this.store.view(known);
     }
+    const dependencyAliases = dependencyKeys.filter(key => !this.store.tasks.has(key));
     const t = { id, origin, host, cwd, title, goal, requestKey: a.requestKey, graphId, graphTitle, nodeLabel, dependsOn,
+      ...(dependencyAliases.length ? { dependencyKeys:[...new Set(dependencyAliases)].map(key => [key, requests.owned.get(key).id]) } : {}),
       ...(host && Array.isArray(a.roots) ? { originRoots:a.roots.filter(root => typeof root === 'string' && isAbsolute(root)) } : {}),
       ...(templated ? { template, acceptanceCriteria: a.acceptanceCriteria, initialDifficulty: difficulty } : {}),
       ...(notifyGroup ? { notifyGroup, initialNotifyGroup: notifyGroup } : {}),
@@ -319,7 +342,10 @@ export class Supervisor {
       const path = task.repoRoot || task.cwd;
       return !!path && inMountedWorkspace(path);
     };
-    if (conversation) return this.adoptConversation(caller, normalizeSourceTitle(a.sourceTitle), inWorkspace, inMountedWorkspace);
+    if (conversation) {
+      const workspace = JSON.stringify([...new Set(callerRoots)].sort());
+      return this.adoptConversation(caller, normalizeSourceTitle(a.sourceTitle), workspace, inWorkspace, inMountedWorkspace);
+    }
     if (!a.id) {
       const sessions = [];
       for (const [origin, originTasks] of this.adoptionSources(caller)) {
@@ -381,20 +407,29 @@ export class Supervisor {
     return sources;
   }
 
-  conversationAdoptionResult(caller, binding, adoptedCount) {
-    const tasks = binding.taskIds.map(id => this.store.tasks.get(id)).filter(task => task?.origin === caller);
-    const history = binding.historyIds.map(id => this.store.tasks.get(id))
-      .filter(task => task?.origin === binding.source && terminal.has(task.status));
+  conversationAdoptionResult(caller, binding, adoptedCount, visible) {
+    const tasks = binding.taskIds.map(id => this.store.tasks.get(id)).filter(task => task?.origin === caller && visible(task, binding));
+    const history = binding.historyIds.map(id => this.store.tasks.get(id)).filter(task => task &&
+      task.origin === (binding.historyOwners?.[task.id] ?? binding.source) && terminal.has(task.status) && visible(task, binding));
     return { adoptedCount, fromOrigin:binding.source, sourceTitle:binding.title, tasks:tasks.map(adoptionTask),
       history:history.map(adoptionTask), historyCount:history.length };
   }
 
-  async adoptConversation(caller, selectedTitle, inWorkspace, inMountedWorkspace) {
+  async adoptConversation(caller, selectedTitle, workspace, inWorkspace, inMountedWorkspace) {
+    const visible = (task, binding) => {
+      if (!task.host) return inWorkspace(task);
+      if (task.originRoots?.length) return task.originRoots.some(inMountedWorkspace);
+      if (binding.workspace) return binding.workspace === workspace;
+      return binding.taskIds.concat(binding.historyIds).some(id => {
+        const member = this.store.tasks.get(id);
+        return member && inWorkspace(member);
+      });
+    };
     const existing = () => {
       const binding = this.store.conversationAdoption(caller);
       if (!binding) return null;
       if (selectedTitle && selectedTitle !== binding.title) throw Error('本对话已接管另一条原会话。');
-      return this.conversationAdoptionResult(caller, binding, 0);
+      return this.conversationAdoptionResult(caller, binding, 0, visible);
     };
     const repeated = existing();
     if (repeated) return repeated;
@@ -408,11 +443,11 @@ export class Supervisor {
     const takenWhileReading = existing();
     if (takenWhileReading) return takenWhileReading;
     const sources = [];
-    let movedDuringLookup = false;
-    for (const [origin, initial] of initialSources) {
-      const latestTasks = initial.map(task => this.store.tasks.get(task.id)).filter(Boolean);
-      const tasks = latestTasks.filter(task => task.origin === origin);
-      if (tasks.length !== latestTasks.length) movedDuringLookup = true;
+    const movedDuringLookup = [...initialSources].some(([origin, tasks]) =>
+      tasks.some(task => this.store.tasks.get(task.id)?.origin !== origin));
+    // The data directory has one writer. From here through the commit there is no await.
+    // Include dispatches that completed while the host was resolving older SSH workspaces.
+    for (const [origin, tasks] of this.adoptionSources(caller)) {
       const localMatch = tasks.some(inWorkspace);
       const roots = legacyRoots.get(origin) ?? [];
       const access = task => {
@@ -444,18 +479,37 @@ export class Supervisor {
     }
     const pendingSources = sources.filter(source => source.pending.length > 0);
     const candidates = pendingSources.length ? pendingSources : sources;
-    const chosen = selectedTitle ? sources.find(source => source.sourceTitle === selectedTitle) :
+    const offered = selectedTitle && this.store.offeredSource(caller, workspace, selectedTitle);
+    const chosen = selectedTitle ? sources.find(source => source.origin === offered) :
       !movedDuringLookup && candidates.length === 1 && !candidates[0].requiresSelection ? candidates[0] : null;
     if (!chosen) return { adoptedCount:0, tasks:[], history:[], historyCount:0,
-      candidates:candidates.map(({ origin, sourceTitle, latestTitle, lastDispatchedAt, pending, outsideCount }) =>
-        ({ origin, sourceTitle, latestTitle, lastDispatchedAt, pendingCount:pending.length, outsideCount,
-          taskTitles:pending.slice(0, 3).map(task => task.title) })) };
+      candidates:candidates.map(source => ({
+        origin:source.origin, sourceTitle:this.store.offerAdoption(caller, workspace, source), latestTitle:source.latestTitle,
+        lastDispatchedAt:source.lastDispatchedAt, pendingCount:source.pending.length, outsideCount:source.outsideCount,
+        taskTitles:source.pending.slice(0, 3).map(task => task.title),
+      })) };
     if (chosen.outsideCount) throw Error('原会话有未结束的任务在当前工作区之外。请挂载涉及的原工作区后重试。');
-    const binding = { source:chosen.origin, title:chosen.sourceTitle,
-      taskIds:chosen.pending.map(task => task.id), historyIds:chosen.history.map(task => task.id) };
+    const history = new Map(chosen.history.map(task => [task.id, task.origin]));
+    // Older bindings stored only direct history. Walk the chain and validate the actual
+    // owner of every terminal task rather than exposing all tasks from an ancestor.
+    const visited = new Set();
+    for (let source = chosen.origin; !visited.has(source);) {
+      visited.add(source);
+      const previous = this.store.conversationAdoption(source);
+      if (!previous) break;
+      for (const id of previous.historyIds) {
+        const task = this.store.tasks.get(id);
+        if (task && terminal.has(task.status) && task.origin === (previous.historyOwners[id] ?? previous.source) &&
+            visible(task, previous)) history.set(id, task.origin);
+      }
+      if (previous.workspace) break; // Newer bindings contain the complete authorized snapshot.
+      source = previous.source;
+    }
+    const binding = { source:chosen.origin, title:selectedTitle || chosen.sourceTitle, workspace,
+      taskIds:chosen.pending.map(task => task.id), historyIds:[...history.keys()], historyOwners:Object.fromEntries(history) };
     this.store.adoptTasks(chosen.pending, caller, binding);
     if (chosen.pending.length) this.schedule();
-    return this.conversationAdoptionResult(caller, binding, chosen.pending.length);
+    return this.conversationAdoptionResult(caller, binding, chosen.pending.length, visible);
   }
 
   schedule() {

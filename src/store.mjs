@@ -10,6 +10,7 @@ import { orderTasks } from './board-order.mjs';
 
 export const terminal = new Set(['done', 'cancelled']);
 export const active = new Set(['starting', 'running', 'stopping']);
+const choiceHash = label => createHash('sha256').update(label).digest('hex');
 const defaultDiscussionLimit = 8;
 const maxDiscussionLimit = 100;
 export const clip = (value, size = 2400) => String(value ?? '').slice(0, size);
@@ -149,6 +150,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS conversation_adoptions (
         target TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL, task_ids TEXT NOT NULL, history_ids TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS adoption_choices (
+        target TEXT NOT NULL, workspace TEXT NOT NULL, title_hash TEXT NOT NULL, source TEXT NOT NULL,
+        PRIMARY KEY(target,workspace,title_hash)
+      );
       CREATE TABLE IF NOT EXISTS notices (
         id TEXT PRIMARY KEY, task_id TEXT NOT NULL, origin TEXT NOT NULL, status TEXT NOT NULL,
         delivered INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
@@ -169,6 +174,12 @@ export class Store {
       SELECT 1 FROM tasks WHERE tasks.id=notices.task_id
         AND json_extract(tasks.body, '$.noticeId')=notices.id AND json_extract(tasks.body, '$.status')=notices.status
     )`);
+    const adoptionColumns = this.db.prepare('PRAGMA table_info(conversation_adoptions)').all().map(column => column.name);
+    if (!adoptionColumns.includes('history_owners'))
+      this.db.exec("ALTER TABLE conversation_adoptions ADD COLUMN history_owners TEXT NOT NULL DEFAULT '{}'");
+    if (!adoptionColumns.includes('workspace'))
+      this.db.exec("ALTER TABLE conversation_adoptions ADD COLUMN workspace TEXT NOT NULL DEFAULT ''");
+    this.pruneAdoptionBindings();
     this.tasks = new Map(this.db.prepare(
       'SELECT tasks.body, task_diffs.diff FROM tasks LEFT JOIN task_diffs USING(id) ORDER BY tasks.rowid'
     ).all().map(row => {
@@ -226,6 +237,7 @@ export class Store {
       const statements = ['tasks WHERE id', 'task_diffs WHERE id', 'notices WHERE task_id', 'discussion_messages WHERE task_id']
         .map(target => this.db.prepare('DELETE FROM ' + target + '=?'));
       for (const task of removed) for (const statement of statements) statement.run(task.id);
+      this.pruneAdoptionBindings();
       this.db.exec('COMMIT');
     } catch (error) {
       if (inTransaction) { try { this.db.exec('ROLLBACK'); } catch { /* Preserve the delete error. */ } }
@@ -329,9 +341,46 @@ export class Store {
     if (notice || noticeState || invalidatedNotice) this.changes.emit('notice');
   }
 
+  pruneAdoptionBindings() {
+    // Backfill databases that were already pruned by an older worker, too.
+    // All JSON columns retain the v0.2 string-ID representation.
+    this.db.exec(`
+      UPDATE conversation_adoptions AS binding SET
+        task_ids=(SELECT json_group_array(ref.value) FROM json_each(binding.task_ids) ref JOIN tasks ON tasks.id=ref.value),
+        history_ids=(SELECT json_group_array(ref.value) FROM json_each(binding.history_ids) ref JOIN tasks ON tasks.id=ref.value),
+        history_owners=(SELECT json_group_object(ref.key,ref.value) FROM json_each(binding.history_owners) ref JOIN tasks ON tasks.id=ref.key)
+      WHERE EXISTS (SELECT 1 FROM json_each(binding.task_ids) ref WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE id=ref.value))
+         OR EXISTS (SELECT 1 FROM json_each(binding.history_ids) ref WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE id=ref.value));
+      DELETE FROM conversation_adoptions WHERE json_array_length(task_ids)=0 AND json_array_length(history_ids)=0;
+      UPDATE adoption_choices SET source='' WHERE source<>'' AND NOT EXISTS (SELECT 1 FROM tasks WHERE origin=adoption_choices.source);
+    `);
+  }
+
+  offeredSource(target, workspace, label) {
+    return this.db.prepare('SELECT source FROM adoption_choices WHERE target=? AND workspace=? AND title_hash=?')
+      .get(target, workspace, choiceHash(label))?.source;
+  }
+
+  offerAdoption(target, workspace, candidate) {
+    // A previously shown label must never silently select a different source.
+    const base = candidate.sourceTitle;
+    let label = base, index = 1;
+    for (;;) {
+      const prior = this.offeredSource(target, workspace, label);
+      if (prior === candidate.origin) return label;
+      if (prior === undefined) {
+        this.db.prepare('INSERT INTO adoption_choices(target,workspace,title_hash,source) VALUES(?,?,?,?)')
+          .run(target, workspace, choiceHash(label), candidate.origin);
+        return label;
+      }
+      label = base + '（候选 ' + ++index + '）';
+    }
+  }
+
   conversationAdoption(target) {
-    const row = this.db.prepare('SELECT source, title, task_ids, history_ids FROM conversation_adoptions WHERE target=?').get(target);
-    return row && { source:row.source, title:row.title, taskIds:JSON.parse(row.task_ids), historyIds:JSON.parse(row.history_ids) };
+    const row = this.db.prepare('SELECT source, title, task_ids, history_ids, history_owners, workspace FROM conversation_adoptions WHERE target=?').get(target);
+    return row && { source:row.source, title:row.title, taskIds:JSON.parse(row.task_ids), historyIds:JSON.parse(row.history_ids),
+      historyOwners:JSON.parse(row.history_owners), workspace:row.workspace };
   }
 
   adoptTasks(tasks, newOrigin, conversation = null) {
@@ -348,10 +397,18 @@ export class Store {
       this.db.exec('BEGIN IMMEDIATE');
       inTransaction = true;
       const timestamp = now();
-      if (conversation) this.db.prepare(
-        'INSERT INTO conversation_adoptions(target,source,title,task_ids,history_ids) VALUES(?,?,?,?,?)'
-      ).run(newOrigin, conversation.source, conversation.title, JSON.stringify(tasks.map(task => task.id)),
-        JSON.stringify(conversation.historyIds));
+      if (conversation) {
+        const liveIds = this.db.prepare("SELECT id FROM tasks WHERE origin=? AND json_extract(body,'$.status') NOT IN ('done','cancelled')")
+          .all(conversation.source);
+        const selected = new Set(tasks.map(task => task.id));
+        if (liveIds.length !== selected.size || liveIds.some(({ id }) => !selected.has(id)))
+          throw Error('接管期间原会话的任务发生了变化，请重新查看之前派出的任务。');
+        this.db.prepare('DELETE FROM adoption_choices WHERE target=?').run(newOrigin);
+        this.db.prepare(
+          'INSERT INTO conversation_adoptions(target,source,title,task_ids,history_ids,history_owners,workspace) VALUES(?,?,?,?,?,?,?)'
+        ).run(newOrigin, conversation.source, conversation.title, JSON.stringify(tasks.map(task => task.id)),
+          JSON.stringify(conversation.historyIds), JSON.stringify(conversation.historyOwners ?? {}), conversation.workspace ?? '');
+      }
       const updateNotice = this.db.prepare(
         'UPDATE notices SET origin=?, delivered=0, attempts=0, retry_at=0 WHERE task_id=? AND id=? AND status=?'
       );
@@ -371,11 +428,11 @@ export class Store {
         }]);
         const fromOrigin = task.origin;
         task.originalOrigin ??= fromOrigin;
+        task.originalRequestKey ??= task.requestKey;
         task.origin = newOrigin;
         task.adoptedAt = timestamp;
         task.updated = timestamp;
         if (usedKeys.has(task.requestKey)) {
-          task.originalRequestKey ??= task.requestKey;
           let candidate = `${task.requestKey}#${task.id.slice(0, 8)}`;
           while (usedKeys.has(candidate)) candidate += '-a';
           task.requestKey = candidate;
