@@ -101,6 +101,10 @@ test('changed worktree issues a fresh notice and an old-to-new Diff; legacy chec
   await assert.rejects(f.accept(task.id, old.noticeId), /过期/);
   assert.equal((await f.accept(task.id, fresh.noticeId)).status, 'done');
   assert.equal(readFileSync(join(f.repo,'result'),'utf8'), 'second\n');
+  const treeRef = 'refs/codex-relay/tasks/' + task.id + '/trees/' + old.deliveryTree;
+  assert.equal(git(f.repo, 'rev-parse', treeRef), old.deliveryTree);
+  assert.equal(f.store.prune(1, Date.now() + 3 * 86400000), 1);
+  assert.equal(git(f.repo, 'for-each-ref', '--format=%(refname)', treeRef), '');
 
   const legacy = await f.deliver('legacy');
   delete legacy.deliveryTree; delete legacy.worktreeTarget; f.store.persist(legacy);
@@ -129,8 +133,10 @@ test('in-flight merge can be inspected and joined; another merge waits without b
   try {
     for (let i = 0; i < 400 && !existsSync(mark); i++) await wait(10);
     assert(existsSync(mark)); assert.equal(readFileSync(mark,'utf8'), 'entered\n');
+    const readAt = performance.now();
     assert.equal(f.store.board({selected:a.id}).selected.worktreeAcceptance.status, 'running');
     assert.equal(f.sup.inspect({...f.context,id:b.id}).worktreeAcceptance.status, 'running');
+    assert(performance.now() - readAt < 500, 'board and inspect should complete promptly while Git is gated');
     await assert.rejects(f.sup.control({...f.context,id:a.id,action:'resume',note:'other'}), /验收正在进行/);
   } finally { writeFileSync(release,'go'); }
   assert.deepEqual((await Promise.all([retry, queued])).map(x=>x.status), ['done','done']);

@@ -1171,6 +1171,7 @@ export class Supervisor {
       if (t.worktree) {
         delete t.worktreeAcceptance;
         delete t.worktreeReviewDelta;
+        delete t.deliveryTree;
       }
       if (reopening && t.worktree) {
         t.mergeStatus = null; t.mergeError = null; t.conflicts = [];

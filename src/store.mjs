@@ -232,7 +232,7 @@ export class Store {
 
   prune(days = retentionDays(), at = Date.now()) {
     const removed = this.pruneCandidates(days, at).filter(task => {
-      try { removeWorktree(task); return true; }
+      try { removeWorktree(task, { prune:true }); return true; }
       catch (error) {
         console.error(`[codex-relay] 清理任务 ${task.id} 的 Worktree 失败 ${error.message}`);
         return false;

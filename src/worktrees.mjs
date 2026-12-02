@@ -259,9 +259,18 @@ export function mergeWorktree(task) {
   return commit;
 }
 
-export function removeWorktree(task) {
-  if (!task.worktree || !task.worktreePath || task.worktreeCleanedAt) return;
+function removeReviewRefs(task) {
+  const refs = gitText(task.repoRoot, ['for-each-ref', '--format=%(refname)', 'refs/codex-relay/tasks/' + task.id + '/']);
+  for (const ref of refs.split('\n').filter(Boolean)) git(task.repoRoot, ['update-ref', '-d', ref]);
+}
+
+export function removeWorktree(task, { prune = false } = {}) {
+  if (!task.worktree || !task.worktreePath) return;
   const { repoRoot, worktreePath, worktreeBranch } = task;
+  if (task.worktreeCleanedAt) {
+    if (prune && existsSync(repoRoot)) removeReviewRefs(task);
+    return;
+  }
   const registered = gitText(repoRoot, ['worktree', 'list', '--porcelain', '-z']).split('\0');
   if (task.mergeStatus === 'merged' && existsSync(worktreePath) && task.deliveryTree && snapshot(task) !== task.deliveryTree)
     throw Error('工作树在验收后还有新的本地改动，已保留目录。');
@@ -269,6 +278,5 @@ export function removeWorktree(task) {
     git(repoRoot, ['worktree', 'remove', '--force', '--', worktreePath]);
   const branch = git(repoRoot, ['branch', '--list', '--format=%(refname:short)', '--', worktreeBranch]).stdout;
   if (branch) git(repoRoot, ['branch', '-D', '--', worktreeBranch]);
-  const refs = gitText(repoRoot, ['for-each-ref', '--format=%(refname)', 'refs/codex-relay/tasks/' + task.id + '/']);
-  for (const ref of refs.split('\n').filter(Boolean)) git(repoRoot, ['update-ref', '-d', ref]);
+  if (prune || task.status === 'cancelled') removeReviewRefs(task);
 }
