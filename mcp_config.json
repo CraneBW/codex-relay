@@ -8,7 +8,8 @@
         "relay_templates": {"eager": true},
         "relay_discuss": {"eager": true},
         "relay_control": {"eager": true},
-        "relay_inspect": {"eager": true}
+        "relay_inspect": {"eager": true},
+        "relay_adopt": {"eager": true}
       }
     }
   }

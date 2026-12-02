@@ -1,15 +1,29 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 
 const exec = promisify(execFile);
 const cache = new Map();
 const maxCachedLineages = 256;
 
+async function readMetadata(id, timeout) {
+  const helper = process.env.CODEX_RELAY_AGENTAPI || 'agentapi';
+  const { stdout } = await exec(helper, ['get-conversation-metadata', id], { timeout, maxBuffer: 2 * 1024 * 1024 });
+  return JSON.parse(stdout).response.conversationMetadata.metadata;
+}
+
+export async function conversationWorkspacePaths(id) {
+  try {
+    const { workspaceUris } = await readMetadata(id, 1500);
+    return (Array.isArray(workspaceUris) ? workspaceUris : []).flatMap(uri => {
+      try { return [fileURLToPath(uri)]; } catch { return []; }
+    });
+  } catch { return []; }
+}
+
 async function readLineage(id) {
   try {
-    const helper = process.env.CODEX_RELAY_AGENTAPI || 'agentapi';
-    const { stdout } = await exec(helper, ['get-conversation-metadata', id], { timeout: 5000, maxBuffer: 2 * 1024 * 1024 });
-    const { parentConversationId, rootConversationId, nestingDepth } = JSON.parse(stdout).response.conversationMetadata.metadata;
+    const { parentConversationId, rootConversationId, nestingDepth } = await readMetadata(id, 5000);
     return { parentConversationId, rootConversationId, nestingDepth };
   } catch (error) {
     const stderr = String(error.stderr || '').trim().replace(/\s+/g, ' ').slice(0, 500);

@@ -1,5 +1,5 @@
 import json, shutil, socket, sqlite3, subprocess, sys, threading, uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from probe import ENV, MCP, NOTICES, ORIGIN, PROJECT, ROOT, TEMP, messages, notice, start_worker, until
 
@@ -1051,6 +1051,190 @@ def check_grouped_outbox(m):
     print('PASS a ready group member delivers while another runs; resume can switch mode and requires a fresh review')
 
 
+def check_notice_handoff():
+    settings = {
+        'CODEX_RELAY_DATA': str(TEMP / 'review-handoff-state'),
+        'CODEX_RELAY_HANDOFF_REMINDER_MS': '750',
+        'CODEX_RELAY_HANDOFF_MAX_REMINDERS': '2',
+    }
+    previous = {key: ENV.get(key) for key in settings}
+    ENV.update(settings)
+    worker = m = None
+    foreign = str(uuid.uuid4())
+
+    def dispatch(key, origin=ORIGIN, goal='QUICK'):
+        return m.scoped('relay_dispatch', {
+            'requestKey': key, 'title': key, 'goal': goal, 'mode': 'read', 'difficulty': 'simple',
+        }, origin)['id']
+
+    def inspect(task, origin=ORIGIN):
+        return m.scoped('relay_inspect', {'id': task}, origin)
+
+    def sent(task, origin=ORIGIN):
+        view = inspect(task, origin)
+        return view if view['delivery'] == 'sent' else None
+
+    def received(task, origin=ORIGIN):
+        return [packet for packet in messages() if packet[:2] == ['send-message', origin] and task in packet[2]]
+
+    def acknowledge(task, origin=ORIGIN, event=None):
+        args = {'id': task, 'acknowledge': True}
+        if event is not None:
+            args['expectedNotice'] = event
+        return m.scoped('relay_inspect', args, origin)
+
+    def stop_turn(origin, reason, **details):
+        event = {'hookEventName': 'Stop', 'conversationId': origin, 'workspacePaths': [str(PROJECT)],
+                 'terminationReason': reason, **details}
+        return json.loads(subprocess.check_output(['node', 'scripts/handoff.mjs'], input=json.dumps(event),
+                                                 text=True, cwd=ROOT, env=ENV, timeout=4))
+
+    try:
+        worker = start_worker()
+        m = MCP()
+        restarted = dispatch('review-handoff-restart')
+        legacy = dispatch('review-handoff-from-previous-install')
+        first = until(lambda: sent(restarted))
+        legacy_event = until(lambda: sent(legacy))['noticeId']
+        event = first['noticeId']
+        assert first['status'] == 'review' and first['handoffState'] == 'awaiting'
+        assert first['handoffReminderAt'] and not first.get('handoffStartedAt')
+        assert len(received(restarted)) == 1
+        worker.terminate()
+        worker.wait(timeout=10)
+        with sqlite3.connect(Path(settings['CODEX_RELAY_DATA']) / 'tasks.sqlite') as db:
+            body, = db.execute('SELECT body FROM tasks WHERE id=?', (legacy,)).fetchone()
+            previous_record = {key: value for key, value in json.loads(body).items() if not key.startswith('handoff')}
+            db.execute('UPDATE tasks SET body=? WHERE id=?', (json.dumps(previous_record), legacy))
+            db.execute('UPDATE notices SET retry_at=0 WHERE id=?', (legacy_event,))
+        worker = start_worker()
+
+        until(lambda: len(received(restarted)) >= 2)
+        assert all(event in packet[2] for packet in received(restarted))
+        rejected(lambda: m.review(restarted, foreign, expected_notice=event), '没有这项派单')
+        reviewed = m.review(restarted, expected_notice=event)
+        assert reviewed['status'] == 'review' and reviewed['handoffState'] == 'started'
+        assert reviewed['handoffStartedAt'] and not reviewed.get('handoffReminderAt')
+        assert m.review(restarted, expected_notice=event)['handoffStartedAt'] == reviewed['handoffStartedAt']
+        detail = m.call('relay_board_changes', {'selected': restarted})['selected']
+        assert (detail['handoffState'], detail['handoffStartedAt']) == ('started', reviewed['handoffStartedAt'])
+        reviewed_deliveries = len(received(restarted))
+        until(lambda: len(received(legacy)) >= 2)
+        assert all(legacy_event in packet[2] for packet in received(legacy))
+        assert m.accept(legacy, '升级后核对原交付结果', expectedNotice=legacy_event)['status'] == 'done'
+
+        cancelled = dispatch('review-handoff-cancelled')
+        until(lambda: sent(cancelled))
+        assert m.control(cancelled, 'cancel')['status'] == 'cancelled'
+
+        adopted = dispatch('review-handoff-adopted')
+        old = until(lambda: sent(adopted))
+        moved = m.scoped('relay_adopt', {'id': adopted}, foreign, user_input=f'请接管任务 {adopted}')
+        assert moved['adoptedCount'] == 1
+        until(lambda: sent(adopted, foreign))
+        until(lambda: len(received(adopted, foreign)) >= 2)
+        assert all(old['noticeId'] in packet[2] for packet in received(adopted, foreign))
+        assert m.review(adopted, foreign, expected_notice=old['noticeId'])['handoffStartedAt']
+        assert m.accept(adopted, '接管后已核对交付', foreign, expectedNotice=old['noticeId'])['status'] == 'done'
+
+        blocked = dispatch('review-handoff-blocked', goal='BLOCK 需要补充信息')
+        blocked_view = until(lambda: sent(blocked))
+        blocked_event = blocked_view['noticeId']
+        assert blocked_view['status'] == 'blocked' and blocked_view['handoffState'] == 'awaiting'
+        rejected(lambda: acknowledge(blocked), '当前事件 ID')
+        rejected(lambda: acknowledge(blocked, event=event), '这条通知已过期')
+        until(lambda: len(received(blocked)) >= 2)
+        assert all(blocked_event in packet[2] for packet in received(blocked))
+        seen = acknowledge(blocked, event=blocked_event)
+        assert seen['status'] == 'blocked' and seen['handoffState'] == 'started'
+        blocked_deliveries = len(received(blocked))
+
+        delegate = str(uuid.uuid4())
+        metadata_path = TEMP / 'metadata.json'
+        metadata = json.loads(metadata_path.read_text()) if metadata_path.exists() else {}
+        metadata[delegate] = dict(parentConversationId=ORIGIN, rootConversationId=ORIGIN, nestingDepth=1)
+        metadata_path.write_text(json.dumps(metadata))
+        delegated = m.scoped('relay_discuss', {
+            'requestKey': 'handoff-to-subagent', 'title': '委托子代理', 'question': 'QUICK',
+            'position': '初步判断', 'delegateOrigin': delegate,
+        })['id']
+        delegated_view = until(lambda: sent(delegated, delegate))
+        delegated_event = delegated_view['noticeId']
+        rejected(lambda: acknowledge(delegated, event=delegated_event), '负责')
+        until(lambda: len(received(delegated, delegate)) >= 2)
+        assert all(delegated_event in packet[2] for packet in received(delegated, delegate))
+        seen = acknowledge(delegated, delegate, delegated_event)
+        assert seen['status'] == 'review' and seen['handoffState'] == 'started'
+        assert not received(delegated)
+        delegated_deliveries = len(received(delegated, delegate))
+
+        exhausted = dispatch('review-handoff-exhausted')
+
+        def waiting_for_review():
+            view = inspect(exhausted)
+            return view if view.get('handoffState') == 'unacknowledged' else None
+
+        waiting = until(waiting_for_review, timeout=12)
+        assert waiting['status'] == 'review' and waiting['delivery'] == 'sent'
+        assert not waiting.get('handoffStartedAt') and not waiting.get('handoffReminderAt')
+        attempts = received(exhausted)
+        assert len(attempts) == 3 and all(waiting['noticeId'] in packet[2] for packet in attempts)
+        rejected(lambda: m.scoped('relay_control', {'id': exhausted, 'action': 'accept',
+            'expectedNotice': waiting['noticeId'], 'note': '尚未核对'}, ORIGIN), '核对这笔任务的当前结果')
+        assert m.accept(exhausted, '已从原对话补做检查', expectedNotice=waiting['noticeId'])['status'] == 'done'
+
+        assert len(received(restarted)) == reviewed_deliveries
+        assert len(received(cancelled)) == len(received(adopted)) == 1
+        assert len(received(blocked)) == blocked_deliveries
+        assert len(received(delegated, delegate)) == delegated_deliveries
+        assert m.accept(restarted, '已核对重启前交付内容', expectedNotice=event)['status'] == 'done'
+
+        quota_owner = str(uuid.uuid4())
+        quota_task = dispatch('quota-limited-handoff', quota_owner)
+        quota_notice = until(lambda: sent(quota_task, quota_owner))['noticeId']
+        reset = datetime.now(timezone.utc) + timedelta(seconds=2)
+        model = 'gemini-4-neon-xhigh'
+        failure = 'HTTP 429 QUOTA_EXHAUSTED: ' + json.dumps({'metadata': {
+            'model': model, 'quotaResetTimeStamp': reset.isoformat(timespec='milliseconds'),
+        }})
+        assert stop_turn(quota_owner, 'ERROR', error=failure) == {'decision': 'stop'}
+        gated = inspect(quota_task, quota_owner)
+        reset_at = datetime.fromisoformat(gated['handoffReminderAt'].replace('Z', '+00:00'))
+        assert gated['status'] == 'review' and gated['delivery'] == 'sent'
+        assert model in gated['handoffError'] and '配额' in gated['handoffError']
+        assert reset_at.timestamp() >= reset.timestamp() - .001
+        assert len(received(quota_task, quota_owner)) == 1
+        until(lambda: len(received(quota_task, quota_owner)) >= 2, timeout=16)
+        assert NOTICES.stat().st_mtime >= reset.timestamp() - .01
+        assert all(quota_notice in packet[2] for packet in received(quota_task, quota_owner))
+        assert m.accept(quota_task, '额度恢复以后核对了结果', quota_owner, expectedNotice=quota_notice)['status'] == 'done'
+
+        idle_owner = str(uuid.uuid4())
+        idle_task = dispatch('idle-original-turn-handoff', idle_owner)
+        idle_event = until(lambda: sent(idle_task, idle_owner))['noticeId']
+        idle = {'fullyIdle': True, 'executionNum': 0, 'continuationActive': False}
+        until(lambda: inspect(idle_task, idle_owner).get('handoffState') == 'retry')
+        continue_turn = stop_turn(idle_owner, 'NO_TOOL_CALL', **idle)
+        assert continue_turn['decision'] == 'continue' and idle_task in continue_turn['reason']
+        assert idle_event in continue_turn['reason']
+        assert stop_turn(idle_owner, 'NO_TOOL_CALL', **idle) == {'decision': 'stop'}
+        m.review(idle_task, idle_owner, expected_notice=idle_event)
+        assert stop_turn(idle_owner, 'NO_TOOL_CALL', **idle) == {'decision': 'stop'}
+        assert m.accept(idle_task, '原对话已核对当前结果', idle_owner, expectedNotice=idle_event)['status'] == 'done'
+    finally:
+        if m:
+            m.close()
+        if worker:
+            worker.terminate()
+            worker.wait(timeout=10)
+        for key, value in previous.items():
+            if value is None:
+                ENV.pop(key, None)
+            else:
+                ENV[key] = value
+    print('PASS durable handoff reminders, exact acknowledgments, quota recovery and single same-chat continuation')
+
+
 def check_concurrency(m):
     alternate = str(uuid.uuid4())
     first = m.dispatch('slot-first', 'HOLD', 'read')['id']
@@ -1402,7 +1586,7 @@ def check_stale_worker():
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(str(path)); server.listen(); server.settimeout(8)
     def respond():
-        for response in ({'result': {'total': 0}}, {'error': '未知方法。'}):
+        for response in ({'result': {'total': 0}}, {'error': '未知方法。'}) * 2:
             with server.accept()[0] as connection:
                 with connection.makefile() as reader:
                     requests.append(json.loads(reader.readline()))
@@ -1415,9 +1599,12 @@ def check_stale_worker():
             'host':'fixture-arch', 'cwd':str(PROJECT)}), '仍在使用旧版')
         assert requests[0]['method'] == 'board' and requests[0]['args']['summaryOnly']
         assert requests[1]['method'] == 'v2/dispatch' and 'id' not in requests[1]
+        rejected(lambda: m.call('relay_adopt', {'scope': 'conversation'}), '仍在使用旧版')
+        assert requests[2]['method'] == 'board' and requests[2]['args']['summaryOnly']
+        assert requests[3]['method'] not in ('adopt', 'v2/adopt', 'v3/adopt', 'v4/adopt')
     finally:
         m.close(); responder.join(timeout=9); server.close(); path.unlink()
-    print('PASS an unreloaded worker rejects SSH instead of interpreting it as a local task')
+    print('PASS an unreloaded worker rejects SSH dispatch and conversation adoption')
 
 
 def check_review_prompt(m):
@@ -1558,8 +1745,8 @@ def check_adopt(m):
         assert inspect(sending, old_origin)["delivery"] == "pending"
         rejected(lambda: inspect(sending, new_origin), "没有这项派单")
 
-        adopted = m.scoped("relay_adopt", {"id": sending, "fromOrigin": old_origin}, new_origin,
-                           user_input=f"请接管任务 {sending}")
+        adopted = m.lazy("relay_adopt", {"id": sending, "fromOrigin": old_origin}, new_origin,
+                         user_input=f"请接管任务 {sending}")
         assert adopted["adoptedCount"] == 1 and adopted["fromOrigin"] == old_origin
         assert [task["id"] for task in adopted["tasks"]] == [sending]
         for task in (review_task, held_task):
@@ -1597,6 +1784,226 @@ def check_adopt(m):
     m.scoped("relay_control", {"id": held_task, "action": "takeover", "note": "finish check"}, old_origin)
     m.scoped("relay_control", {"id": held_task, "action": "cancel"}, old_origin)
     print("PASS only explicitly approved individual tasks adopt; sent and in-flight notices keep their event IDs and DAG links")
+
+
+def check_conversation_adopt():
+    settings = {
+        'CODEX_RELAY_DATA': str(TEMP / 'conversation-adopt-state'),
+        'CODEX_RELAY_MAX_CONCURRENT': '4',
+        'CODEX_RELAY_TURN_IDLE_MS': '1800000',
+        'CODEX_RELAY_HANDOFF_REMINDER_MS': '600000',
+    }
+    previous = {key: ENV.get(key) for key in settings}
+    ENV.update(settings)
+    worker = m = None
+    old_origin, new_origin, first_origin, second_origin, choice_origin, outside_origin = (
+        str(uuid.uuid4()) for _ in range(6)
+    )
+    scope = {'scope': 'conversation'}
+    user_input = '查看之前派出去的任务'
+
+    def host_overwrite(origin, name, args, workspace=PROJECT):
+        event = {'conversationId': origin, 'workspacePaths': [str(workspace)],
+                 'toolCall': {'name': name, 'args': args}}
+        hook = json.loads(subprocess.check_output(
+            ['node', 'scripts/context.mjs'], cwd=ROOT, env=ENV, input=json.dumps(event), text=True,
+        ))
+        assert hook['decision'] == 'allow'
+        return hook['overwrite']
+
+    def dispatch(origin, title, goal='QUICK', *, workspace=PROJECT, **extra):
+        args = {
+            'requestKey': title, 'title': title, 'goal': goal, 'mode': 'read', **extra,
+        }
+        return m.call('relay_dispatch', {**args, **host_overwrite(origin, 'relay_dispatch', args, workspace)})['id']
+
+    def inspect(origin, task):
+        return m.scoped('relay_inspect', {'id': task}, origin)
+
+    def packets(origin, task):
+        return [packet for packet in messages() if packet[:2] == ['send-message', origin] and task in packet[2]]
+
+    def sent(origin, task):
+        view = inspect(origin, task)
+        return view if view['delivery'] == 'sent' else None
+
+    def adopt(origin, *, utterance=user_input, **args):
+        return m.scoped('relay_adopt', {**scope, **args}, origin, user_input=utterance)
+
+    def control(origin, task, action, **args):
+        return m.scoped('relay_control', {'id': task, 'action': action, **args}, origin)
+
+    try:
+        worker = start_worker()
+        m = MCP()
+        outside = TEMP / 'conversation-adopt-other-project'
+        outside.mkdir()
+        outside_task = dispatch(outside_origin, '其他项目的任务', 'BLOCK 文件未就绪', workspace=outside)
+        until(lambda: sent(outside_origin, outside_task))
+        graph = {'graphId': 'adopt-conversation-fixture'}
+        history = dispatch(old_origin, '已验收的研究基础', **graph)
+        until(lambda: sent(old_origin, history))
+        assert m.accept(history, '已核对基础研究', old_origin)['status'] == 'done'
+
+        active = dispatch(old_origin, '仍在运行的研究', 'HOLD', **graph)
+        review = dispatch(old_origin, '需要验收的交付', dependsOn=[history], **graph)
+        blocked = dispatch(old_origin, '缺少材料的检查', 'BLOCK 需要材料', **graph)
+        waiting = dispatch(old_origin, '向用户提问的检查', 'BLOCK 需要选择', **graph)
+        queued = dispatch(old_origin, '等待验收的后续', dependsOn=[review], **graph)
+        until(lambda: inspect(old_origin, active)['status'] == 'running')
+        for task in (review, blocked, waiting):
+            until(lambda: sent(old_origin, task))
+        review_notice = inspect(old_origin, review)['noticeId']
+        m.review(review, old_origin, expected_notice=review_notice)
+        assert control(old_origin, waiting, 'ask_user', note='请补充具体材料')['status'] == 'waiting_user'
+        before = {task: inspect(old_origin, task) for task in (active, review, blocked, waiting, queued)}
+        assert before[queued]['status'] == 'queued' and before[active]['threadId']
+
+        discovery = m.lazy('relay_adopt', {}, new_origin, user_input='后台查询状态', string_args=False)
+        assert any(item['origin'] == old_origin for item in discovery['sessions'])
+        assert not any(item['origin'] == outside_origin for item in discovery['sessions'])
+        rejected(lambda: m.lazy('relay_adopt', scope, new_origin, user_input='刷新任务面板'), '明确')
+        for server, tool in (('other_codex-relay_relay', 'relay_adopt'),
+                             ('codex-relay_relay', 'some_other_tool')):
+            foreign_hook = m.host_hook('call_mcp_tool', {
+                'ServerName': server, 'ToolName': tool, 'Arguments': json.dumps(scope),
+            }, new_origin, user_input=user_input)
+            assert foreign_hook['decision'] == 'allow' and not foreign_hook.get('overwrite')
+        ordinary_proof = host_overwrite(new_origin, 'relay_inspect', {})
+        rejected(lambda: m.call('relay_adopt', {**scope, **ordinary_proof, 'adoptionProof': '0' * 64}), '授权')
+        rejected(lambda: inspect(new_origin, active), '没有这项派单')
+        assert inspect(old_origin, active)['threadId'] == before[active]['threadId']
+
+        adopted = m.lazy('relay_adopt', scope, new_origin, user_input=user_input)
+        assert adopted['adoptedCount'] == len(before) and adopted['fromOrigin'] == old_origin
+        assert {task['id'] for task in adopted['tasks']} == set(before)
+        assert adopted['historyCount'] == 1
+        assert any(task['id'] == history and task['status'] == 'done' for task in adopted['history'])
+        assert inspect(old_origin, history)['status'] == 'done'
+        rejected(lambda: inspect(new_origin, history), '没有这项派单')
+        for task, original in before.items():
+            moved = inspect(new_origin, task)
+            assert moved['status'] == original['status'], moved
+            assert moved['originalOrigin'] == old_origin
+            assert (moved['threadId'], moved['noticeId']) == (original['threadId'], original['noticeId'])
+            assert moved['dependsOn'] == original['dependsOn']
+            rejected(lambda: inspect(old_origin, task), '没有这项派单')
+        assert adopt(new_origin)['adoptedCount'] == 0
+
+        for task in (review, blocked):
+            deliveries = until(lambda: packets(new_origin, task))
+            assert len(deliveries) == 1 and before[task]['noticeId'] in deliveries[0][2]
+        assert not packets(new_origin, waiting)
+        assert not packets(new_origin, outside_task)
+        rejected(lambda: control(new_origin, review, 'accept', expectedNotice=review_notice,
+                                 note='尝试沿用旧会话的验收回执'), '核对这笔任务的当前结果')
+        assert m.accept(review, '新会话已核对交付', new_origin, expectedNotice=review_notice)['status'] == 'done'
+        assert until(lambda: sent(new_origin, queued))['status'] == 'review'
+        assert control(new_origin, active, 'steer', note='finish fixture after adoption')['threadId'] == before[active]['threadId']
+        delivered = until(lambda: sent(new_origin, active))
+        assert delivered['status'] == 'review' and delivered['threadId'] == before[active]['threadId']
+        assert packets(new_origin, active) and not packets(old_origin, active)
+        for task in (active, queued):
+            assert m.accept(task, '新会话已核对结果', new_origin)['status'] == 'done'
+        for task in (blocked, waiting):
+            control(new_origin, task, 'cancel')
+
+        first = dispatch(first_origin, '论文证据复核')
+        second = dispatch(second_origin, '另一组实验的阻塞', 'BLOCK 缺少输入')
+        until(lambda: sent(first_origin, first))
+        until(lambda: sent(second_origin, second))
+        ambiguous = adopt(choice_origin)
+        assert ambiguous['adoptedCount'] == 0
+        title = '论文证据复核'
+        assert {item['sourceTitle'] for item in ambiguous['candidates']} == {title, '另一组实验的阻塞'}
+        rejected(lambda: adopt(choice_origin, sourceTitle=title), '')
+        rejected(lambda: adopt(choice_origin, sourceTitle=title, utterance='接手「不匹配的会话标题」'), '')
+        assert inspect(first_origin, first)['status'] == 'review'
+        assert inspect(second_origin, second)['status'] == 'blocked'
+        chosen = adopt(choice_origin, sourceTitle=title, utterance=f'接手「{title}」')
+        assert chosen['adoptedCount'] == 1 and chosen['fromOrigin'] == first_origin
+        assert [task['id'] for task in chosen['tasks']] == [first]
+        later = dispatch(first_origin, '接管完成后由原会话新派出的任务')
+        until(lambda: sent(first_origin, later))
+        worker.terminate()
+        worker.wait(timeout=12)
+        worker = start_worker()
+        assert adopt(choice_origin)['adoptedCount'] == 0
+        assert inspect(first_origin, later)['status'] == 'review'
+        rejected(lambda: inspect(choice_origin, later), '没有这项派单')
+        assert inspect(second_origin, second)['status'] == 'blocked'
+        rejected(lambda: inspect(choice_origin, second), '没有这项派单')
+        assert m.accept(first, '已核对选定会话的交付', choice_origin)['status'] == 'done'
+        m.accept(later, '原会话已核对后来派出的交付', first_origin)
+        control(second_origin, second, 'cancel')
+
+        left, right, picker = (str(uuid.uuid4()) for _ in range(3))
+        duplicate = '同名的任务交付'
+        left_task = dispatch(left, duplicate)
+        right_task = dispatch(right, duplicate)
+        for source, task in ((left, left_task), (right, right_task)):
+            until(lambda: sent(source, task))
+        same_titles = adopt(picker)
+        assert same_titles['adoptedCount'] == 0
+        matches = same_titles['candidates']
+        assert {item['origin'] for item in matches} == {left, right}
+        assert len({item['sourceTitle'] for item in matches}) == 2
+        for item in matches:
+            assert item['latestTitle'] == duplicate
+            assert item['sourceTitle'].startswith(duplicate)
+            assert item['lastDispatchedAt'] in item['sourceTitle']
+        label = next(item['sourceTitle'] for item in matches if item['origin'] == right)
+        selected = adopt(picker, sourceTitle=label, utterance=f'接手「{label}」')
+        assert selected['adoptedCount'] == 1 and selected['fromOrigin'] == right
+        assert [task['id'] for task in selected['tasks']] == [right_task]
+        assert inspect(left, left_task)['status'] == 'review'
+        rejected(lambda: inspect(picker, left_task), '没有这项派单')
+        m.accept(right_task, '已核对选定的同名任务', picker)
+        m.accept(left_task, '原会话已核对同名任务', left)
+
+        ssh_source, ssh_outside, ssh_target = (str(uuid.uuid4()) for _ in range(3))
+        remote_cwd = TEMP / 'shared-ssh-execution'
+        remote_cwd.mkdir()
+        remote = {'host': 'fixture-arch', 'cwd': str(remote_cwd)}
+        remote_task = dispatch(ssh_source, '本项目派出的纯 SSH 任务', **remote)
+        unrelated = dispatch(ssh_outside, '其他项目派到同一台机器的任务', workspace=outside, **remote)
+        old_remote = until(lambda: sent(ssh_source, remote_task))
+        until(lambda: sent(ssh_outside, unrelated))
+        ssh_batch = adopt(ssh_target)
+        assert ssh_batch['adoptedCount'] == 1 and ssh_batch['fromOrigin'] == ssh_source
+        assert [task['id'] for task in ssh_batch['tasks']] == [remote_task]
+        new_remote = until(lambda: sent(ssh_target, remote_task))
+        keys = ('host', 'executionCwd', 'sessionName', 'threadId', 'noticeId')
+        assert all(new_remote[key] == old_remote[key] for key in keys)
+        assert old_remote['noticeId'] in packets(ssh_target, remote_task)[0][2]
+        assert inspect(ssh_outside, unrelated)['status'] == 'review'
+        rejected(lambda: inspect(ssh_target, unrelated), '没有这项派单')
+        assert not packets(ssh_target, unrelated)
+        m.accept(remote_task, '已核对接管的 SSH 交付', ssh_target)
+
+        mixed_source, mixed_target = (str(uuid.uuid4()) for _ in range(2))
+        local_part = dispatch(mixed_source, '已挂载工作区的旧任务')
+        outside_part = dispatch(mixed_source, '未挂载工作区的旧任务', workspace=outside)
+        for task in (local_part, outside_part):
+            until(lambda: sent(mixed_source, task))
+        rejected(lambda: adopt(mixed_target), '当前工作区之外')
+        for task in (local_part, outside_part):
+            assert inspect(mixed_source, task)['status'] == 'review'
+            rejected(lambda: inspect(mixed_target, task), '没有这项派单')
+            assert not packets(mixed_target, task)
+    finally:
+        if m is not None:
+            m.close()
+        if worker is not None:
+            worker.terminate()
+            worker.wait(timeout=12)
+        for key, value in previous.items():
+            if value is None:
+                ENV.pop(key, None)
+            else:
+                ENV[key] = value
+
+    print('PASS lazy and direct adoption preserve notices, disambiguate titles and enforce project scope')
 
 
 def check():
@@ -1788,5 +2195,7 @@ def check():
         check_adopt(m)
     finally:
         m.close();worker.terminate();worker.wait(timeout=12)
+    check_notice_handoff()
+    check_conversation_adopt()
 
 if __name__=="__main__":check()

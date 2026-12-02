@@ -89,6 +89,7 @@ register('relay_discuss', '邀请 Astra Max 讨论实验、结果或方案。在
 register('relay_inspect', '读取本对话派发或当前委托给本对话的任务。省略 id 查看列表，指定 id 查看结果、证据与活动。按事件或用户请求查询。', {
   id:taskId.optional(), offset:z.number().int().nonnegative().optional(),
   review:z.boolean().optional().describe('由当前负责的主对话开始核对。编码任务使用 true 和当前事件 expectedNotice 开始逐项验收，Astra 讨论交回后使用 true 开始审核。'),
+  acknowledge:z.boolean().optional().describe('负责的对话开始处理阻塞或子代理讨论回报时使用 true，并提供该任务当前的 expectedNotice。'),
   expectedNotice:taskId.optional().describe('从通知进入时可填写当前事件 ID。'), ...discussionWindow, ...context,
 }, 'inspect');
 register('relay_control', 'steer 追加指令，takeover 等 Codex 停止后交出工作区，resume 在原主机的原会话续跑（含已验收任务），ask_user 标记等待用户，accept 在实际核对后验收并放行下游。编码任务先逐项调用 relay_inspect 的 review，再带同一 expectedNotice 和核对依据，cancel 取消。讨论任务的直系子代理可 claim、resume、handover。交接填写结论、证据与剩余分歧。主对话审核开始后用 accept 写定论，或用 resume 提交具体追问。讨论的 accept 或 cancel 由主对话负责。编码续跑可独立覆盖 model 和 effort。给出 difficulty 时，省略的参数按新难度取默认值，否则沿用上一轮对应值。权限参数仅用于 resume。给出 permission 时，省略的权限项按预设取值，否则逐项沿用上轮。' + permissionPresets + ' 讨论续跑固定 Astra/max、read-only、on-request。', {
@@ -103,10 +104,12 @@ register('relay_control', 'steer 追加指令，takeover 等 Codex 停止后交�
   notifyGroup: notifyGroup.describe('仅用于 resume。省略时沿用原回传组，传 null 时本轮独立回传。'),
   ...sessionPermissions, ...timeouts,
 }, 'control');
-register('relay_adopt', '默认由原对话接收并处理派单。只有用户在当前新对话中明确指定某笔任务时才能接管。用无参数调用只读查找目标，再提交单个任务 ID。接管仅移交指定任务及其待处理通知。', {
+register('relay_adopt', '原对话负责派单。用户在新对话明确说「查看之前派出去的任务」时，传 scope: conversation 接管同一项目原会话中所有未结束的任务。多个候选时让用户按返回的 sourceTitle 点名，再带该标题调用。已结束的任务列为历史。无参数是只读查找。传 id 接管一张明确指定的任务。', {
   id: taskId.optional().describe('用户明确指定要接管的单笔任务 UUID。省略时只读列出候选会话。'),
   fromOrigin: taskId.optional().describe('与 id 一起提供时，核对任务当前所属对话。'),
-  includeRemote: z.boolean().optional().describe('只读查找时筛选远端 SSH 任务。传 false 时也拒绝接管指定的远端任务。'),
+  scope: z.literal('conversation').optional().describe('按原会话整批接管。仅当用户明确要求查看旧会话之前派出的任务或选择候选时填写。'),
+  sourceTitle: z.string().trim().min(1).max(260).optional().describe('scope 为 conversation 时使用。多个候选由用户点名后填写返回的完整标题。首次调用省略。'),
+  includeRemote: z.boolean().optional().describe('只读查找或接管单张任务时筛选远端 SSH 任务。'),
   adoptionProof: z.string().optional().describe('由宿主钩子填写，调用方省略。'),
   ...context,
 }, 'adopt');

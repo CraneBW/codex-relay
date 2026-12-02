@@ -15,6 +15,13 @@ const maxDiscussionLimit = 100;
 export const clip = (value, size = 2400) => String(value ?? '').slice(0, size);
 export const tail = (value, size = 2400) => String(value ?? '').slice(-size);
 export const now = () => new Date().toISOString();
+export const noticeRecipient = task => task.delegateOrigin || task.origin;
+export const actionableNotice = task => task?.noticeId && (task.status === 'review' || task.status === 'blocked');
+const handoffFields = ['handoffState', 'handoffReminderAt', 'handoffStartedAt', 'handoffError',
+  'handoffSentAt', 'handoffReminders', 'handoffContinued'];
+function clearHandoff(task) {
+  for (const key of handoffFields) delete task[key];
+}
 export const taskLabel = task => task.nodeLabel || task.title;
 export const defaultRetentionDays = 30;
 const dayMs = 86400000;
@@ -139,6 +146,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS task_diffs (
         id TEXT PRIMARY KEY, diff TEXT NOT NULL, updated INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS conversation_adoptions (
+        target TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL, task_ids TEXT NOT NULL, history_ids TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS notices (
         id TEXT PRIMARY KEY, task_id TEXT NOT NULL, origin TEXT NOT NULL, status TEXT NOT NULL,
         delivered INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
@@ -146,6 +156,7 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS notices_by_task ON notices(task_id);
       CREATE INDEX IF NOT EXISTS pending_notices ON notices(delivered) WHERE delivered=0;
+      CREATE INDEX IF NOT EXISTS reminder_notices ON notices(retry_at) WHERE delivered=1 AND retry_at>0;
       CREATE TABLE IF NOT EXISTS discussion_messages (
         task_id TEXT NOT NULL, message_key TEXT NOT NULL, speaker TEXT NOT NULL, body TEXT NOT NULL, at TEXT NOT NULL,
         actor TEXT NOT NULL DEFAULT 'main',
@@ -254,7 +265,11 @@ export class Store {
   }
 
   #persist(task, notice, message, noticeState, streaming) {
-    const snapshot = ['updated', 'noticeId', 'delivery'].map(key => [key, Object.getOwnPropertyDescriptor(task, key)]);
+    const previous = this.#persisted.get(this.tasks.get(task.id));
+    const invalidatedNotice = !!previous?.noticeId && (task.status !== previous.status || task.noticeId !== previous.noticeId);
+    const resetHandoff = notice || !streaming && !actionableNotice(task) && (task.handoffState || task.handoffContinued);
+    const keys = resetHandoff ? ['updated', 'noticeId', 'delivery', 'deliveryError', ...handoffFields] : ['updated'];
+    const snapshot = keys.map(key => [key, Object.getOwnPropertyDescriptor(task, key)]);
     const cold = this.#coldDiffs.get(task.id);
     const split = streaming && typeof task.diff === 'string' && task.diff.length > 0;
     let inTransaction = false;
@@ -263,14 +278,17 @@ export class Store {
       this.db.exec('BEGIN IMMEDIATE');
       inTransaction = true;
       task.updated = now();
+      if (resetHandoff) clearHandoff(task);
       if (notice) {
         task.noticeId = randomUUID();
         task.delivery = 'pending';
+        task.deliveryError = '';
         this.db.prepare('INSERT INTO notices(id, task_id, origin, status) VALUES(?,?,?,?)')
           .run(task.noticeId, task.id, task.origin, task.status);
       }
-      if (noticeState) this.db.prepare('UPDATE notices SET delivered=?,attempts=?,retry_at=? WHERE id=?')
-        .run(noticeState.delivered, noticeState.attempts, noticeState.retryAt, task.noticeId);
+      if (noticeState) this.db.prepare(`UPDATE notices SET delivered=coalesce(?,delivered),
+        attempts=coalesce(?,attempts),retry_at=? WHERE id=?`)
+        .run(noticeState.delivered ?? null, noticeState.attempts ?? null, noticeState.retryAt, task.noticeId);
       if (message) this.db.prepare(`INSERT INTO discussion_messages(task_id,message_key,speaker,body,at,actor) VALUES(?,?,?,?,?,?)
         ON CONFLICT(task_id,message_key) DO UPDATE SET body=excluded.body WHERE ?`)
         .run(task.id, message.key, message.speaker, clip(message.text, 16000), task.updated,
@@ -308,11 +326,16 @@ export class Store {
     if (!streaming) this.#rememberCommit(task);
     this.sequence++;
     this.changes.emit('change');
-    if (notice) this.changes.emit('notice');
+    if (notice || noticeState || invalidatedNotice) this.changes.emit('notice');
   }
 
-  adoptTasks(tasks, newOrigin, details = '') {
-    if (!tasks.length) return [];
+  conversationAdoption(target) {
+    const row = this.db.prepare('SELECT source, title, task_ids, history_ids FROM conversation_adoptions WHERE target=?').get(target);
+    return row && { source:row.source, title:row.title, taskIds:JSON.parse(row.task_ids), historyIds:JSON.parse(row.history_ids) };
+  }
+
+  adoptTasks(tasks, newOrigin, conversation = null) {
+    if (!tasks.length && !conversation) return [];
     const usedKeys = new Set();
     for (const task of this.tasks.values()) {
       if (task.origin === newOrigin) usedKeys.add(task.requestKey);
@@ -325,6 +348,10 @@ export class Store {
       this.db.exec('BEGIN IMMEDIATE');
       inTransaction = true;
       const timestamp = now();
+      if (conversation) this.db.prepare(
+        'INSERT INTO conversation_adoptions(target,source,title,task_ids,history_ids) VALUES(?,?,?,?,?)'
+      ).run(newOrigin, conversation.source, conversation.title, JSON.stringify(tasks.map(task => task.id)),
+        JSON.stringify(conversation.historyIds));
       const updateNotice = this.db.prepare(
         'UPDATE notices SET origin=?, delivered=0, attempts=0, retry_at=0 WHERE task_id=? AND id=? AND status=?'
       );
@@ -340,6 +367,7 @@ export class Store {
           reviewedRunKey: task.reviewedRunKey, reviewedNoticeId: task.reviewedNoticeId,
           delivery: task.delivery, deliveryError: task.deliveryError,
           updated: task.updated, events: task.events,
+          ...Object.fromEntries(handoffFields.map(key => [key, task[key]])),
         }]);
         const fromOrigin = task.origin;
         task.originalOrigin ??= fromOrigin;
@@ -359,8 +387,9 @@ export class Store {
         }
         if (task.kind === 'discussion' && task.status === 'review') delete task.reviewedRunKey;
         delete task.reviewedNoticeId;
+        clearHandoff(task);
         task.events = [...task.events];
-        this.log(task, 'adopted', details || `已由对话 ${newOrigin} 从原对话 ${fromOrigin} 接管`);
+        this.log(task, 'adopted', `已由对话 ${newOrigin} 从原对话 ${fromOrigin} 接管`);
         if (task.noticeId && updateNotice.run(newOrigin, task.id, task.noticeId, task.status).changes > 0) {
           pendingNotices = true;
           task.delivery = 'pending';
@@ -380,6 +409,7 @@ export class Store {
       }
       throw error;
     }
+    if (!tasks.length) return [];
     for (const task of tasks) {
       clearTimeout(this.previewTimers.get(task.id));
       this.previewTimers.delete(task.id);
@@ -526,6 +556,8 @@ export class Store {
       ...(task.template ? { template: task.template } : {}),
       ...sessionPermission({ mode }, task),
       kind: task.kind || 'execution', status, current: clip(current, 400), updated, created, delivery,
+      ...(task.handoffState ? { handoffState: task.handoffState, handoffReminderAt: task.handoffReminderAt ?? null,
+        handoffStartedAt: task.handoffStartedAt ?? null, handoffError: task.handoffError ?? '' } : {}),
       delegateOrigin: task.delegateOrigin || null, awaitingDelegate: !!task.awaitingDelegate, hasHandoff: !!task.handoff?.note,
       graphId: task.graphId ?? null, graphTitle: task.graphTitle ?? null, nodeLabel: task.nodeLabel ?? null,
       dependsOn: task.dependsOn || [], waitInfo: this.waitInfo(task, snapshot), holdsWriteLock: holdsWriteLock(task),

@@ -15,6 +15,9 @@ function signPayload(payload) {
 
 export const sign = (origin, roots) => signPayload([origin, roots]);
 export const signAdoption = (origin, roots, id) => signPayload([origin, roots, 'adopt', id]);
+export const normalizeSourceTitle = value => typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : '';
+export const signConversationAdoption = (origin, roots, sourceTitle) =>
+  signPayload([origin, roots, 'adopt-conversation', normalizeSourceTitle(sourceTitle) || null]);
 
 function checkProof(proof, expected) {
   return typeof proof === 'string' && /^[a-f0-9]{64}$/.test(proof) &&
@@ -23,3 +26,5 @@ function checkProof(proof, expected) {
 
 export const checkContext = args => checkProof(args.hostProof, () => sign(args.origin, args.roots));
 export const checkAdoption = args => checkProof(args.adoptionProof, () => signAdoption(args.origin, args.roots, args.id));
+export const checkConversationAdoption = args => checkProof(args.adoptionProof,
+  () => signConversationAdoption(args.origin, args.roots, args.sourceTitle));

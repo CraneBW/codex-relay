@@ -236,7 +236,7 @@ test('doctor reads the worker database and confirms its lock survives garbage co
     assert.equal(active.status, 0, active.stdout || active.stderr);
     assert.match(active.stdout, /\[OK\] 套接字 .*可连接/);
     assert.match(active.stdout, /\[OK\] 后台锁 .*已占用/);
-    assert.match(active.stdout, /\[OK\] SQLite .*4 张表.*discussion_messages=0，notices=0，task_diffs=0，tasks=0/);
+    assert.match(active.stdout, /\[OK\] SQLite .*5 张表.*conversation_adoptions=0，discussion_messages=0，notices=0，task_diffs=0，tasks=0/);
     worker.kill();
     assert.deepEqual(await exited, [0, null]);
     const stopped = probe();

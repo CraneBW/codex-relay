@@ -36,6 +36,8 @@ export class WorkerClient {
   constructor(path) { this.path = path; }
 
   request(method, args, signal) {
+    const requiresV5 = method === 'adopt' && args.scope !== undefined;
+    const requiresV4 = method === 'inspect' && args.acknowledge;
     // Guard new return options and ownership/acceptance checks against older workers.
     const requiresV3 = args.notifyGroup !== undefined && ['dispatch', 'discuss', 'control'].includes(method) ||
       method === 'adopt' && (args.id !== undefined || args.fromOrigin !== undefined) ||
@@ -43,9 +45,10 @@ export class WorkerClient {
       method === 'inspect' && args.review && args.expectedNotice;
     const requiresUpdatedWorker = (['dispatch', 'discuss'].includes(method) && args.host && args.host !== 'local') ||
       (method === 'control' && args.action === 'resume') || (method === 'inspect' && args.review) || method === 'adopt';
-    const wireMethod = requiresV3 ? 'v3/' + method : requiresUpdatedWorker ? 'v2/' + method : method;
+    const wireMethod = requiresV5 ? 'v5/' + method : requiresV4 ? 'v4/' + method :
+      requiresV3 ? 'v3/' + method : requiresUpdatedWorker ? 'v2/' + method : method;
     const replayable = method === 'templates' || method === 'board' ||
-      (method === 'inspect' && !args.review) || (method === 'adopt' && !args.fromOrigin && !args.id);
+      (method === 'inspect' && !args.review && !args.acknowledge) || (method === 'adopt' && !requiresV5 && !args.fromOrigin && !args.id);
     return new Promise((resolve, reject) => {
       if (this.#closed) { reject(disconnected()); return; }
       if (signal?.aborted) { reject(Error('视图或请求已关闭。')); return; }
@@ -72,7 +75,7 @@ export class WorkerClient {
       const timer = setTimeout(() => cancel(Error('任务进程未及时响应。')), 40000);
       entry.finish = finish;
       entry.receive = response => {
-        if ((requiresV3 || requiresUpdatedWorker) && response.error === '未知方法。')
+        if ((requiresV5 || requiresV4 || requiresV3 || requiresUpdatedWorker) && response.error === '未知方法。')
           finish(Error('后台组件仍在使用旧版。请重新连接或打开本次派单的反重力应用，再重试原任务。'));
         else if (response.error) finish(Object.assign(Error(response.error), { details: response.errorDetails }));
         else { finish(); resolve(response.result); }

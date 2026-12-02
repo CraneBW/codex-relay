@@ -63,7 +63,7 @@ test('doctor reports prunable tasks and a stale socket without changing anything
   assert.equal(result.status, 1, 'missing dist is a failure');
   assert.match(result.stdout, /\[FAIL\] dist · 缺少/);
   assert.match(lines(result.stdout, '套接字')[0], /\[WARN\].*连接失败/);
-  assert.match(lines(result.stdout, 'SQLite')[0], /\[OK\].* MB · 4 张表 .*task_diffs=0，tasks=5/);
+  assert.match(lines(result.stdout, 'SQLite')[0], /\[OK\].* MB · 5 张表 · conversation_adoptions=0，.*task_diffs=0，tasks=5/);
   assert.match(lines(result.stdout, '任务保留期')[0], /\[WARN\] 任务保留期 · 2 项已结束任务超过 30 天/);
   assert.ok(lstatSync(join(f.socketDir, 'events.sock')).isSocket());
 });

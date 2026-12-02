@@ -10,12 +10,17 @@ const eventLabels = {
   model:'模型', permission:'会话权限', command:'命令', file:'文件', tool:'工具', host:'反重力', accepted:'验收',
   blocked:'阻塞', review:'交付', retry:'重试', message:'消息', user:'用户', cancelled:'取消',
   delegate:'讨论委托', handover:'控制权交接', delivery:'通知投递',
+  handoff_started:'开始处理结果', handoff_unacknowledged:'结果尚未处理',
   worktree_merge:'工作树合并', worktree_cleanup:'工作树清理',
   rpc_idle:'无活动超时', command_idle:'命令无输出卡死', turn_timeout:'总耗时超时',
 };
 const timeoutLabels = new Map(['rpc_idle', 'command_idle', 'turn_timeout'].map(reason => [reason, eventLabels[reason]]));
 const mergeLabels = { merged:'已合入', skipped:'已跳过', conflict:'合并冲突', blocked:'合并受阻', failed:'合并失败' };
-const deliveryLabels = { pending:'等待投递唤醒通知', sent:'已投递唤醒通知', retry:'正在重试唤醒通知', failed:'唤醒通知投递失败' };
+const deliveryLabels = { pending:'等待投递通知', sent:'通知已送达', retry:'正在重试投递通知', failed:'通知投递失败' };
+const handoffLabels = {
+  awaiting:'通知已送达，等待负责对话处理', retry:'尚未开始处理，已安排再次提醒',
+  unacknowledged:'多次提醒后，负责对话仍未开始处理', started:'负责对话已开始处理',
+};
 const failedCommand = new Set(['failed', 'declined', 'interrupted']);
 
 export const hasText = value => typeof value === 'string' && !!value.trim();
@@ -143,8 +148,8 @@ function commandEntry(task, context, command = task.command, latest = true) {
 
 function eventTone(event) {
   if (event.kind === 'accepted') return 'ok';
-  if (event.kind === 'review') return 'review';
-  if (['blocked', 'retry', 'delivery'].includes(event.kind)) return 'failure';
+  if (event.kind === 'review' || event.kind === 'handoff_started') return 'review';
+  if (['blocked', 'retry', 'delivery', 'handoff_unacknowledged'].includes(event.kind)) return 'failure';
   if (event.kind === 'command') {
     const match = /^结束\s+(-?\d+|failed|declined|interrupted)\b/.exec(event.text || '');
     if (match) return Number(match[1]) === 0 ? 'ok' : 'failure';
@@ -207,10 +212,10 @@ function recordLink(task, { showTab }) {
   }]];
 }
 
-export function deliveryDiagnostic(error) {
+export function deliveryDiagnostic(error, label = '通知投递错误') {
   const block = el('div', null, 'delivery-error');
   const heading = el('div', null, 'section-line');
-  heading.append(el('h4', '唤醒投递错误'), copyButton(error, '投递错误'));
+  heading.append(el('h4', label), copyButton(error, label));
   block.append(heading, el('pre', error, 'raw-inline'));
   return block;
 }
@@ -295,6 +300,32 @@ function deliveryResult(task) {
   }]];
 }
 
+export function handoffEntry(task) {
+  const { status, kind, delegateOrigin, delivery, handoffState, handoffReminderAt, handoffStartedAt, handoffError } = task;
+  if (status !== 'review' && status !== 'blocked') return [];
+  const label = handoffLabels[handoffState] || (delivery === 'failed' ? deliveryLabels.failed : '');
+  if (!label) return [];
+  const needsAttention = handoffState === 'unacknowledged' || label === deliveryLabels.failed;
+  const title = status === 'blocked' || delegateOrigin ? '处理进度' : kind === 'discussion' ? '主对话审核进度' : '验收进度';
+  return [['result-handoff', { title, label, needsAttention, handoffReminderAt, handoffStartedAt, handoffError }, data => {
+    const root = section(data.title, data.needsAttention ? 'handoff-status attention-block' : 'handoff-status');
+    root.append(el('p', data.label));
+    if (data.handoffReminderAt) {
+      const next = el('p', '下次提醒 · ', 'handoff-detail');
+      next.append(time(data.handoffReminderAt, 'date'));
+      root.append(next);
+    }
+    if (data.handoffStartedAt) {
+      const started = el('p', '开始处理 · ', 'handoff-detail');
+      started.append(time(data.handoffStartedAt, 'date'));
+      root.append(started);
+    }
+    if (data.handoffError) root.append(deliveryDiagnostic(data.handoffError, '反重力处理错误'));
+    if (data.needsAttention) root.append(el('p', '回到负责这张单的主对话，请它继续处理本轮结果。', 'handoff-detail'));
+    return root;
+  }]];
+}
+
 function reviewDiff(task, { showTab }) {
   if (!hasDiff(task)) return [];
   return [['review-diff', [changeSummary(task), task.diffTruncated], ([{ count, added, deleted }, truncated]) => {
@@ -355,10 +386,10 @@ export function overviewEntries(task, context) {
     return [...overview, ...activeStep(task), ...commandEntry(task, context), ...timelineEntry(task.events, true), ...goal()];
   }
   if (task.status === 'review' || task.status === 'done') {
-    return [...overview, ...deliveryResult(task), ...reviewDiff(task, context), ...recordLink(task, context)];
+    return [...overview, ...handoffEntry(task), ...deliveryResult(task), ...reviewDiff(task, context), ...recordLink(task, context)];
   }
   if (interrupted.has(task.status)) {
-    return [...overview, ...interruption(task, []), ...commandEntry(task, context), ...recordLink(task, context)];
+    return [...overview, ...handoffEntry(task), ...interruption(task, []), ...commandEntry(task, context), ...recordLink(task, context)];
   }
   if (task.status === 'queued') return [...overview, ...queuedEntries(task, context), ...goal(true)];
   return [
@@ -452,13 +483,20 @@ export function diagnosticEntries(task, { onSelect }) {
       return root;
     }]);
   }
-  if (task.delivery || task.noticeId || task.deliveryError) {
-    entries.push(['delivery', [task.delivery, task.noticeId, task.deliveryError], ([delivery, noticeId, error]) => {
-      const root = section('投递诊断', 'delivery-diagnostics');
+  const { delivery, noticeId, deliveryError, handoffState, handoffReminderAt, handoffStartedAt, handoffError } = task;
+  if (delivery || noticeId || deliveryError || handoffState || handoffStartedAt || handoffError) {
+    const values = [
+      ['结果通知', deliveryLabels[delivery] || delivery], ['通知 ID', noticeId, 'raw'],
+      ['负责对话', handoffLabels[handoffState]], ['下次提醒', handoffReminderAt, 'time'],
+      ['开始处理', handoffStartedAt, 'time'],
+    ];
+    entries.push(['delivery', [values, deliveryError, handoffError], ([fields, transportError, processingError]) => {
+      const root = section('通知与处理', 'delivery-diagnostics');
       const list = el('dl', null, 'diagnostic-list');
-      patchFields(list, [['唤醒通知', deliveryLabels[delivery] || delivery], ['通知 ID', noticeId, 'raw']]);
+      patchFields(list, fields);
       if (list.childElementCount) root.append(list);
-      if (error) root.append(deliveryDiagnostic(error));
+      if (transportError) root.append(deliveryDiagnostic(transportError));
+      if (processingError) root.append(deliveryDiagnostic(processingError, '反重力处理错误'));
       return root;
     }]);
   }

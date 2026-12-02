@@ -4,11 +4,11 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { Codex, discussionInstructions, discussionSchema, instructions, outcome, resultSchema } from './codex.mjs';
 import { astra, codingProfile, sessionPermission, sol, terra } from './models.mjs';
-import { active, clip, now, tail, taskLabel, terminal } from './store.mjs';
+import { actionableNotice, active, clip, noticeRecipient, now, tail, taskLabel, terminal } from './store.mjs';
 import { inside, realWorkspacePath } from './paths.mjs';
-import { checkAdoption, checkContext } from './context.mjs';
+import { checkAdoption, checkContext, checkConversationAdoption, normalizeSourceTitle } from './context.mjs';
 import { recordDiff, recordFileChanges } from './diffs.mjs';
-import { requireDirectChild } from './lineage.mjs';
+import { conversationWorkspacePaths, requireDirectChild } from './lineage.mjs';
 import { renderTemplate } from './templates.mjs';
 import { captureWorktreeDiff, createWorktree, mergeWorktree, planWorktree, removeWorktree, worktreeCwd, worktreeRepo } from './worktrees.mjs';
 import { executionHost, executionLocation, remoteCwd, sessionTitle } from './execution.mjs';
@@ -20,6 +20,16 @@ const maxDependencyContext = 12000;
 const maxRecentCommands = 5;
 const stoppedResult = (summary, evidence = '', next = '') => ({ outcome: 'blocked', summary: clip(summary), evidence: clip(evidence), next: clip(next) });
 const worktreeBlocked = error => stoppedResult('任务 Worktree 不可用。', error.message, '请反重力核对并恢复原 Worktree 后续跑。');
+function canonicalPath(path) {
+  try { return realWorkspacePath(path); } catch { return path; }
+}
+
+const dispatchedAt = task => task.created || task.updated || '';
+const byDispatch = (a, b) => dispatchedAt(b).localeCompare(dispatchedAt(a)) || a.id.localeCompare(b.id);
+const adoptionTask = task => ({ id:task.id, title:task.title, status:task.status, kind:task.kind || 'execution',
+  host:task.host ?? null, cwd:task.cwd, executionCwd:task.executionCwd || task.cwd, threadId:task.threadId ?? null,
+  noticeId:task.noticeId ?? null, dependsOn:task.dependsOn || [], current:clip(task.current, 300),
+  updated:task.updated, created:task.created });
 const maxTimerMs = 2147483647;
 const timeoutKeys = ['idleTimeoutMs', 'commandTimeoutMs', 'timeoutMs'];
 function timeoutOptions(args, previous = {}) {
@@ -214,6 +224,7 @@ export class Supervisor {
       return this.store.view(known);
     }
     const t = { id, origin, host, cwd, title, goal, requestKey: a.requestKey, graphId, graphTitle, nodeLabel, dependsOn,
+      ...(host && Array.isArray(a.roots) ? { originRoots:a.roots.filter(root => typeof root === 'string' && isAbsolute(root)) } : {}),
       ...(templated ? { template, acceptanceCriteria: a.acceptanceCriteria, initialDifficulty: difficulty } : {}),
       ...(notifyGroup ? { notifyGroup, initialNotifyGroup: notifyGroup } : {}),
       kind, mode, worktree, ...(worktree ? { repoRoot: worktreeRepo(cwd) } : {}),
@@ -247,55 +258,71 @@ export class Supervisor {
         const discussion = t.kind === 'discussion';
         if (caller !== t.origin || t.status !== 'review' || t.delegateOrigin || t.awaitingDelegate)
           throw Error(discussion ? '讨论完成并交回控制权后，由发起派单的主对话开始审核。' : '任务交付后，由当前负责的对话开始验收。');
-        if (!discussion) {
-          if (!t.noticeId || a.expectedNotice !== t.noticeId) throw Error('开始验收时请提供这笔任务的当前事件 ID。');
-          if (t.reviewedNoticeId === t.noticeId) return this.store.view(t, true, a);
-          const reviewed = { ...t, reviewedNoticeId: t.noticeId };
-          this.store.persist(reviewed);
-          return this.store.view(reviewed, true, a);
-        }
-        const reviewPrompt = readReviewPrompt();
-        if (t.reviewedRunKey !== t.runKey) {
-          t.reviewedRunKey = t.runKey;
-          this.store.persist(t);
-        }
-        return { ...this.store.view(t, true, a), reviewPrompt };
+        if (!discussion && (!t.noticeId || a.expectedNotice !== t.noticeId))
+          throw Error('开始验收时请提供这笔任务的当前事件 ID。');
+        const reviewPrompt = discussion ? readReviewPrompt() : null;
+        const fields = discussion ? { reviewedRunKey:t.runKey } : { reviewedNoticeId:t.noticeId };
+        const reviewed = this.beginHandoff(t, fields);
+        const result = this.store.view(reviewed, true, a);
+        return discussion ? { ...result, reviewPrompt } : result;
+      }
+      if (a.acknowledge) {
+        if (!actionableNotice(t) || !a.expectedNotice) throw Error('开始处理时请提供这笔任务的当前事件 ID。');
+        if (noticeRecipient(t) !== caller) throw Error('这条通知应由当前负责的对话处理。');
+        if (t.status === 'review' && !t.delegateOrigin) throw Error('主对话请使用 review: true 开始审核或验收。');
+        return this.store.view(this.beginHandoff(t), true, a);
       }
       return this.store.view(t, true, a);
     }
-    if (a.review) throw Error('开始审核或验收需要指定单个任务 ID。');
+    if (a.review || a.acknowledge) throw Error('开始处理需要指定单个任务 ID。');
     const all = [...this.store.tasks.values()].filter(visible)
       .sort((a,b) => Number(terminal.has(a.status)) - Number(terminal.has(b.status)) || b.updated.localeCompare(a.updated));
     const offset = a.offset || 0;
     return { total:all.length, offset, tasks:all.slice(offset,offset+40).map(t => this.store.view(t)) };
   }
 
+  beginHandoff(task, fields = {}) {
+    const start = actionableNotice(task) && !task.handoffStartedAt;
+    if (!start && Object.entries(fields).every(([key, value]) => task[key] === value)) return task;
+    const next = { ...task, ...fields };
+    if (start) {
+      Object.assign(next, { handoffState:'started', handoffStartedAt:now(), handoffReminderAt:null, handoffError:'' });
+      next.events = [...task.events];
+      this.store.log(next, 'handoff_started', '负责的对话已打开本轮结果并开始处理。');
+    }
+    // Preserve the first delivery attempt when a manual check got here before agentapi returned.
+    this.store.persist(next, false, null, start && task.delivery === 'sent' ? { retryAt:0 } : null);
+    return next;
+  }
+
   adopt(a) {
     const caller = owner(a);
-    if (a.scope !== undefined || (!a.id && a.fromOrigin))
+    const conversation = a.scope === 'conversation';
+    if (conversation && (a.id !== undefined || a.fromOrigin !== undefined || a.includeRemote !== undefined))
+      throw Error('按原会话接管时，请使用标题选择，或让 Relay 查找候选。');
+    if (!conversation && (a.scope !== undefined || a.sourceTitle !== undefined || (!a.id && a.fromOrigin)))
       throw Error('跨对话接管须指定单笔任务 ID。');
+    if (conversation && !checkConversationAdoption(a)) throw Error('整批接管须由用户明确授权。');
     if (a.id && !checkAdoption(a)) throw Error('跨对话接管须由用户明确授权此任务。');
     if (!Array.isArray(a.roots) || !a.roots.length) throw Error('请在反重力项目中接管任务。当前对话没有挂载工作目录。');
-    const callerRoots = a.roots.map(root => {
-      try { return realWorkspacePath(root); } catch { return root; }
-    });
+    const callerRoots = a.roots.map(canonicalPath);
+    const mounted = new Map();
+    const inMountedWorkspace = path => {
+      if (!mounted.has(path)) {
+        const resolved = canonicalPath(path);
+        mounted.set(path, callerRoots.some(root => inside(root, resolved)));
+      }
+      return mounted.get(path);
+    };
     const inWorkspace = task => {
       if (task.host) return false;
       const path = task.repoRoot || task.cwd;
-      if (!path) return false;
-      let resolved = path;
-      try { resolved = realWorkspacePath(path); } catch { /* Keep stored path if directory moved. */ }
-      return callerRoots.some(root => inside(root, resolved));
+      return !!path && inMountedWorkspace(path);
     };
+    if (conversation) return this.adoptConversation(caller, normalizeSourceTitle(a.sourceTitle), inWorkspace, inMountedWorkspace);
     if (!a.id) {
-      const byOrigin = new Map();
-      for (const task of this.store.tasks.values()) {
-        if (task.origin === caller) continue;
-        if (!byOrigin.has(task.origin)) byOrigin.set(task.origin, []);
-        byOrigin.get(task.origin).push(task);
-      }
       const sessions = [];
-      for (const [origin, originTasks] of byOrigin) {
+      for (const [origin, originTasks] of this.adoptionSources(caller)) {
         const allowRemote = a.includeRemote !== false &&
           (a.includeRemote === true || originTasks.some(inWorkspace) || originTasks.every(t => !!t.host));
         const visible = originTasks.filter(t => (t.host ? allowRemote : inWorkspace(t)));
@@ -342,6 +369,93 @@ export class Supervisor {
       fromOrigin,
       tasks: [{ ...this.store.view(task), ...(task.noticeId ? { noticeId: task.noticeId } : {}) }],
     };
+  }
+
+  adoptionSources(caller) {
+    const sources = new Map();
+    for (const task of this.store.tasks.values()) {
+      if (task.origin === caller) continue;
+      if (!sources.has(task.origin)) sources.set(task.origin, []);
+      sources.get(task.origin).push(task);
+    }
+    return sources;
+  }
+
+  conversationAdoptionResult(caller, binding, adoptedCount) {
+    const tasks = binding.taskIds.map(id => this.store.tasks.get(id)).filter(task => task?.origin === caller);
+    const history = binding.historyIds.map(id => this.store.tasks.get(id))
+      .filter(task => task?.origin === binding.source && terminal.has(task.status));
+    return { adoptedCount, fromOrigin:binding.source, sourceTitle:binding.title, tasks:tasks.map(adoptionTask),
+      history:history.map(adoptionTask), historyCount:history.length };
+  }
+
+  async adoptConversation(caller, selectedTitle, inWorkspace, inMountedWorkspace) {
+    const existing = () => {
+      const binding = this.store.conversationAdoption(caller);
+      if (!binding) return null;
+      if (selectedTitle && selectedTitle !== binding.title) throw Error('本对话已接管另一条原会话。');
+      return this.conversationAdoptionResult(caller, binding, 0);
+    };
+    const repeated = existing();
+    if (repeated) return repeated;
+    const initialSources = this.adoptionSources(caller);
+    // Older SSH tasks lack their dispatch workspace. Ask the host about their original chats.
+    const legacy = [...initialSources].filter(([, tasks]) =>
+      !tasks.some(inWorkspace) && tasks.some(task => task.host && !task.originRoots?.length));
+    const legacyRoots = new Map(await Promise.all(legacy.slice(0, 12).map(async ([origin]) =>
+      [origin, await conversationWorkspacePaths(origin)])));
+    if (this.closing) throw Error('反重力正在关闭，进度已保存。');
+    const takenWhileReading = existing();
+    if (takenWhileReading) return takenWhileReading;
+    const sources = [];
+    let movedDuringLookup = false;
+    for (const [origin, initial] of initialSources) {
+      const latestTasks = initial.map(task => this.store.tasks.get(task.id)).filter(Boolean);
+      const tasks = latestTasks.filter(task => task.origin === origin);
+      if (tasks.length !== latestTasks.length) movedDuringLookup = true;
+      const localMatch = tasks.some(inWorkspace);
+      const roots = legacyRoots.get(origin) ?? [];
+      const access = task => {
+        if (!task.host) return inWorkspace(task) ? 'eligible' : 'outside';
+        if (task.originRoots?.length) return task.originRoots.some(inMountedWorkspace) ? 'eligible' : 'outside';
+        if (localMatch || roots.some(inMountedWorkspace)) return 'eligible';
+        return roots.length ? 'outside' : 'unknown';
+      };
+      const visible = tasks.filter(task => access(task) !== 'outside').sort(byDispatch);
+      if (!visible.length) continue;
+      const pending = visible.filter(task => !terminal.has(task.status));
+      const latest = visible[0];
+      const outsideCount = tasks.filter(task => !terminal.has(task.status) && access(task) === 'outside').length;
+      sources.push({ origin, latestTitle:normalizeSourceTitle(latest.title) || '未命名任务', lastDispatchedAt:dispatchedAt(latest),
+        pending, history:visible.filter(task => terminal.has(task.status)), outsideCount,
+        requiresSelection:!visible.some(task => access(task) === 'eligible') || pending.some(task => access(task) === 'unknown') });
+    }
+    sources.sort((a, b) => b.lastDispatchedAt.localeCompare(a.lastDispatchedAt) || a.origin.localeCompare(b.origin));
+    const labels = new Map();
+    for (const source of sources) labels.set(source.latestTitle, (labels.get(source.latestTitle) ?? 0) + 1);
+    const usedLabels = new Set();
+    for (const source of sources) {
+      const label = labels.get(source.latestTitle) === 1 ? source.latestTitle
+        : source.latestTitle + '（' + source.lastDispatchedAt + '）';
+      source.sourceTitle = label;
+      let index = 2;
+      while (usedLabels.has(source.sourceTitle)) source.sourceTitle = label + '（候选 ' + index++ + '）';
+      usedLabels.add(source.sourceTitle);
+    }
+    const pendingSources = sources.filter(source => source.pending.length > 0);
+    const candidates = pendingSources.length ? pendingSources : sources;
+    const chosen = selectedTitle ? sources.find(source => source.sourceTitle === selectedTitle) :
+      !movedDuringLookup && candidates.length === 1 && !candidates[0].requiresSelection ? candidates[0] : null;
+    if (!chosen) return { adoptedCount:0, tasks:[], history:[], historyCount:0,
+      candidates:candidates.map(({ origin, sourceTitle, latestTitle, lastDispatchedAt, pending, outsideCount }) =>
+        ({ origin, sourceTitle, latestTitle, lastDispatchedAt, pendingCount:pending.length, outsideCount,
+          taskTitles:pending.slice(0, 3).map(task => task.title) })) };
+    if (chosen.outsideCount) throw Error('原会话有未结束的任务在当前工作区之外。请挂载涉及的原工作区后重试。');
+    const binding = { source:chosen.origin, title:chosen.sourceTitle,
+      taskIds:chosen.pending.map(task => task.id), historyIds:chosen.history.map(task => task.id) };
+    this.store.adoptTasks(chosen.pending, caller, binding);
+    if (chosen.pending.length) this.schedule();
+    return this.conversationAdoptionResult(caller, binding, chosen.pending.length);
   }
 
   schedule() {
@@ -838,11 +952,12 @@ export class Supervisor {
     } else if (a.action === 'handover') {
       if (terminal.has(t.status) || (!main && !['queued', 'review', 'blocked', 'waiting_user'].includes(t.status)))
         throw Error('子代理须等待当前轮次结束后交接。主对话可收回未结束的讨论。');
+      const notify = !!t.delegateOrigin && ['review', 'blocked'].includes(t.status);
       t.delegateOrigin = null; t.awaitingDelegate = false;
       const note = a.note?.trim();
       if (note) t.handoff = { note, by: caller, at: now() };
       this.store.log(t, 'handover', main ? '主对话已收回讨论控制权' : '子代理已交还讨论控制权');
-      this.store.persist(t, !main && ['review', 'blocked'].includes(t.status));
+      this.store.persist(t, notify);
       if (t.status === 'queued') this.schedule();
     } else if (a.action === 'steer') {
       if (t.status !== 'running' || !run || !a.note?.trim()) throw Error('补充指令需要运行中的 Codex 和指令内容。');

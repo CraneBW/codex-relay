@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess
@@ -65,14 +66,35 @@ class MCP:
         if res.get("isError"): raise RuntimeError(res["content"][0]["text"])
         return res.get("structuredContent")
 
-    def scoped(self, name, args, origin=ORIGIN, *, user_input=None, approve=False):
+    def host_hook(self, name, args, origin, *, user_input=None):
         event={"conversationId":origin,"workspacePaths":[str(PROJECT)],"toolCall":{"name":name,"args":args},"stepIdx":3}
         if user_input is not None:
             event["lastUserInput"] = user_input
-        hook=json.loads(subprocess.check_output(["node","scripts/context.mjs"],cwd=ROOT,env=ENV,input=json.dumps(event),text=True))
+        return json.loads(subprocess.check_output(
+            ["node", "scripts/context.mjs"], cwd=ROOT, env=ENV, input=json.dumps(event), text=True,
+        ))
+
+    def scoped_args(self, name, args, origin, *, user_input=None, approve=False):
+        hook = self.host_hook(name, args, origin, user_input=user_input)
         if hook["decision"] != "allow" and not (approve and hook["decision"] == "force_ask"):
             raise RuntimeError(hook.get("reason", "宿主拒绝或尚未确认工具调用"))
-        return self.call(name,{**args,**hook["overwrite"]})
+        return {**args, **hook.get("overwrite", {})}
+
+    def scoped(self, name, args, origin=ORIGIN, *, user_input=None, approve=False):
+        return self.call(name, self.scoped_args(name, args, origin, user_input=user_input, approve=approve))
+
+    def lazy(self, name, args, origin=ORIGIN, *, user_input=None, string_args=True):
+        broker = "call_mcp_tool"
+        config = json.loads((ROOT / "hooks.json").read_text())["codex-relay-context"]
+        assert config["enabled"] and any(re.search(rule["matcher"], broker) for rule in config["PreToolUse"])
+        payload = json.dumps(args) if string_args else args
+        wrapper = {"ServerName": "codex-relay_relay", "ToolName": name, "Arguments": payload}
+        forwarded = self.scoped_args(broker, wrapper, origin, user_input=user_input)
+        assert forwarded["ServerName"] == wrapper["ServerName"]
+        assert forwarded["ToolName"] == name
+        nested = forwarded["Arguments"]
+        assert isinstance(nested, type(payload))
+        return self.call(name, json.loads(nested) if string_args else nested)
 
     def dispatch(self,key,goal,mode="write"):
         return self.scoped("relay_dispatch",{"requestKey":key,"title":key,"goal":goal,"difficulty":"simple","mode":mode})

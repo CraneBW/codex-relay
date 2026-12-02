@@ -19,7 +19,7 @@ process.env.CODEX_RELAY_SOCKET_DIR = join(base, 'socket');
 mkdirSync(process.env.CODEX_RELAY_SOCKET_DIR, { mode: 0o700 });
 writeFileSync(join(process.env.CODEX_RELAY_SOCKET_DIR, 'context.key'), 'k'.repeat(32), { mode: 0o600 });
 process.on('exit', () => rmSync(base, { recursive: true, force: true }));
-const { sign, signAdoption } = await import('../src/context.mjs');
+const { sign, signAdoption, signConversationAdoption } = await import('../src/context.mjs');
 const { Store } = await import('../src/store.mjs');
 const { Supervisor } = await import('../src/supervisor.mjs');
 
@@ -593,6 +593,22 @@ test('adoption transfers only the explicitly authorized task and keeps dependenc
   assert.deepEqual(pending.tasks.map(task => task.id), [discQueued.id]);
   assert.equal(f.store.tasks.get(discQueued.id).awaitingDelegate, false);
   assert.ok(f.supervisor.started.includes(discQueued.id));
+});
+
+test('simultaneous conversation adoptions do not transfer newly claimed tasks twice', async t => {
+  const f = fixture(t);
+  const task = await f.dispatch({ mode: 'read' });
+  const third = '11111111-2222-4333-8444-555555555555';
+  const request = caller => {
+    const context = f.context(caller);
+    return { ...context, scope:'conversation', adoptionProof:signConversationAdoption(caller, context.roots) };
+  };
+  const requests = [request(other), request(third)];
+  const results = await Promise.all(requests.map(args => f.supervisor.adopt(args)));
+  const winner = results.findIndex(result => result.adoptedCount === 1);
+  assert.notEqual(winner, -1);
+  assert.equal(results[1 - winner].adoptedCount, 0);
+  assert.equal(f.store.tasks.get(task.id).origin, requests[winner].origin);
 });
 
 test('adoption hook signs one task and asks the host when the directive is ambiguous', t => {

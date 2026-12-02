@@ -1,5 +1,5 @@
 import { button, el, interrupted, patch, plainPreview, queueText, stateBadge, statusLabel, time, withKeys } from './ui.mjs';
-import { field, hasText, interruption, sameText, section, taskOverviewEntry } from './content.mjs';
+import { field, handoffEntry, hasText, interruption, sameText, section, taskOverviewEntry } from './content.mjs';
 import { prose } from './markdown.mjs';
 
 const speakers = { main:'反重力 · 主对话', subagent:'反重力 · 子代理', astra:'Astra Max' };
@@ -175,6 +175,7 @@ export function discussionEntries(task, tab, { state, onDiscussionWindow }) {
     if (interrupted.has(task.status)) latest.push(...interruption(task));
     latest.push(taskOverviewEntry(task));
     if (!interrupted.has(task.status)) latest.push(...progressEntry(task, rounds.length, capped));
+    latest.push(...handoffEntry(task));
   }
   const result = task.result;
   const last = rounds.at(-1)?.messages.at(-1)?.[1];

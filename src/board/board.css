@@ -325,6 +325,8 @@ button.group-badge:hover { color: var(--accent); background: var(--selection) }
 .task-overview { --panel-tone: var(--accent); --panel-tint: 8% }
 .review-diff { --panel-tone: var(--token-input); --panel-tint: 7% }
 .current-step { --panel-tone: var(--review); --panel-tint: 10% }
+.handoff-status { --panel-tone: var(--model-antigravity); --panel-tint: 8% }
+.handoff-detail { margin-top: 5px; color: var(--muted); overflow-wrap: anywhere }
 .attention-block, .queue-block { --panel-tone: var(--warning) }
 .attention-block { --panel-tint: 12% }
 .queue-block { --panel-tint: 8% }

@@ -47,7 +47,7 @@ const server = net.createServer(socket => {
     for (const controller of active.values()) controller?.abort();
   });
   async function respond({ id, method: wireMethod, args = {} }, legacy) {
-    const method = typeof wireMethod === 'string' ? wireMethod.replace(/^v[23]\//, '') : wireMethod;
+    const method = typeof wireMethod === 'string' ? wireMethod.replace(/^v[2345]\//, '') : wireMethod;
     const controller = method === 'board' && args?.revision ? new AbortController() : null;
     active.set(id, controller);
     let response;
@@ -57,8 +57,9 @@ const server = net.createServer(socket => {
       if (method === 'dispatch') result = await supervisor.dispatch(args);
       else if (method === 'discuss') result = await supervisor.dispatch(args, true);
       else if (method === 'control') result = await supervisor.control(args);
-      else if (method === 'adopt') result = supervisor.adopt(args);
+      else if (method === 'adopt') result = await supervisor.adopt(args);
       else if (method === 'inspect') result = supervisor.inspect(args);
+      else if (method === 'handoffStop') result = notices.onStop(args);
       else if (method === 'templates') result = { templates: listTemplates() };
       else if (method === 'board') {
         if (controller) await store.wait(args.revision, controller.signal);
@@ -131,5 +132,6 @@ async function quit() {
 process.on('SIGTERM', () => void quit());
 process.on('SIGINT', () => void quit());
 await supervisor.recover();
+notices.recover();
 prune();
 if (!quitting) server.listen(socketPath, () => { chmodSync(socketPath, 0o600); notices.signal(); });
