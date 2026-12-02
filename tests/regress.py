@@ -523,9 +523,16 @@ def check_board_filters(m):
         assert task in {t['id'] for t in data['tasks']}, query
         assert data['total'] == base['total'] and data['workspaces'] == base['workspaces']
         assert data['graphs'] == [] and data['hasGraphs'] and data['selected']['id'] == task
-    attention = m.call('relay_board_changes', {'filter': 'attention', 'query': f'{task} auto', 'includeGraphs': True})
+    def graph_pair():
+        unfiltered = m.call('relay_board_changes', selected)
+        attention = m.call('relay_board_changes', {'filter': 'attention', 'query': f'{task} auto', 'includeGraphs': True})
+        # A notification can be acknowledged between reads, changing a graph node's delivery and updated fields.
+        if unfiltered['revision'] == attention['revision']:
+            return unfiltered['graphs'], attention
+
+    graphs, attention = until(graph_pair)
     assert attention['filteredTotal'] == 1 and attention['tasks'][0]['id'] == task
-    assert attention['graphs'] == base['graphs']
+    assert attention['graphs'] == graphs
     for args in ({'filter': 'active'}, {'filter': 'done'}, {'query': f'{task} untrusted'}, {'workspace': str(PROJECT / 'left-peer')}):
         data = m.call('relay_board_changes', {'query': task, **selected, **args})
         assert not data['tasks'] and data['filteredTotal'] == 0 and data['selected']['id'] == task, args
