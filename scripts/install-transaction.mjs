@@ -82,6 +82,26 @@ export async function workerInfo(socketDir) {
   });
 }
 
+function isLegacyNodeProcess(pid, entry) {
+  if (process.platform === 'linux') {
+    const proc = '/proc/' + pid;
+    try {
+      // Node 24 names its main thread MainThread. Linux comm is a thread
+      // label; the kernel exposes the executable and precise argv separately.
+      const executable = readlinkSync(proc + '/exe').replace(/ \(deleted\)$/, '');
+      const argv = readFileSync(proc + '/cmdline', 'utf8').split('\0');
+      return basename(executable) === 'node' && argv.length === 3 && argv[1] === entry && argv[2] === '';
+    } catch (error) {
+      if (error.code === 'ENOENT' || error.code === 'ESRCH') return false;
+      throw Error('无法核对此安装的旧版 MCP 进程（PID ' + pid + '）· ' + error.message);
+    }
+  }
+  // ps flattens argv on macOS. Confirm the executable independently so an
+  // editor or shell displaying this command cannot be mistaken for Relay.
+  const command = spawnSync('/bin/ps', ['-ww', '-p', pid, '-o', 'comm='], { encoding:'utf8' });
+  return command.status === 0 && basename(command.stdout.trim()) === 'node';
+}
+
 // Legacy MCPs lazily resolve board.html through the mutable plugin path and
 // never negotiate a build ID. Their published launcher execs node with exactly
 // one absolute script argument. Use only processes owned by this user.
@@ -96,10 +116,7 @@ export function assertLegacyMcpStopped(destination) {
     let instance;
     try { instance = realpathSync.native(match[2]); } catch { continue; }
     if (instance !== root) continue;
-    // ps flattens argv on macOS. Confirm the executable independently so an
-    // editor or a shell displaying this command cannot be mistaken for Relay.
-    const command = spawnSync('/bin/ps', ['-ww', '-p', match[1], '-o', 'comm='], { encoding:'utf8' });
-    if (command.status === 0 && basename(command.stdout.trim()) === 'node')
+    if (isLegacyNodeProcess(match[1], match[2] + '/dist/server.cjs'))
       throw Error('此安装的旧版 MCP 仍在运行（PID ' + match[1] + '）。请退出对应的 Antigravity 会话，再重试安装。');
   }
 }
