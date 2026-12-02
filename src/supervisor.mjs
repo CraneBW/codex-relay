@@ -23,6 +23,39 @@ const maxRecentCommands = 5;
 const stoppedResult = (summary, evidence = '', next = '') => ({ outcome: 'blocked', summary: clip(summary), evidence: clip(evidence), next: clip(next) });
 const worktreeBlocked = error => stoppedResult('任务 Worktree 不可用。', error.message, '请反重力核对并恢复原 Worktree 后续跑。');
 const taskDraft = task => ({ ...task, events:[...(task.events ?? [])] });
+
+function hasRunMarker(turn, marker) {
+  const text = turn.items?.find(item => item.type === 'userMessage')?.content?.find(part => part.type === 'text')?.text;
+  return text === marker || text?.startsWith(marker + '\n');
+}
+
+async function findOriginalTurn(rpc, task, marker) {
+  let cursor;
+  const seen = new Set();
+  do {
+    const page = await rpc.request('thread/turns/list', { threadId:task.threadId, limit:20,
+      itemsView:'full', sortDirection:'desc', ...(cursor ? { cursor } : {}) });
+    const turn = page.data.find(turn => turn.id === task.turnId || hasRunMarker(turn, marker));
+    if (turn) return turn;
+    cursor = page.nextCursor;
+    if (cursor && seen.has(cursor)) throw Error('Codex 重复返回历史分页游标。');
+    seen.add(cursor);
+  } while (cursor && !task.intent);
+}
+
+// Older local workers only recorded turnPending after receiving a completion (false).
+function needsReconciliation(task) {
+  if (task.turnPending || task.resumePlan) return true;
+  return !task.turnIntent && !!task.threadId &&
+    ['Codex 执行中断。', 'Codex 需要反重力处理。', '执行意外停止。'].includes(task.result?.summary);
+}
+
+function discussionReply(task, result) {
+  if (task.kind === 'discussion' && result?.disagreement !== undefined)
+    return { key:task.runKey + '/reply', speaker:'Astra Max', actor:'astra',
+      text:[result.summary, result.evidence, result.disagreement, result.next].filter(Boolean).join('\n\n') };
+  return null;
+}
 function canonicalPath(path) {
   try { return realWorkspacePath(path); } catch { return path; }
 }
@@ -280,7 +313,8 @@ export class Supervisor {
       status: 'queued', current: '等待执行', created: dispatched.toISOString(), updated: now(),
       sessionName: sessionTitle(title, dispatched),
       startedAt: null, finishedAt: null, turns: 0,
-      lease: false, threadId: null, turnId: null, runKey: randomUUID(), prompt: goal, events: [], command: null, commands: [],
+      lease: false, threadId: null, turnId: null, turnPending: false, turnIntent:'original',
+      runKey: randomUUID(), prompt: goal, events: [], command: null, commands: [],
       result: null, savedOutcome: null, intent: null, delivery: null, noticeId: null };
     if (discussion) {
       Object.assign(t, { initialDelegate, initialDelegateOrigin, delegateOrigin: initialDelegateOrigin,
@@ -690,6 +724,8 @@ export class Supervisor {
     let closed;
     const run = { end, ended, closed: new Promise(resolve => { closed = resolve; }), final: '', rpc: null,
       commandIds: new Set(), activeCommands: new Map(), fileChangeIds: new Set() };
+    // A completion can arrive during thread/resume or a paginated history read.
+    if (t.recovering) run.completions = new Map();
     this.runs.set(t.id, run);
     try {
       let cwd = t.host ? t.executionCwd || t.cwd : t.cwd;
@@ -758,46 +794,60 @@ export class Supervisor {
       const marker = '[codex-relay:' + t.runKey + ']';
       let live;
       if (t.recovering) {
-        const history = await rpc.request('thread/turns/list', { threadId: t.threadId, limit: 6, itemsView: 'full', sortDirection: 'desc' });
-        const prior = history.data.find(turn => turn.id === t.turnId || turn.items.some(i =>
-          i.type === 'userMessage' && i.content.some(c => c.type === 'text' && c.text.includes(marker))));
+        // A legacy SSH retryNote supplemented recovery. It never identified a new turn.
+        if (t.retryNote && !t.resumePlan) t.resumePlan = { kind:'recover' };
+        delete t.retryNote;
+        let prior = await findOriginalTurn(rpc, t, marker);
+        if (t.intent) return;
+        prior = run.completions.get(prior?.id ?? t.turnId) ?? prior ??
+          [...run.completions.values()].find(turn => hasRunMarker(turn, marker));
+        delete run.completions;
         if (prior) this.recordTurn(t, run, prior.id);
-        if (prior?.status === 'completed') {
-          const text = prior.items.filter(i => i.type === 'agentMessage').at(-1)?.text;
-          t.savedOutcome = outcome(text) || stoppedResult('已找到结束的执行轮次，需要反重力核对结果。', text);
-          t.turnPending = false;
-          delete t.retryNote;
+        const interrupted = ['interrupted', 'failed'].includes(prior?.status) && (t.resumePlan || t.turnIntent === 'followup');
+        // A replacement app-server can be idle with the disconnected turn still recorded as inProgress.
+        const idleFollowup = t.resumePlan?.kind === 'followup' && prior?.status === 'inProgress' && data.thread.status?.type === 'idle';
+        if (prior?.status === 'completed' || interrupted || idleFollowup) {
+          const text = prior.items?.filter(i => i.type === 'agentMessage').at(-1)?.text ?? run.final;
+          t.savedOutcome = prior.status === 'completed' ? outcome(text) || stoppedResult('已找到结束的执行轮次，需要反重力核对结果。', text)
+            : stoppedResult('Codex 轮次' + (prior.status === 'failed' ? '失败' : '中断'), prior.error?.message || text);
+          t.turnPending = false; t.recovering = false;
           this.store.persist(t); return;
         }
         if (prior?.status === 'inProgress' && data.thread.status?.type === 'active') {
           live = prior;
+        } else if (t.resumePlan || (t.turnPending && t.turnIntent === 'followup') || (!prior && (t.turnPending || t.turnId))) {
+          // An uncertain submission may have produced effects even if history is incomplete.
+          t.turnPending = true;
+          throw Error('原会话中尚未确认本轮结束。请核对原轮次后用 recover 重连。');
         }
       }
       if (t.intent) return;
+      run.watchingTurn = true;
       this.watchTurn(t, run);
       if (!live) {
         const recovery = t.recovering ? (t.host ? '\n上次执行连接中断。' : '\n上次应用退出中断了执行。') +
           '先核对已有改动、进程和测试结果，再继续未完成的步骤。' : '';
         const context = initialPrompt ? this.dependencyContext(t) : '';
-        const retry = t.retryNote ? '\n本次重连补充：\n' + t.retryNote : '';
         this.store.log(t, 'model', model + ' · ' + t.effort);
         // Keep workspace-write's writable roots and network access from the thread configuration.
         const sandboxOverride = sandbox === 'danger-full-access' ? { sandboxPolicy:{ type:'dangerFullAccess' } } : {};
-        if (t.host) {
-          t.turnPending = true;
-          this.store.persist(t);
-        }
+        t.turnPending = true;
+        this.store.persist(t);
+        // thread/resume may replay an old completion after turn/start was sent but before its reply.
+        run.completions = new Map();
         const start = await rpc.request('turn/start', { threadId: t.threadId, model, effort: t.effort,
           approvalPolicy, ...sandboxOverride,
-          input: [{ type: 'text', text: marker + '\n' + withoutReview(t.prompt) + context + recovery + retry }], outputSchema: discussion ? discussionSchema : resultSchema });
+          input: [{ type: 'text', text: marker + '\n' + withoutReview(t.prompt) + context + recovery }], outputSchema: discussion ? discussionSchema : resultSchema });
         this.recordTurn(t, run, start.turn.id);
+        const completed = run.completions.get(start.turn.id);
+        delete run.completions;
+        if (completed) this.message(t, run, { method:'turn/completed', params:{ turn:completed } });
       } else {
         for (const item of live.items || []) {
           if (item.type === 'commandExecution' && item.status === 'inProgress' && !run.activeCommands.has(item.id))
             this.message(t, run, { method: 'item/started', params: { turnId: live.id, item } });
         }
       }
-      delete t.retryNote;
       t.recovering = false;
       if (!t.intent) { t.status = 'running'; if (t.current === '正在连接 Codex' || t.current === '核对退出前的执行记录') t.current = 'Codex 正在执行'; }
       this.store.persist(t);
@@ -913,7 +963,14 @@ export class Supervisor {
       return;
     }
     if (p.turnId && t.turnId && p.turnId !== t.turnId) return;
+    if (run.completions && method === 'turn/completed') {
+      run.completions.set(p.turn.id, p.turn);
+      return;
+    }
+    if (!run.watchingTurn && (method === 'turn/completed' || method === 'turn/started')) return;
     if (method === 'turn/started') {
+      if (run.completions && !hasRunMarker(p.turn, '[codex-relay:' + t.runKey + ']')) return;
+      if (!run.completions && run.turnId !== p.turn.id) return;
       this.recordTurn(t, run, p.turn.id); this.store.persist(t);
       if (t.intent) void this.interrupt(t, run);
       return;
@@ -1048,6 +1105,15 @@ export class Supervisor {
       this.store.log(t, 'cancelled', intent.details || t.current);
     } else if (intent?.kind === 'takeover') {
       t.status = 'host'; t.current = '反重力正在临时排障'; this.store.log(t, 'host', intent.details);
+    } else if ((!intent || intent.kind === 'shutdown') && t.resumePlan?.kind === 'followup' && !t.turnPending && t.savedOutcome) {
+      // Commit the handoff before the new RPC. Crash recovery will now search for the new marker.
+      const plan = t.resumePlan;
+      const reply = discussionReply(t, t.savedOutcome);
+      if (reply) this.store.persist(t, false, reply);
+      message = plan.question ?? null;
+      t.runKey = plan.runKey; t.prompt = plan.prompt; t.turnId = null; t.turnIntent = 'followup';
+      t.recovering = false; t.status = 'queued'; t.current = '等待执行追加指令';
+      delete t.resumePlan;
     } else if (intent?.kind === 'native' || intent?.kind === 'stall' || t.savedOutcome) {
       t.result = ['native', 'stall'].includes(intent?.kind) ? intent.details : t.savedOutcome;
       if (intent?.kind === 'stall') {
@@ -1058,11 +1124,9 @@ export class Supervisor {
         }
       }
       t.status = t.result.outcome === 'done' ? 'review' : 'blocked';
+      if (!t.turnPending && t.resumePlan?.kind === 'recover') delete t.resumePlan;
       t.current = t.result.summary; this.store.log(t, t.status, t.current); notify = true;
-      if (t.kind === 'discussion' && t.savedOutcome && t.result.disagreement !== undefined) {
-        message = { key:t.runKey+'/reply', speaker:'Astra Max', actor:'astra',
-          text:[t.result.summary,t.result.evidence,t.result.disagreement,t.result.next].filter(Boolean).join('\n\n') };
-      }
+      if (t.savedOutcome) message = discussionReply(t, t.result);
     } else if (intent?.kind === 'shutdown' || afterCrash) {
       t.status = 'queued'; t.recovering = true; t.current = '已保存，重开后继续原任务';
     } else {
@@ -1245,6 +1309,8 @@ export class Supervisor {
     if (main && t.reviewRequired && t.status === 'review' && ['accept', 'resume'].includes(a.action) && t.reviewedRunKey !== t.runKey)
       throw Error('请先用 relay_inspect(id, review: true) 开始本轮主对话审核。');
     if (a.note !== undefined) a = { ...a, note: withoutReview(a.note) };
+    if (a.resumeIntent !== undefined && (a.action !== 'resume' || !['recover', 'followup'].includes(a.resumeIntent)))
+      throw Error('resumeIntent 仅用于 resume，取值为 recover 或 followup。');
     if (a.action !== 'resume' && (a.permission !== undefined || a.sandbox !== undefined || a.approvalPolicy !== undefined))
       throw Error('会话权限参数仅用于 resume。');
     if (a.action !== 'resume' && timeoutKeys.some(key => a[key] !== undefined)) throw Error('超时参数仅用于 resume。');
@@ -1293,12 +1359,14 @@ export class Supervisor {
       if (t.status !== 'queued' || !t.awaitingDelegate) throw Error('讨论当前未等待子代理认领。');
       t.delegateOrigin = caller; t.awaitingDelegate = false;
       const note = a.note?.trim();
+      const nextTurn = t.resumePlan?.kind === 'followup' ? t.resumePlan : t;
       if (note) {
         if (!t.threadId) t.initialRunKey = t.runKey;
-        t.prompt += '\n\n反重力子代理认领时补充的材料\n' + note;
+        nextTurn.prompt += '\n\n反重力子代理认领时补充的材料\n' + note;
+        if (nextTurn.question) nextTurn.question.text = nextTurn.prompt;
       }
       this.store.log(t, 'delegate', '直系子代理已认领讨论 ' + caller);
-      this.store.persist(t, false, note ? { key:t.runKey+'/question', speaker:'反重力', actor:'main', text:t.prompt, amend:true } : null);
+      this.store.persist(t, false, note && nextTurn === t ? { key:t.runKey+'/question', speaker:'反重力', actor:'main', text:t.prompt, amend:true } : null);
       this.schedule();
     } else if (a.action === 'handover') {
       if (terminal.has(t.status) || (!main && !['queued', 'review', 'blocked', 'waiting_user'].includes(t.status)))
@@ -1364,6 +1432,18 @@ export class Supervisor {
       const reopening = t.status === 'done';
       if (!(['host', 'blocked', 'waiting_user', 'review'].includes(t.status) || reopening && t.threadId) || !a.note?.trim())
         throw Error('继续任务需要原任务和具体的新线索或用户答复。');
+      if (a.resumeIntent === 'recover' && ['done', 'review'].includes(t.status) && !needsReconciliation(t))
+        return this.store.view(t, true);
+      const reconciling = needsReconciliation(t) || a.resumeIntent === 'recover';
+      if (reconciling && !t.threadId) throw Error('原任务还没有可核对的 Codex 会话。');
+      const prompt = discussion ? `反重力${main ? '主对话' : '子代理'}对上一轮的追问或新证据：\n` + a.note
+        : reconciling ? '本轮仅执行追加工作。\n继续指令：' + a.note
+        : '反重力已处理上一阶段。原目标：' + t.goal + '\n继续指令：' + a.note;
+      const handedBack = ['host', 'waiting_user'].includes(t.status) ||
+        t.result?.summary?.startsWith('Codex 正在等待处理 ');
+      const followup = a.resumeIntent === 'followup' || (!a.resumeIntent && (!reconciling || handedBack));
+      if (followup && t.resumePlan?.kind === 'followup' && t.resumePlan.prompt !== prompt)
+        throw Error('原会话已有待执行的追加指令。请先用 recover 重连。');
       const access = taskPermission(a, t.mode, discussion, t);
       const timeouts = timeoutOptions(a, t.timeouts);
       const notifyGroup = a.notifyGroup === undefined ? t.notifyGroup : checkedNotifyGroup(a.notifyGroup);
@@ -1397,18 +1477,22 @@ export class Supervisor {
           t.worktreePath = null; t.worktreeCleanedAt = null; t.worktreeCleanupError = null;
         }
       }
-      const reconciling = !!(t.host && t.turnPending);
-      if (reconciling) t.retryNote = a.note;
-      else {
-        t.prompt = discussion ? `反重力${main ? '主对话' : '子代理'}对上一轮的追问或新证据：\n` + a.note
-          : '反重力已处理上一阶段。原目标：' + t.goal + '\n继续指令：' + a.note;
-        t.runKey = randomUUID(); t.turnId = null;
+      const nextKey = followup ? t.resumePlan?.runKey ?? randomUUID() : null;
+      const question = discussion && followup ? { key:nextKey + '/question', speaker:'反重力',
+        actor:main ? 'main' : 'subagent', text:a.note } : null;
+      if (reconciling) {
+        if (t.resumePlan?.kind !== 'followup')
+          t.resumePlan = followup ? { kind:'followup', runKey:nextKey, prompt, question } : { kind:'recover' };
+        t.turnPending = true;
+      } else {
+        t.prompt = prompt; t.turnIntent = 'followup';
+        t.runKey = nextKey; t.turnId = null;
       }
       t.intent = null; t.recovering = reconciling; t.status = 'queued'; t.current = '等待继续执行';
       t.result = null; t.noticeId = null; t.delivery = null; t.deliveryError = '';
       delete t.reviewedNoticeId;
       this.store.log(t, 'host', a.note);
-      this.store.persist(t, false, discussion ? { key:t.runKey+'/question', speaker:'反重力', actor:main ? 'main' : 'subagent', text:a.note } : null);
+      this.store.persist(t, false, reconciling ? null : question);
       this.schedule();
     } else if (a.action === 'ask_user') {
       if (!['blocked', 'host', 'review', 'waiting_user'].includes(t.status) || !a.note?.trim()) throw Error('请先接手阻塞，并提供需要用户回答的问题。');

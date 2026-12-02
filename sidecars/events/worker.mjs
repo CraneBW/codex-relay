@@ -3,7 +3,7 @@ import { chmodSync, lstatSync, mkdirSync, unlinkSync, writeFileSync } from 'node
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { dataDir, dataLockName, socketDir, socketPath } from '../../src/paths.mjs';
+import { dataDir, dataLockName, socketDir, socketPath, workerSocketDir } from '../../src/paths.mjs';
 import { Store } from '../../src/store.mjs';
 import { Supervisor } from '../../src/supervisor.mjs';
 import { Notices } from '../../src/notices.mjs';
@@ -11,6 +11,7 @@ import { contextKey } from '../../src/context.mjs';
 import { listTemplates } from '../../src/templates.mjs';
 
 process.umask(0o077);
+if (socketDir !== workerSocketDir) throw Error('套接字目录已由旧 worker 占用：' + socketDir + '。退出旧 worker 后重启会使用 ' + workerSocketDir);
 mkdirSync(socketDir, { recursive: true, mode: 0o700 });
 const directory = lstatSync(socketDir);
 if (!directory.isDirectory() || directory.uid !== process.getuid()) throw Error('套接字目录的所有者不匹配。');

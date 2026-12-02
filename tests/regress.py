@@ -1585,7 +1585,7 @@ def check_worktree_recovery(m, worker):
     return worker
 
 
-def check_stale_worker():
+def check_stale_worker(entrypoint='dist/server.cjs'):
     directory = TEMP / 'socket'
     directory.mkdir(mode=0o700)
     path = directory / 'events.sock'
@@ -1593,14 +1593,14 @@ def check_stale_worker():
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(str(path)); server.listen(); server.settimeout(8)
     def respond():
-        for response in ({'result': {'total': 0}}, {'error': '未知方法。'}) * 2:
+        for response in ({'result': {'total': 0}}, {'error': '未知方法。'}) * 3:
             with server.accept()[0] as connection:
                 with connection.makefile() as reader:
                     requests.append(json.loads(reader.readline()))
                 connection.sendall(json.dumps(response).encode() + b'\n')
     responder = threading.Thread(target=respond, daemon=True)
     responder.start()
-    m = MCP()
+    m = MCP(entrypoint)
     try:
         rejected(lambda: m.call('relay_dispatch', {'requestKey':'stale','title':'stale','goal':'QUICK',
             'host':'fixture-arch', 'cwd':str(PROJECT)}), '仍在使用旧版')
@@ -1609,9 +1609,12 @@ def check_stale_worker():
         rejected(lambda: m.call('relay_adopt', {'scope': 'conversation'}), '仍在使用旧版')
         assert requests[2]['method'] == 'board' and requests[2]['args']['summaryOnly']
         assert requests[3]['method'] not in ('adopt', 'v2/adopt', 'v3/adopt', 'v4/adopt')
+        rejected(lambda: m.call('relay_control', dict(id=str(uuid.uuid4()), action='resume',
+            note='新线索', resumeIntent='followup')), '仍在使用旧版')
+        assert requests[5]['method'] == 'v6/control'
     finally:
         m.close(); responder.join(timeout=9); server.close(); path.unlink()
-    print('PASS an unreloaded worker rejects SSH dispatch and conversation adoption')
+    print('PASS an unreloaded worker rejects SSH dispatch, conversation adoption and explicit follow-ups')
 
 
 def check_review_prompt(m):
@@ -1744,6 +1747,124 @@ def check_target_coordination(m):
     until(lambda: m.inspect(waiting)["status"] == "review", timeout=14)
     m.control(waiting, "accept")
     print("PASS local/SSH target writer exclusion, independent reader, partitioned stop and confirmed reconnect")
+
+def check_resume_reconciliation(entrypoint='dist/server.cjs'):
+    worker = start_worker()
+    m = MCP(entrypoint)
+    db_path = TEMP / 'state/tasks.sqlite'
+
+    def snapshot(task):
+        with sqlite3.connect(db_path) as db:
+            return json.loads(db.execute('SELECT body FROM tasks WHERE id=?', (task,)).fetchone()[0])
+
+    def restart(edit=None):
+        nonlocal worker
+        worker.kill()
+        worker.wait(timeout=10)
+        if edit:
+            with sqlite3.connect(db_path) as db:
+                task, record = edit
+                db.execute('UPDATE tasks SET body=? WHERE id=?', (json.dumps(record), task))
+        worker = start_worker()
+        def listening():
+            with socket.socket(socket.AF_UNIX) as probe:
+                return probe.connect_ex(str(TEMP / 'socket/events.sock')) == 0
+        until(listening)
+
+    def wait_state(task, state):
+        return until(lambda: (v if (v := m.inspect(task))['status'] == state else None))
+
+    try:
+        for host in ['local', 'fixture-arch']:
+            def dispatch(goal):
+                return m.scoped('relay_dispatch', dict(requestKey=host + '-' + goal, host=host, cwd=str(PROJECT),
+                    title='丢失完成事件', goal=goal, mode='read', idleTimeoutMs=30000))['id']
+
+            # The server performed the work before acknowledging turn/start. Only the marker survives.
+            task = dispatch('DROP_START_ACK')
+            stopped = wait_state(task, 'blocked')
+            record = snapshot(task)
+            assert record['turnPending'] and record['turnId'] is None
+            thread = stopped['threadId']
+            history = TEMP / (thread + '.history')
+            original, = json.loads(history.read_text())
+            assert original['items'][0]['content'][0]['text'].startswith('[codex-relay:' + record['runKey'] + ']\n')
+            noise = [dict(id=str(uuid.uuid4()), status='completed', items=[dict(type='userMessage',
+                content=[dict(type='text', text='copied ' + original['items'][0]['content'][0]['text'])])]) for _ in range(25)]
+            history.write_text(json.dumps(noise))
+            if host == 'local':
+                del record['turnPending']  # pre-R10 local worker
+            else:
+                record.update(status='queued', recovering=True, retryNote='重连', result=None, noticeId=None)
+            del record['turnIntent']
+            restart((task, record))
+            if host == 'local':
+                m.control(task, 'resume', '核对原轮次')
+            blocked = wait_state(task, 'blocked')
+            assert '尚未确认本轮结束' in blocked['result']['evidence'] and json.loads(history.read_text()) == noise
+            history.write_text(json.dumps([original, *noise]))
+            m.control(task, 'resume', '核对原轮次')
+            review = wait_state(task, 'review')
+            assert review['threadId'] == thread and review['turnId'] == original['id'] and review['turns'] == 1
+            assert json.loads(history.read_text()) == [original, *noise]
+            m.accept(task)
+
+            for goal in ['DROP_COMPLETION', 'DROP_ACTIVE']:
+                task = dispatch(goal)
+                stopped = wait_state(task, 'blocked')
+                first = snapshot(task)
+                thread = stopped['threadId']
+                history = TEMP / (thread + '.history')
+                original, = json.loads(history.read_text())
+                note = '仅核对新增材料' + (' DROP_FOLLOWUP_RESULT' if goal == 'DROP_COMPLETION' else '')
+                m.control(task, 'resume', note, resumeIntent='followup', expectedNotice=stopped['noticeId'])
+                if goal == 'DROP_ACTIVE':
+                    wait_state(task, 'running')
+                    pending = snapshot(task)
+                    followup_key = pending['resumePlan']['runKey']
+                    assert pending['runKey'] == first['runKey'] and followup_key != pending['runKey']
+                    assert json.loads(history.read_text()) == [original]
+                    restart()
+                    wait_state(task, 'running')
+                    assert snapshot(task)['resumePlan']['runKey'] == followup_key
+                    (TEMP / (thread + '.release')).touch()
+                else:
+                    wait_state(task, 'blocked')
+                    followup_key = snapshot(task)['runKey']
+                    assert followup_key != first['runKey']
+                    if host == 'local':
+                        legacy = snapshot(task)
+                        del legacy['turnIntent']
+                        legacy['turnPending'] = False  # stale flag from the previous acknowledged turn
+                        restart((task, legacy))
+                        m.control(task, 'resume', '找回追加工作的结果')
+                    else:
+                        restart()
+                        m.control(task, 'resume', '找回追加工作的结果', resumeIntent='recover')
+                review = wait_state(task, 'review')
+                turns = json.loads(history.read_text())
+                assert review['threadId'] == thread and review['turns'] == len(turns) == 2
+                assert review['result']['summary'] == '新增材料已核对'
+                assert turns[0]['id'] == original['id'] and turns[0]['status'] == 'completed'
+                assert turns[1]['id'] == review['turnId'] and note in turns[1]['items'][0]['content'][0]['text']
+                assert goal not in turns[1]['items'][0]['content'][0]['text']
+                assert turns[1]['items'][0]['content'][0]['text'].startswith('[codex-relay:' + followup_key + ']\n')
+                m.accept(task)
+                assert m.control(task, 'resume', '核对已完成轮次', resumeIntent='recover')['status'] == 'done'
+                assert json.loads(history.read_text()) == turns
+            discussion = m.scoped('relay_discuss', dict(requestKey=host + '-lost-discussion', host=host,
+                cwd=str(PROJECT), title='恢复讨论', question='DROP_COMPLETION', position='初步结论'))['id']
+            stopped = wait_state(discussion, 'blocked')
+            m.control(discussion, 'resume', '仅核对新增材料', resumeIntent='followup')
+            review = wait_state(discussion, 'review')
+            assert review['threadId'] == stopped['threadId'] and review['turns'] == 2
+            assert [msg['actor'] for msg in review['discussion']] == ['main', 'astra', 'main', 'astra']
+            assert review['discussion'][2]['body'] == '仅核对新增材料' and review['result']['summary'] == '新增材料已核对'
+            print('PASS', host, 'lost acknowledgements, paginated recovery, completed and active follow-ups across restarts')
+    finally:
+        m.close()
+        worker.terminate()
+        worker.wait(timeout=12)
 
 
 def check_adopt(m):
@@ -2237,5 +2358,6 @@ def check():
         m.close();worker.terminate();worker.wait(timeout=12)
     check_notice_handoff()
     check_conversation_adopt()
+    check_resume_reconciliation()
 
 if __name__=="__main__":check()

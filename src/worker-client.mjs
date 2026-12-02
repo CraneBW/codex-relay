@@ -35,8 +35,11 @@ export class WorkerClient {
 
   constructor(path) { this.path = path; }
 
+  #path() { return typeof this.path === 'function' ? this.path() : this.path; }
+
   request(method, args, signal) {
-    const requiresV6 = method === 'control' && args.waitForMerge !== undefined;
+    const requiresV6 = (method === 'control' && (args.waitForMerge !== undefined || args.resumeIntent !== undefined)) ||
+      (method === 'board' && args.workspaceHost !== undefined) || (method === 'inspect' && args.waitForUser !== undefined);
     const requiresV5 = method === 'adopt' && args.scope !== undefined;
     const requiresV4 = method === 'inspect' && args.acknowledge;
     // Guard new return options and ownership/acceptance checks against older workers.
@@ -87,7 +90,10 @@ export class WorkerClient {
   }
 
   #enqueue(entry) {
-    if (!this.#connection || this.#connection.socket.destroyed) this.#connection = this.#connect();
+    if (!this.#connection || this.#connection.socket.destroyed) {
+      try { this.#connection = this.#connect(); }
+      catch (error) { entry.finish(error); return; }
+    }
     const connection = this.#connection;
     entry.connection = connection;
     connection.pending.set(entry.id, entry);
@@ -101,7 +107,8 @@ export class WorkerClient {
   }
 
   #connect() {
-    const socket = net.createConnection(this.path);
+    const path = this.#path();
+    const socket = net.createConnection(path);
     const connection = { socket, ready: false, pending: new Map() };
     // Negotiate with a cheap read before sending any application call. Old workers reply without an ID and close.
     socket.once('connect', () => socket.write(frame({ id: 0, method: 'board', args: { summaryOnly: true } })));
@@ -117,7 +124,7 @@ export class WorkerClient {
         for (const entry of connection.pending.values()) {
           connection.pending.delete(entry.id);
           entry.connection = undefined;
-          this.#sendLegacy(entry);
+          this.#sendLegacy(entry, path);
         }
       }
     });
@@ -138,8 +145,8 @@ export class WorkerClient {
     return connection;
   }
 
-  #sendLegacy(entry) {
-    const socket = entry.legacy = net.createConnection(this.path);
+  #sendLegacy(entry, path) {
+    const socket = entry.legacy = net.createConnection(path);
     this.#legacySockets.add(socket);
     let replied = false;
     readFrames(socket, response => {

@@ -35,8 +35,8 @@ def start_worker():
 
 
 class MCP:
-    def __init__(self):
-        self.p = subprocess.Popen(["node", "dist/server.cjs"], cwd=ROOT, env=ENV, text=True,
+    def __init__(self, entrypoint="dist/server.cjs"):
+        self.p = subprocess.Popen(["node", entrypoint], cwd=ROOT, env=ENV, text=True,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=(TEMP / "mcp.err").open("a"), bufsize=1)
         self.index = 0
         self.req("initialize", {"clientInfo": {"name": "relay-check", "version": "1"}, "protocolVersion":"2025-11-25", "capabilities":{}})

@@ -66,6 +66,8 @@ def report_changes(large=False):
 
 def finish(kind, deliver=True):
     data={"outcome":kind,"summary":"验证交付" if kind=="done" else "缺输入","evidence":"测试证据","next":"由反重力补输入" if kind=="blocked" else ""}
+    if '仅核对新增材料' in turn['items'][0]['content'][0]['text']:
+        data['summary'] = '新增材料已核对'
     if discussion:
         data["disagreement"] = ""
         if "WIDE_CONTEXT" in turn["items"][0]["content"][0]["text"]:
@@ -74,6 +76,11 @@ def finish(kind, deliver=True):
     if deliver: event("item/completed", dict(threadId=thread,turnId=turn["id"],item=i))
     turn["items"].append(i); turn["status"]="completed"; save_thread(thread,records)
     if deliver: event("turn/completed",dict(threadId=thread,turn=turn))
+
+def finish_after_release():
+    while not (root / (thread + '.release')).exists():
+        time.sleep(.02)
+    finish('done')
 
 for raw in sys.stdin:
     x=json.loads(raw); m=x.get("method"); p=x.get("params",{})
@@ -93,14 +100,25 @@ for raw in sys.stdin:
         thread_method=m
         thread_permissions=permissions(p)
         thread_cwd=p["cwd"]
-        reply(x,{"thread":{"id":thread,"cwd":str(Path(thread_cwd).resolve()),"status":{"type":"idle"}}})
+        attached = next((r for r in records if r.get('fixtureActive') and r['status'] == 'inProgress'), None)
+        reply(x,{"thread":{"id":thread,"cwd":str(Path(thread_cwd).resolve()),"status":{"type":"active" if attached else "idle"}}})
         if records and 'fixtureUsage' in records[-1]:
             event('thread/tokenUsage/updated', dict(threadId=thread, turnId=records[-1]['id'], tokenUsage=records[-1]['fixtureUsage']))
+        if records and records[-1].get('fixtureReplayCompletion') and records[-1]['status'] == 'completed':
+            event('turn/completed', dict(threadId=thread, turn=records[-1]))
     elif m=="thread/name/set":
         assert p['threadId']==thread
         info=json.loads(metadata.read_text()); info["names"].append(p["name"])
         metadata.write_text(json.dumps(info)); reply(x,{})
-    elif m=="thread/turns/list": reply(x,{"data":list(reversed(records)),"nextCursor":None})
+    elif m=="thread/turns/list":
+        offset = int(p.get('cursor', 0))
+        page = list(reversed(records))[offset:offset + p['limit']]
+        end = offset + len(page)
+        reply(x, {"data":page, "nextCursor":str(end) if end < len(records) else None})
+        if attached and attached in page:
+            turn = attached
+            discussion = turn['fixtureDiscussion']
+            threading.Thread(target=finish_after_release, daemon=True).start()
     elif m=="turn/start":
         assert (p["model"],p["effort"])==(selected_model,selected_effort)
         assert p["effort"] in ("low","medium","high","xhigh","max") or (selected_model=="gpt-6.1-terra" and p["effort"]=="ultra")
@@ -117,7 +135,11 @@ for raw in sys.stdin:
         turn["rpcProfiles"]={thread_method:[selected_model,selected_effort],m:[p["model"],p["effort"]]}
         turn["rpcPermissions"]={thread_method:thread_permissions,m:permissions(p)}
         turn["cwd"]={"rpc":thread_cwd,"process":str(Path.cwd())}
-        records.append(turn); save_thread(thread,records); reply(x,{"turn":turn}); event("turn/started",dict(threadId=thread,turn=turn))
+        records.append(turn); save_thread(thread,records)
+        if 'DROP_START_ACK' in text and '继续指令：' not in text:
+            finish('done', deliver=False)
+            sys.exit(255)
+        reply(x,{"turn":turn}); event("turn/started",dict(threadId=thread,turn=turn))
         c={"id":str(uuid.uuid4()),"type":"commandExecution","command":"python -m pytest","status":"inProgress","exitCode":None}
         event("item/started",dict(threadId=thread,turnId=turn["id"],item=c))
         event("item/commandExecution/outputDelta",dict(threadId=thread,turnId=turn["id"],itemId=c["id"],delta="fixture log\n"))
@@ -139,7 +161,13 @@ for raw in sys.stdin:
                 event("item/commandExecution/outputDelta", dict(threadId=thread, turnId=turn["id"], itemId=item["id"], delta=f"output-{step}\n"))
                 item.update(status="failed" if step == 1 else "completed", exitCode=7 if step == 1 else 0)
                 event("item/completed", dict(threadId=thread, turnId=turn["id"], item=item))
-        if 'DROP_COMPLETION' in text:
+        if 'DROP_ACTIVE' in text and '继续指令：' not in text:
+            turn['fixtureActive'] = True
+            turn['fixtureDiscussion'] = discussion
+            save_thread(thread, records)
+            sys.exit(255)
+        if ('DROP_COMPLETION' in text and '继续指令：' not in text) or 'DROP_FOLLOWUP_RESULT' in text:
+            turn['fixtureReplayCompletion'] = True
             finish('done', deliver=False)
             print('fixture SSH connection lost after remote completion', file=sys.stderr, flush=True)
             sys.exit(255)
