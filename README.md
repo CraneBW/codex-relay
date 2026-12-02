@@ -25,7 +25,7 @@
 node scripts/install.mjs
 ```
 
-安装器将插件复制到 `~/.gemini/config/plugins/codex-relay/`，并启用 `codex-relay/events` 后台组件。更新已有 `config.json` 前会在同目录保存备份。升级会清理新版已移除且内容未变的文件，发现本地修改时会停止并提示具体路径。安装器按构建清单校验源码和产物的内容，文件时间戳变化无需重新构建。内容不符时运行 `npm run build`。明确需要使用旧产物时，可加 `--allow-stale-dist`。
+安装器校验所有运行入口，在暂存目录验证完整构建，然后在后台停止时切换 `~/.gemini/config/plugins/codex-relay/` 并启用 `codex-relay/events`。修改配置前会备份 `config.json`，保留非插件管理的文件。发现被用户编辑的受管文件时会提示具体路径。安装回执包含版本、构建 ID，正式打包的干净提交还记录 Git 提交号。若显示等待激活，打开项目或重启后台后，使用 `relay_health` 对照磁盘回执。可用 `node scripts/install.mjs --rollback` 恢复上一份插件文件。
 
 打开反重力项目，直接说“修复登录测试，跑通后告诉我”。在侧面板的 **＋ → 插件 → Codex 任务** 打开面板，也可以在对话中说“打开 Codex 任务面板”。如果安装前应用已经打开且尚未发现新组件，重新打开桌面应用。Google 的桌面应用负责启动和停止该后台组件。[插件开发文档](https://antigravity.google/docs/build-plugins/) · [后台组件文档](https://antigravity.google/docs/sidecars)
 
@@ -33,16 +33,16 @@ node scripts/install.mjs
 
 在本机反重力说「把当前项目的登录测试派给本机 Codex」。插件可从当前项目推断目录。本机 `host` 可省略，也可写 `local`。
 
-从 Mac 说「派给 Arch，在 Arch 的项目目录下核对实验结果」。执行端使用发起机 SSH 配置里的别名和目标机的绝对目录，例如 `relay_dispatch(host: 'arch', cwd: '/path/to/project', ...)`。反向派单在 Arch 的 SSH 配置里使用 Mac 的别名。两端各自通过 SSH 免交互登录，Codex CLI、登录、依赖和产物均在目标机。SSH 单在同一个别名下逐项共享写入，独立 Git worktree 适用于本机派单。
+从 Mac 说「派给 Arch，在 Arch 的项目目录下核对实验结果」。执行端使用发起机 SSH 配置里的别名和目标机的绝对目录，例如 `relay_dispatch(host: 'arch', cwd: '/path/to/project', ...)`。反向派单在 Arch 的 SSH 配置里使用 Mac 的别名。两端各自通过 SSH 免交互登录，Codex CLI、登录、依赖和产物均在目标机。共享写任务在目标机器上按 Unix 用户和实际目录互斥，适用于多个 SSH 别名、本机和远端同时派单，以及目录与子目录重叠的情况。写任务的目标端也需要 Node.js 22.13 或以上版本。独立 Git worktree 适用于本机派单。首次升级应先等旧版派出的共享写任务结束，因为旧 worker 使用各自的本地写锁。
 
-新单在目标机 Codex 原生列表中按 `反重力派出_MM_DD_HH_主题` 命名，时间取发起端登记时的本地时间。使用任务 ID 调用 `resume` 续跑，已验收的任务也可继续。执行中用 `steer` 补充材料。执行机、实际绝对目录和 Codex 线程 ID 随任务保留。结果回到发起对话，交付路径按 `主机:路径` 阅读。SSH 重连会先核对同一线程中已提交的轮次，读取已完成的结果或继续未完成的工作。
+新单在目标机 Codex 原生列表中按 `反重力派出_MM_DD_HH_主题` 命名，时间取发起端登记时的本地时间。使用任务 ID 调用 `resume` 续跑，已验收的任务也可继续。执行中用 `steer` 补充材料。执行机、实际绝对目录和 Codex 线程 ID 随任务保留。结果回到发起对话，交付路径按 `主机:路径` 阅读。本机与 SSH 重连均可用 `resumeIntent: 'recover'` 核对原轮次。如果还要执行一条新要求，使用 `resumeIntent: 'followup'` 并在 `note` 中写出要求。
 
 ## 任务如何流转
 
 - 反重力按任务选择默认模型和思考等级。简单修改用 `simple`（`gpt-6-luna` / `low`），实际点击、填表或截图验收等浏览器操作用 `browser`（`gpt-6.1-terra` / `medium`），纯前端代码修改按开发难度选档。常规开发和调试用 `standard`（`gpt-6.2-sol` / `high`），也是省略 `difficulty` 时的默认值。困难任务用 `hard`（Sol / `xhigh`），极高难度或错误代价高用 `exceptional`（Sol / `max`）。
 - `relay_dispatch` 支持独立指定 `model` 和 `effort`，省略的参数按难度取默认值。例如只指定 `effort: low` 时，默认仍用 Sol。编码任务 `resume` 时也可以独立指定两项。给出 `difficulty` 时，省略的参数按新难度取默认值。省略 `difficulty` 时，省略的参数沿用上一轮。需要更强能力时，派单或续跑可显式指定 `model: 'gpt-6.2-astra'`，并配合 `effort: 'max'`。Terra 可用 `ultra`，Luna、Sol 和 Astra 最高 `max`。
 - 同目录只读任务可以并发，包括 Astra Max 讨论。工作目录互不包含的写任务也可并发。默认同一目录或上下级目录的共享写任务排队，面板展示排队原因及占锁任务。
-- Git 仓库内的 `relay_dispatch(mode: 'write', worktree: true)` 使用启动时 HEAD 建立独立工作树，同目录写任务可并发。待验收详情展示相对起始提交的 Diff。默认 `accept` 将任务结果以一个提交合入主工作区并清理副本。冲突或会被覆盖的本地改动会阻止合并，并返回涉及文件和工作树路径供反重力处理。使用 `accept(mergeStrategy: 'skip')` 可只验收，副本保留至过期清理。自动合并需要 Git 2.38 或更新版本。
+- Git 仓库内的 `relay_dispatch(mode: 'write', worktree: true)` 使用启动时 HEAD 建立独立工作树，同目录写任务可并发。待验收详情展示相对起始提交的 Diff。默认 `accept` 将任务结果以一个提交合入主工作区并清理副本。冲突或会被覆盖的本地改动会阻止合并，并返回涉及文件和工作树路径供反重力处理。使用 `accept(mergeStrategy: 'skip')` 可只验收，副本保留至过期清理。交付会记录被审阅的 Git 树和派单分支。验收前切换分支，或修改任务副本，都需要处理面板提示后再验收。对耗时合并可传 `waitForMerge: false`，随后查询同一任务。自动合并需要 Git 2.38 或更新版本。
 - 后台组件默认同时运行最多 10 个 Codex 进程。通过环境变量 `CODEX_RELAY_MAX_CONCURRENT` 设置正整数上限。可运行的任务超出上限时，`waitInfo.kind` 为 `concurrency`，`blockers` 列出占用槽位的任务。进程退出后自动调度排队任务。
 - `relay_dispatch` 和 `relay_discuss` 可以用同一对话内的 `graphId` 组成任务依赖图。`graphTitle` 设置任务群标题，`nodeLabel` 设置节点短名。先派独立节点，再以任务 UUID 或 `requestKey` 填写下游的 `dependsOn`。上游进入 `review` 后由反重力逐项验收，全部 `accept` 后下游自动参与调度。首次启动时会收到已验收上游的结论、证据与验收备注，讨论上游还会传递分歧与限制和已有的子代理交接纪要。单条结论、证据和验收备注分别最多传递 1200、1600 和 1000 字符，上游上下文合计最多 12000 字符。
 - `relay_control(action: 'cancel')` 默认只取消指定任务。传 `cascade: true` 会一并取消同一对话内仍处于 `queued` 的直接和间接下游，并记录取消原因。已结束的任务也可作为级联起点。
@@ -111,6 +111,17 @@ SQLite 的 `tasks.sqlite` 位于 Antigravity 分配给该后台组件的持久�
 
 面板使用 Antigravity 的 MCP Apps 侧栏接口。工作区和原对话由宿主钩子注入，后台组件通过仅本机当前用户可访问的 Unix 套接字与 MCP 服务通信。[MCP Apps 面板](https://antigravity.google/docs/mcp-apps/) · [宿主钩子](https://antigravity.google/docs/hooks)
 
+### 备份与恢复
+
+在安装目录或源码目录运行以下命令。`--data` 指向后台实际使用的数据目录。备份和恢复目的地应为新的路径。
+
+```sh
+npm run backup -- --data /path/to/relay-data --out /path/to/new-backup
+npm run restore -- --from /path/to/new-backup --to /path/to/new-data --dry-run
+```
+
+去掉 `--dry-run` 后会写出验证过的数据库和留存的工作树。恢复前先核对备份中的活动任务、未合入改动、执行主机及线程清单。Codex 历史由原执行机管理，可用 `--check-history local` 或 `--check-history <SSH别名>` 核对引用。停止原后台后，再将恢复的数据目录用于派单。
+
 ## 从源码构建
 
 ```sh
@@ -132,4 +143,4 @@ MCP 服务与面板在 `dist/`。后台组件和 Codex 协议处理在 `sidecars
 
 每次推送到 `main` 和每个拉取请求都会在 GitHub Actions 上以 Linux、macOS 与 Node.js 22.13、24 的组合运行：校验提交的 `dist/` 与源码一致（`npm run check:dist`），重新构建并确认产物无差异，执行 `npm test`，再试生成发布包。
 
-推送 `v*` 标签时，发布工作流在测试通过后运行 `npm run package -- --tag <标签>`，生成 `codex-relay-v<版本>.tar.gz` 及其 `.sha256` 校验文件，并创建 GitHub Release。标签必须与 `package.json`、`plugin.json` 的版本一致。本地可用 `npm run package` 在 `release/` 下生成同样的发布包。
+推送 `v*` 标签时，发布工作流先验证该提交的 Linux、macOS 四组测试，再运行 `npm run package -- --tag <标签>`，生成 `codex-relay-v<版本>.tar.gz` 及其 `.sha256` 校验文件，并创建 GitHub Release。标签必须与 `package.json`、`plugin.json` 的版本一致。本地可用 `npm run package` 在 `release/` 下生成同样的发布包。

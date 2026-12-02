@@ -25,7 +25,7 @@ Works on Linux and macOS. Requires the Antigravity desktop app, a signed-in Code
 node scripts/install.mjs
 ```
 
-The installer copies the plugin to `~/.gemini/config/plugins/codex-relay/` and enables the `codex-relay/events` sidecar. It backs up an existing `config.json` in the same directory before changing it. Upgrades remove files that the new release dropped if you did not modify them, and stop with the exact path when they find a local change. The installer verifies sources and build outputs by content against the build manifest, so changed timestamps do not require a rebuild. If the contents differ, run `npm run build`, or pass `--allow-stale-dist` when you deliberately want to keep the old outputs.
+The installer verifies every runtime entry point, stages the complete build and switches the plugin at `~/.gemini/config/plugins/codex-relay/` while the sidecar is stopped. It enables `codex-relay/events`, backs up `config.json` before editing it and preserves unmanaged files. A local edit to a managed file stops the upgrade. The receipt identifies the version, build ID and, for a clean packaged build, the source commit. If activation is pending, open the project or restart its sidecar and compare `relay_health` with the installed receipt. Use `node scripts/install.mjs --rollback` to restore the previous plugin payload.
 
 Open an Antigravity project and say something like "fix the login tests and tell me when they pass". Open the panel from **+ → Plugins → Codex tasks** in the side pane, or ask "open the Codex task panel". If the app was already running before installation and has not discovered the new sidecar, restart the desktop app; it starts and stops the sidecar. [Plugin docs](https://antigravity.google/docs/build-plugins/) · [Sidecar docs](https://antigravity.google/docs/sidecars)
 
@@ -33,14 +33,14 @@ Open an Antigravity project and say something like "fix the login tests and tell
 
 Omit `host` to run locally in the current project. For SSH, give `relay_dispatch` a `host` alias from the dispatcher's SSH config and an absolute `cwd` on the destination. Configure each direction separately. The destination needs a signed-in Codex CLI and a noninteractive SSH connection. Results return to the dispatching Antigravity conversation and identify the host and artifact path.
 
-New tasks appear in the destination's native Codex list as `反重力派出_MM_DD_HH_topic`, using the dispatcher's local time and the task title. `resume` uses the original task ID to append work to the same host and Codex thread, including after acceptance. After an SSH interruption, Relay checks the stored turn before starting more work.
+New tasks appear in the destination's native Codex list as `反重力派出_MM_DD_HH_topic`, using the dispatcher's local time and the task title. `resume` uses the original task ID to append work to the same host and Codex thread, including after acceptance. For both local and SSH interruptions, use `resumeIntent: 'recover'` to reconcile the original turn. To run an additional instruction on the same thread, use `resumeIntent: 'followup'` with the instruction in `note`. Shared writes acquire a lease on the execution machine for its Unix user and canonical directory, including overlapping subdirectories. Local and SSH dispatches through multiple aliases coordinate there. The write target requires Node.js 22.13 or later. Drain shared writes dispatched by older workers before upgrading both ends.
 
 ## How tasks flow
 
 - Antigravity picks a default model and reasoning effort per task: `simple` (`gpt-6-luna` / `low`) for small edits, `browser` (`gpt-6.1-terra` / `medium`) for real clicking, form filling or screenshot checks, `standard` (`gpt-6.2-sol` / `high`) for regular development and debugging (the default), `hard` (Sol / `xhigh`) for difficult work and `exceptional` (Sol / `max`) when mistakes are very costly. Pure front-end code changes use the tier that matches their difficulty.
 - `relay_dispatch` accepts explicit `model` and `effort`; omitted values come from the difficulty. When resuming a coding task, a given `difficulty` resets omitted values to its defaults, while omitting `difficulty` keeps the previous values. For maximum capability, pass `model: 'gpt-6.2-astra'` with `effort: 'max'`. Terra supports `ultra`; Luna, Sol and Astra go up to `max`.
 - Read-only tasks in the same directory run concurrently, including Astra Max discussions. Write tasks run concurrently when their directories do not contain each other. Shared-workspace writes in the same or nested directories queue, and the panel identifies the lock owner.
-- Use `relay_dispatch(mode: 'write', worktree: true)` to run concurrent writes in independent Git worktrees created from HEAD at startup. The review view shows the diff against that starting commit. By default, `accept` adds a single integration commit to the original checkout and removes the task worktree. Merge conflicts and local changes that would be overwritten keep the task in review for Antigravity to resolve. Use `accept(mergeStrategy: 'skip')` to accept without merging and keep the worktree until retention pruning. Automatic merging requires Git 2.38 or newer.
+- Use `relay_dispatch(mode: 'write', worktree: true)` to run concurrent writes in independent Git worktrees created from HEAD at startup. The review view shows the diff against that starting commit. By default, `accept` adds a single integration commit to the original checkout and removes the task worktree. Merge conflicts and local changes that would be overwritten keep the task in review for Antigravity to resolve. Use `accept(mergeStrategy: 'skip')` to accept without merging and keep the worktree until retention pruning. Automatic merging requires Git 2.38 or newer. The delivery records the reviewed Git tree and the target branch. A change to either requires attention before merging. Pass `waitForMerge: false` and inspect the task to follow a long merge.
 - The sidecar runs at most 10 Codex processes at once by default; set `CODEX_RELAY_MAX_CONCURRENT` to change it. Tasks waiting for a slot report `waitInfo.kind: 'concurrency'` with the occupying tasks in `blockers`.
 - `relay_dispatch` and `relay_discuss` can form a dependency graph within one conversation using `graphId`, `graphTitle` and `nodeLabel`. Dispatch independent nodes first, then reference them in a downstream task's `dependsOn` by UUID or `requestKey`. Once every upstream is accepted, the downstream is scheduled and receives the upstream conclusions, evidence and acceptance notes (up to 1200, 1600 and 1000 characters each, 12000 in total); discussion upstreams also pass their disagreements and any subagent handover note.
 - `relay_control(action: 'cancel')` cancels only the given task by default. With `cascade: true` it also cancels queued direct and indirect downstreams in the same conversation and records why.
@@ -92,6 +92,17 @@ Finished tasks (`done` or `cancelled`) older than the retention period are remov
 
 The panel uses Antigravity's MCP Apps side pane. The workspace and conversation are injected by a host hook, and the sidecar talks to the MCP server over a Unix socket accessible only to the current user.
 
+### Backup and restore
+
+Run these commands in the installation or source directory. Supply the sidecar’s actual data directory and fresh destination paths.
+
+```sh
+npm run backup -- --data /path/to/relay-data --out /path/to/new-backup
+npm run restore -- --from /path/to/new-backup --to /path/to/new-data --dry-run
+```
+
+Omit `--dry-run` to publish the verified database and retained worktrees to the new directory. Check the inventory of active tasks, unmerged files and thread references. Codex retains its history on each execution machine. Use `--check-history local` or `--check-history <ssh-alias>` to verify those references. Stop the original sidecar before dispatching from the restored directory.
+
 ## Building from source
 
 ```sh
@@ -109,4 +120,4 @@ The MCP server and panel are built into `dist/`. The sidecar and Codex protocol 
 
 Every push to `main` and every pull request runs on GitHub Actions across Linux and macOS with Node.js 22.13 and 24: it verifies that the committed `dist/` matches the sources (`npm run check:dist`), rebuilds and checks the outputs are unchanged, runs `npm test` and produces a release archive.
 
-Pushing a `v*` tag runs the tests, then `npm run package -- --tag <tag>` to create `codex-relay-v<version>.tar.gz` and its `.sha256` file, and publishes a GitHub Release. The tag must match the version in `package.json` and `plugin.json`. Run `npm run package` locally to create the same archive under `release/`.
+Pushing a `v*` tag runs the four Linux/macOS and Node.js test combinations for that commit, then `npm run package -- --tag <tag>` to create `codex-relay-v<version>.tar.gz` and its `.sha256` file, and publishes a GitHub Release. The tag must match the version in `package.json` and `plugin.json`. Run `npm run package` locally to create the same archive under `release/`.
