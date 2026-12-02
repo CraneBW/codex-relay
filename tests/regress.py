@@ -1746,6 +1746,21 @@ def check_target_coordination(m):
     assert m.control(owner, "cancel")["status"] == "cancelled"
     until(lambda: m.inspect(waiting)["status"] == "review", timeout=14)
     m.control(waiting, "accept")
+    completed = dispatch("cross-completed", "HOLD", directory, "fixture-partition")
+    until(lambda: m.inspect(completed)["status"] == "running")
+    offline.touch()
+    try:
+        try: m.control(completed, "steer", "finish")
+        except RuntimeError: pass  # The turn may finish before steer returns.
+        until(lambda: m.inspect(completed)["status"] == "blocked")
+    finally:
+        offline.unlink(missing_ok=True)
+    m.control(completed, "resume", "连接已恢复，仅取回原轮结果")
+    until(lambda: m.inspect(completed)["status"] == "review")
+    result = m.inspect(completed)
+    history = json.loads((TEMP / (result["threadId"] + ".history")).read_text())
+    assert len(history) == 1 and history[0]["status"] == "completed" and result["turns"] == 1
+    m.control(completed, "accept")
     print("PASS local/SSH target writer exclusion, independent reader, partitioned stop and confirmed reconnect")
 
 def check_resume_reconciliation(entrypoint='dist/server.cjs'):

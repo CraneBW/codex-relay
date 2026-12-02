@@ -45,7 +45,7 @@ async function findOriginalTurn(rpc, task, marker) {
 
 // Older local workers only recorded turnPending after receiving a completion (false).
 function needsReconciliation(task) {
-  if (task.turnPending || task.resumePlan) return true;
+  if (task.turnPending || task.resumePlan || task.targetStopPending && task.threadId) return true;
   return !task.turnIntent && !!task.threadId &&
     ['Codex 执行中断。', 'Codex 需要反重力处理。', '执行意外停止。'].includes(task.result?.summary);
 }
@@ -621,7 +621,11 @@ export class Supervisor {
         const interval = Math.min(300000, (retry?.epoch === epoch ? retry.interval * 2 : 5000));
         this.targetReleaseRetries.set(t.id, {epoch,interval,after:Date.now() + interval});
         this.wakeTargetQueue();
-      } finally { this.targetReleases.delete(t.id); }
+      } finally {
+        this.targetReleases.delete(t.id);
+        const latest = this.store.tasks.get(t.id);
+        if (latest?.targetReleasePending && latest.targetEpoch !== epoch) this.wakeTargetQueue();
+      }
     })();
     this.targetReleases.set(t.id, release);
     return release;
@@ -876,7 +880,7 @@ export class Supervisor {
           t.targetRetryAt = Date.now() + 1400; t.targetBlocker = run.rpc.targetOwner;
           t.current = '等待目标机上其他任务释放目录写锁'; t.savedOutcome = null;
           t.pid = null; t.birth = null; delete t.runStartedAt;
-          this.store.persist(t);
+          await this.persistRunEnd(t, run, () => this.store.persist(t));
           this.wakeTargetQueue();
         } else {
           if (run.rpc && t.targetActive) {
@@ -886,7 +890,7 @@ export class Supervisor {
             } else await this.confirmStop(t);
           }
           await this.captureDelivery(t);
-          this.settle(run.finished ? { ...t, turnPending:false } : t, false);
+          await this.persistRunEnd(t, run, () => this.settle(run.finished ? { ...t, turnPending:false } : t, false));
         }
       } catch (error) {
         console.error('[codex-relay] 执行结束状态写入失败', t.id, error.message);
@@ -897,6 +901,22 @@ export class Supervisor {
       }
       closed();
       this.schedule();
+    }
+  }
+
+  async persistRunEnd(t, run, commit) {
+    let retryMs = 250;
+    for (;;) {
+      try { commit(); return; }
+      catch (error) {
+        // Explicit stop callers can retry their durable intent immediately. A natural
+        // completion has no caller to retry it, so keep its slot and saved result.
+        if (this.closing || !Number.isInteger(error.errcode) || ['cancel','takeover'].includes(t.intent?.kind)) throw error;
+        if (!run.retryingSettlement) console.error('[codex-relay] 任务结束状态尚未提交，将重试', t.id, error.message);
+        run.retryingSettlement = true;
+        await delay(retryMs);
+        retryMs = Math.min(4000, retryMs * 2);
+      }
     }
   }
 
@@ -1108,7 +1128,7 @@ export class Supervisor {
       this.store.log(t, 'cancelled', intent.details || t.current);
     } else if (intent?.kind === 'takeover') {
       t.status = 'host'; t.current = '反重力正在临时排障'; this.store.log(t, 'host', intent.details);
-    } else if ((!intent || intent.kind === 'shutdown') && t.resumePlan?.kind === 'followup' && !t.turnPending && t.savedOutcome) {
+    } else if ((!intent || intent.kind === 'shutdown') && t.resumePlan?.kind === 'followup' && !t.turnPending && !t.targetStopPending && t.savedOutcome) {
       // Commit the handoff before the new RPC. Crash recovery will now search for the new marker.
       const plan = t.resumePlan;
       const reply = discussionReply(t, t.savedOutcome);

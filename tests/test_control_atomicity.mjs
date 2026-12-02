@@ -346,3 +346,24 @@ test('a real runner reports a refused terminal write and a plain cancel retry se
       assert.deepEqual(turns.map(t => [t.id, t.status]), [[turnId, 'interrupted']]);
     } finally { await f.supervisor.stop(); }
   });
+
+
+test('a natural completion retries a refused SQLite terminal checkpoint without another turn', async t => {
+  const f = fixture(t, Supervisor);
+  environment(t,{ CODEX_RELAY_CODEX:fileURLToPath(new URL('./fake_codex.py',import.meta.url)), RELAY_FIXTURE:f.dir });
+  try {
+    const {id} = await f.dispatch('live-finish', {goal:'HOLD',mode:'read'});
+    await until(() => f.inspect(id).status === 'running' && f.inspect(id).command?.status === 'failed', 'runner did not start');
+    const {threadId,turnId} = f.inspect(id);
+    const allow = refuseUpdate(f.store, id, 'review');
+    try {
+      await f.control(id,'steer',{note:'finish'}).catch(()=>{});
+      await until(() => f.supervisor.runs.get(id)?.retryingSettlement, 'missing terminal retry');
+    } finally { allow(); }
+    await until(() => f.inspect(id).status === 'review', 'completion did not commit after SQLite recovered');
+    const history = JSON.parse(readFileSync(join(f.dir,threadId+'.history'),'utf8'));
+    assert.deepEqual(history.map(turn => [turn.id,turn.status]), [[turnId,'completed']]);
+    assert.equal(f.inspect(id).events.filter(event=>event.kind==='review').length,1);
+    assert.deepEqual(f.reopened([id]), f.snapshot([id]));
+  } finally { await f.supervisor.stop(); }
+});

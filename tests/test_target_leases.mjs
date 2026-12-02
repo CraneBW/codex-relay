@@ -84,3 +84,35 @@ test('a crashed target helper leaves an identifiable group that a reconnect can 
     await ask(null,project,'old-run',1,'release').catch(()=>{});
   }
 });
+
+
+test('a delayed release reply from the first epoch also drains the reopened task release', async t => {
+  const {tmp,project} = fixture(t);
+  const {Supervisor} = await import('../src/supervisor.mjs');
+  const ssh = process.env.CODEX_RELAY_SSH;
+  writeFileSync(ssh, '#!/bin/sh\nfor command; do :; done\nanswer=$(/bin/sh -c "$command") || exit 1\n' +
+    'if [ ! -e "$CODEX_RELAY_TARGET_DATA/old-ack" ]; then touch "$CODEX_RELAY_TARGET_DATA/old-ack"; ' +
+    'while [ ! -e "$CODEX_RELAY_TARGET_DATA/deliver" ]; do sleep 0.05; done; fi\nprintf "%s\n" "$answer"\n');
+  const store = {tasks:new Map(), persist(next){this.tasks.set(next.id,next);},writeOwners:()=>[]};
+  const sup = new Supervisor(store), id='reopened';
+  const task = epoch => ({id,host:'fixture',cwd:project,status:'done',targetEpoch:epoch,targetReleasePending:true});
+  const ack = join(tmp,'registry','old-ack'), deliver = join(tmp,'registry','deliver');
+  try {
+    await reserveTarget(project,id,1);
+    store.persist(task(1));
+    const first = sup.releaseTarget(store.tasks.get(id));
+    for(let i=0; i<200 && !existsSync(ack); i++) await delay(10);
+    assert.ok(existsSync(ack));
+    await reserveTarget(project,id,2);
+    store.persist(task(2));
+    const second = sup.releaseTarget(store.tasks.get(id));
+    writeFileSync(deliver,'');
+    await Promise.all([first,second]);
+    for(let i=0; i<400 && store.tasks.get(id).targetReleasePending; i++) await delay(10);
+    assert.ok(!store.tasks.get(id).targetReleasePending);
+    await reserveTarget(project,'next-writer',1);
+  } finally {
+    writeFileSync(deliver,'');
+    await sup.stop();
+  }
+});
