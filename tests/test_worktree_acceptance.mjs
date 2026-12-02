@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, writeSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import test from 'node:test';
@@ -176,4 +176,69 @@ test('an overlapping machine-side writer blocks the merge, then a new epoch comp
   assert.equal(f.store.tasks.get(item.id).worktreeEpoch, failureEpoch + 1);
   assert.equal(f.store.tasks.get(item.id).worktreeAcceptance.releasePending, false);
   await reserveTarget(f.repo, writer, 2); await releaseTarget(f.repo, writer, 2);
+});
+
+test('automatic cleanup preserves ignored files and index-only versions in the original checkout', async t => {
+  const f = fixture(t);
+  writeFileSync(join(f.repo, '.gitignore'), '*.local\n'); git(f.repo, 'add', '.'); git(f.repo, 'commit', '-qm', 'ignore drafts');
+  const ignored = await f.deliver('one'), ie = f.review(ignored.id);
+  writeFileSync(join(ignored.worktreePath, 'draft.local'), 'private draft');
+  const kept = await f.accept(ignored.id, ie.noticeId);
+  assert.equal(kept.status,'done'); assert.match(kept.worktreeCleanupError, /忽略/);
+  assert.equal(readFileSync(join(ignored.worktreePath,'draft.local'),'utf8'),'private draft');
+  const staged = await f.deliver('two'), se = f.review(staged.id);
+  writeFileSync(join(staged.worktreePath,'two'),'index-only notes'); git(staged.worktreePath,'add','two');
+  writeFileSync(join(staged.worktreePath,'two'),'first\n');
+  const saved = await f.accept(staged.id, se.noticeId);
+  assert.equal(saved.status,'done'); assert.match(saved.worktreeCleanupError,/暂存区/);
+  assert.equal(git(staged.worktreePath,'show',':two'),'index-only notes');
+  assert.equal(readFileSync(join(f.repo,'two'),'utf8'),'first\n');
+});
+
+test('a late write via a held descriptor survives immediate cleanup in a registered archive', async t => {
+  const f=fixture(t), task=await f.deliver(), event=f.review(task.id);
+  const fd=openSync(join(task.worktreePath,'result'),'a');
+  let done;
+  try { done=await f.accept(task.id,event.noticeId); writeSync(fd,'late note\n'); }
+  finally { closeSync(fd); }
+  assert.equal(done.status,'done'); assert(done.worktreeArchive); assert(!existsSync(task.worktreePath));
+  assert.equal(readFileSync(join(done.worktreeArchive,'result'),'utf8'),'first\nlate note\n');
+  assert.equal(readFileSync(join(f.repo,'result'),'utf8'),'first\n');
+  assert.equal(git(f.repo,'branch','--list',task.worktreeBranch),'');
+  assert.equal(f.store.prune(1,Date.now()+3*86400000),1); assert(!existsSync(done.worktreeArchive));
+});
+
+test('restored acceptance never releases the live target lease or replays the original Git operation', async t => {
+  const f=fixture(t), privateCopy=fixture(t), task=await f.deliver(), event=f.review(task.id);
+  const { reserveTarget, releaseTarget }=await import('../src/execution.mjs');
+  const epoch=5, lockId='merge/'+task.id;
+  await reserveTarget(f.repo,lockId,epoch);
+  try {
+    const head=git(f.repo,'rev-parse','HEAD'), privateHead=git(privateCopy.repo,'rev-parse','HEAD');
+    const restored={...structuredClone(f.store.tasks.get(task.id)), repoRoot:privateCopy.repo, cwd:privateCopy.repo,
+      worktreePath:join(privateCopy.repo,'restored'), worktreeEpoch:epoch,
+      recoveryWorktree:{originalRepoRoot:f.repo,originalWorktreePath:task.worktreePath},
+      worktreeAcceptance:{id:event.noticeId,noticeId:event.noticeId,status:'running',releasePending:true,epoch,note:'old request'}};
+    privateCopy.store.persist(restored);
+    for(let i=0;i<2;i++) {
+      const reopened=new Store(privateCopy.state), sup=new Supervisor(reopened);
+      try {
+        await sup.recover();
+        assert.equal(sup.acceptances.size,0);
+        assert.equal(reopened.tasks.get(task.id).worktreeAcceptance.status,'manual');
+        assert.equal(git(f.repo,'rev-parse','HEAD'),head);
+        assert.equal(git(privateCopy.repo,'rev-parse','HEAD'),privateHead);
+        await assert.rejects(reserveTarget(f.repo,randomUUID(),1), /占用|写锁/);
+      } finally { reopened.close(); }
+    }
+    const checked=new Store(privateCopy.state), controller=new Supervisor(checked);
+    try {
+      const roots=[privateCopy.repo], origin=task.origin, ctx={origin,roots,hostProof:sign(origin,roots),id:task.id,expectedNotice:event.noticeId};
+      await assert.rejects(controller.control({...ctx,action:'accept',note:'attempt merge'}), /恢复副本/);
+      await assert.rejects(controller.control({...ctx,action:'accept',mergeStrategy:'skip',note:'before review'}), /核对/);
+      controller.inspect({...ctx,review:true});
+      const skipped=await controller.control({...ctx,action:'accept',mergeStrategy:'skip',note:'恢复内容已人工核对'});
+      assert.equal(skipped.status,'done'); assert.equal(skipped.mergeStatus,'skipped');
+    } finally { checked.close(); }
+  } finally { await releaseTarget(f.repo,lockId,epoch); }
 });

@@ -11,7 +11,7 @@ import { recordDiff, recordFileChanges } from './diffs.mjs';
 import { conversationWorkspacePaths, requireDirectChild } from './lineage.mjs';
 import { renderTemplate } from './templates.mjs';
 import { runWorktreeJob } from './worktree-job.mjs';
-import { createWorktree, legacyWorktreePlan, planWorktree, removeWorktree, worktreeCwd, worktreeDestination, worktreeRepo } from './worktrees.mjs';
+import { assertMergeSource, createWorktree, legacyWorktreePlan, planWorktree, removeWorktree, worktreeCwd, worktreeDestination, worktreeRepo } from './worktrees.mjs';
 import { executionHost, executionLocation, releaseTarget, remoteCwd, reserveTarget, sessionTitle } from './execution.mjs';
 import { readReviewPrompt, withoutReview } from './review.mjs';
 
@@ -122,8 +122,12 @@ export class Supervisor {
 
   async recover() {
     for (const t of this.store.tasks.values()) {
+      if (t.recoveryWorktree) {
+        this.retireRestoredAcceptance(t);
+        if (t.status === 'review' || terminal.has(t.status)) continue;
+      }
       if (!active.has(t.status)) {
-        if (t.worktreeAcceptance?.releasePending) {
+        if (!t.recoveryWorktree && t.worktreeAcceptance?.releasePending) {
           try { await this.releaseAcceptanceTarget(t); }
           catch (error) { console.error('恢复工作树目标锁：', error.message); continue; }
         }
@@ -942,9 +946,10 @@ export class Supervisor {
   }
 
   async cleanupAcceptedWorktree(task) {
-    if (!task.worktreePath || task.worktreeCleanedAt) return;
+    if (task.recoveryWorktree || !task.worktreePath || task.worktreeCleanedAt) return;
     try {
-      await runWorktreeJob('cleanup', task);
+      const { result:archive } = await runWorktreeJob('cleanup', task);
+      if (archive) task.worktreeArchive = archive;
       task.worktreeCleanedAt = now(); task.worktreeCleanupError = null;
     } catch (error) {
       if (task.worktreeCleanupError === error.message) return;
@@ -954,7 +959,19 @@ export class Supervisor {
     this.store.persist(task);
   }
 
+  retireRestoredAcceptance(task) {
+    const op = task.worktreeAcceptance;
+    if (op?.status !== 'running' && !op?.releasePending) return false;
+    // A backup copies the original worker's intent and operation ID, never its authority to replay or release it.
+    const next = { ...task, worktreeAcceptance:{ ...op, status:'manual', releasePending:false },
+      mergeStatus:'blocked', mergeError:'恢复副本需要人工核查并合入原仓库，再使用 skip 验收。' };
+    delete next.reviewedNoticeId;
+    this.store.persist(next);
+    return true;
+  }
+
   newAcceptanceAttempt(task, note) {
+    assertMergeSource(task);
     const epoch = (task.worktreeEpoch ?? 0) + 1;
     const next = { ...task, worktreeEpoch:epoch, worktreeAcceptance:{
       id:task.noticeId, noticeId:task.noticeId, status:'running', epoch, releasePending:true, note,
@@ -965,7 +982,7 @@ export class Supervisor {
 
   async releaseAcceptanceTarget(task) {
     const op = task.worktreeAcceptance;
-    if (!op?.releasePending) return;
+    if (task.recoveryWorktree || !op?.releasePending) return;
     await releaseTarget(task.repoRoot, 'merge/' + task.id, op.epoch);
     const latest = this.store.tasks.get(task.id);
     if (latest.worktreeAcceptance?.epoch === op.epoch && latest.worktreeAcceptance.releasePending)
@@ -1000,6 +1017,7 @@ export class Supervisor {
 
   async finishAcceptance(id) {
     const task = this.store.tasks.get(id), operation = task.worktreeAcceptance;
+    assertMergeSource(task);
     if (task.status !== 'review' || task.noticeId !== operation.noticeId || task.reviewedNoticeId !== operation.noticeId)
       throw Error('工作树验收事件已改变。');
     let commit;
@@ -1084,6 +1102,10 @@ export class Supervisor {
       if (this.closing) throw Error('反重力正在关闭，进度已保存。');
     }
     if (a.expectedNotice && a.expectedNotice !== t.noticeId) throw Error('这条通知已过期，请检查任务的最新状态。');
+    if (t.recoveryWorktree) {
+      if (this.retireRestoredAcceptance(t)) return this.control(a);
+      if (a.action === 'accept' && t.status !== 'done' && a.mergeStrategy !== 'skip') assertMergeSource(t);
+    }
     if (this.acceptances.has(t.id)) {
       if (a.action === 'accept' && a.mergeStrategy !== 'skip' && a.expectedNotice === t.noticeId)
         return this.acceptanceResult(t, a.waitForMerge);

@@ -635,7 +635,7 @@ export class Store {
       dependsOn: task.dependsOn || [], waitInfo: this.waitInfo(task, snapshot), holdsWriteLock: holdsWriteLock(task),
       worktree: !!task.worktree, repoRoot: task.repoRoot ?? null, worktreePath: task.worktreePath ?? null,
       worktreeBranch: task.worktreeBranch ?? null, worktreeSubdir: task.worktreeSubdir ?? null, baseCommit: task.baseCommit ?? null,
-      ...(task.worktree ? { worktreeTarget:task.worktreeTarget, deliveryTree:task.deliveryTree,
+      ...(task.worktree ? { worktreeTarget:task.worktreeTarget, deliveryTree:task.deliveryTree, worktreeArchive:task.worktreeArchive,
         worktreeAcceptance:task.worktreeAcceptance ? { id:task.worktreeAcceptance.id, status:task.worktreeAcceptance.status,
           commit:task.worktreeAcceptance.commit } : null } : {}),
       mergeStatus: task.mergeStatus ?? null, mergeError: task.mergeError ?? null, conflicts: task.conflicts ?? [],

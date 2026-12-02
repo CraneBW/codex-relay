@@ -2,7 +2,7 @@ import { Worker, isMainThread, parentPort, workerData } from 'node:worker_thread
 import { captureWorktreeDiff, mergeWorktree, removeWorktree, worktreeDestination } from './worktrees.mjs';
 
 const inputKeys = ['id', 'title', 'cwd', 'worktree', 'repoRoot', 'worktreePath', 'worktreeBranch', 'baseCommit',
-  'turnId', 'worktreeTarget', 'deliveryTree', 'worktreeAcceptance', 'mergeStatus', 'worktreeCleanedAt'];
+  'recoveryWorktree', 'noticeId', 'turnId', 'worktreeTarget', 'deliveryTree', 'worktreeAcceptance', 'mergeStatus', 'worktreeCleanedAt'];
 const resultKeys = ['worktreeTarget', 'deliveryTree', 'diff', 'diffTurnId', 'diffTruncated', 'changedFiles', 'worktreeReviewDelta'];
 const fields = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(object, key)).map(key => [key, object[key]]));
 
@@ -20,7 +20,7 @@ if (!isMainThread && workerData?.relayGitJob) {
         throw Object.assign(Error('已为旧版任务绑定目标并生成待核对快照，请重新验收。'), { mergeStatus:'changed' });
       }
       result = mergeWorktree(task);
-    } else if (job === 'cleanup') removeWorktree(task);
+    } else if (job === 'cleanup') result = removeWorktree(task);
     else throw Error('未知 Git 操作。');
     parentPort.postMessage({ fields:fields(task, resultKeys), result });
   } catch (e) {

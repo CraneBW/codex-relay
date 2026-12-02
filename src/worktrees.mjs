@@ -204,7 +204,13 @@ function checkDestinationPaths(cwd, tree) {
     throw mergeError('conflict', '合并结果包含在主工作区重叠的文件或目录名称。请调整名称后重新验收。', [...conflicts]);
 }
 
+export function assertMergeSource(task) {
+  if (task.recoveryWorktree)
+    throw mergeError('blocked', '工作树来自恢复副本。请人工核查并合入原仓库，再使用 skip 验收。');
+}
+
 export function mergeWorktree(task) {
+  assertMergeSource(task);
   const cwd = task.repoRoot;
   const operation = task.worktreeAcceptance;
   if (operation) {
@@ -264,19 +270,64 @@ function removeReviewRefs(task) {
   for (const ref of refs.split('\n').filter(Boolean)) git(task.repoRoot, ['update-ref', '-d', ref]);
 }
 
+const archiveRoot = task => join(dirname(task.worktreePath), '.accepted', task.id);
+
+function retainMergedCheckout(task) {
+  const cwd = task.worktreePath;
+  const archive = join(archiveRoot(task), task.worktreeAcceptance?.id || task.noticeId || 'legacy');
+  if (!existsSync(archive)) {
+    if (!existsSync(cwd)) throw Error('找不到待归档的验收副本，已保留任务分支。');
+    checkWorktree(task);
+    if (!task.deliveryTree) throw Error('旧版验收记录缺少已核对的 Git 树，已保留目录。');
+    if (gitText(cwd, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z']))
+      throw Error('工作树含有被 Git 忽略的本地文件，已保留原目录。');
+    if (snapshot(task) !== task.deliveryTree)
+      throw Error('工作树在验收后还有新的本地改动，已保留原目录。');
+    const staged = new Set(gitText(cwd, ['diff', '--cached', '--no-renames', '--name-only', '-z', 'HEAD']).split('\0').filter(Boolean));
+    const unapplied = gitText(cwd, ['diff', '--cached', '--no-renames', '--name-only', '-z', task.deliveryTree]).split('\0');
+    if (unapplied.some(path => staged.has(path)))
+      throw Error('索引含有仅存在于暂存区的改动，已保留原目录。');
+    mkdirSync(dirname(archive), {recursive:true, mode:0o700});
+    // Preserve the checkout, its real index and late writes through open file descriptors until retention expires.
+    git(task.repoRoot, ['worktree', 'move', '--', cwd, archive]);
+  }
+  if (worktreeRepo(archive) !== archive ||
+      realWorkspacePath(gitPath(archive, 'objects')) !== realWorkspacePath(gitPath(task.repoRoot, 'objects')))
+    throw Error('验收归档与任务仓库不匹配，已保留现场。');
+  const head = gitText(archive, ['rev-parse', '--verify', 'HEAD']);
+  const branch = git(archive, ['symbolic-ref', '-q', 'HEAD'], {exits:[0, 1]}).stdout.trim();
+  const ref = 'refs/heads/' + task.worktreeBranch;
+  if (branch && branch !== ref) throw Error('归档工作树已切换分支，已保留现场。');
+  // Detaching the ref directly preserves the exact index bytes and never checks out files.
+  if (branch) git(archive, ['update-ref', '--no-deref', 'HEAD', head, head]);
+  if (git(task.repoRoot, ['show-ref', '--verify', '--quiet', ref], {exits:[0, 1]}).status === 0) {
+    const entries = gitText(task.repoRoot, ['worktree', 'list', '--porcelain', '-z']).split('\0');
+    if (entries.includes('branch ' + ref)) throw Error('任务分支已在另一工作树中打开，已保留分支。');
+    git(task.repoRoot, ['update-ref', '-d', ref, head]);
+  }
+  return archive;
+}
+
 export function removeWorktree(task, { prune = false } = {}) {
   if (!task.worktree || !task.worktreePath) return;
   const { repoRoot, worktreePath, worktreeBranch } = task;
-  if (task.worktreeCleanedAt) {
-    if (prune && existsSync(repoRoot)) removeReviewRefs(task);
-    return;
+  if (task.recoveryWorktree && (!task.recoveryWorktree.originalRepoRoot || repoRoot === task.recoveryWorktree.originalRepoRoot ||
+      worktreePath === task.recoveryWorktree.originalWorktreePath))
+    throw Error('恢复记录可能仍指向原仓库，已保留现场。');
+  if (!prune && task.worktreeCleanedAt) return;
+  if (prune && task.worktreeCleanedAt && !existsSync(repoRoot)) return;
+  if (!prune && task.mergeStatus === 'merged') return retainMergedCheckout(task);
+  const entries = gitText(repoRoot, ['worktree', 'list', '--porcelain', '-z']).split('\0');
+  if (prune) {
+    const prefix = 'worktree ' + archiveRoot(task) + '/';
+    for (const entry of entries.filter(line => line.startsWith(prefix)))
+      git(repoRoot, ['worktree', 'remove', '--force', '--', entry.slice('worktree '.length)]);
   }
-  const registered = gitText(repoRoot, ['worktree', 'list', '--porcelain', '-z']).split('\0');
-  if (task.mergeStatus === 'merged' && existsSync(worktreePath) && task.deliveryTree && snapshot(task) !== task.deliveryTree)
-    throw Error('工作树在验收后还有新的本地改动，已保留目录。');
-  if (registered.includes('worktree ' + worktreePath))
-    git(repoRoot, ['worktree', 'remove', '--force', '--', worktreePath]);
-  const branch = git(repoRoot, ['branch', '--list', '--format=%(refname:short)', '--', worktreeBranch]).stdout;
-  if (branch) git(repoRoot, ['branch', '-D', '--', worktreeBranch]);
+  if (!task.worktreeCleanedAt) {
+    if (entries.includes('worktree ' + worktreePath))
+      git(repoRoot, ['worktree', 'remove', '--force', '--', worktreePath]);
+    const branch = git(repoRoot, ['branch', '--list', '--format=%(refname:short)', '--', worktreeBranch]).stdout;
+    if (branch) git(repoRoot, ['branch', '-D', '--', worktreeBranch]);
+  }
   if (prune || task.status === 'cancelled') removeReviewRefs(task);
 }

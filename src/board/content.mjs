@@ -470,10 +470,10 @@ export function diagnosticEntries(task, { onSelect }) {
   if (task.worktree) values.push(
     ['目标分支或分离提交', task.worktreeTarget?.ref || task.worktreeTarget?.head, 'raw'],
     ['本次交付树', task.deliveryTree, 'raw'], ['验收操作', task.worktreeAcceptance?.id, 'raw'],
-    ['验收操作状态', ({ running:'合并中', done:'已完成', failed:'需要处理', superseded:'已生成新交付' })[task.worktreeAcceptance?.status], 'raw'],
+    ['验收操作状态', ({ running:'合并中', done:'已完成', failed:'需要处理', superseded:'已生成新交付', manual:'恢复副本需人工核查' })[task.worktreeAcceptance?.status], 'raw'],
     ['工作树路径', task.worktreePath, 'raw'], ['工作树分支', task.worktreeBranch, 'raw'], ['起始提交', task.baseCommit, 'raw'],
     ['工作树合并', mergeLabels[task.mergeStatus] || '待验收'],
-    ['工作树清理时间', task.worktreeCleanedAt, 'time'],
+    ['保留期内的验收归档', task.worktreeArchive, 'raw'], ['工作树清理时间', task.worktreeCleanedAt, 'time'],
   );
   entries.push(['metadata', values, data => {
     const root = section('任务信息', 'task-metadata');
