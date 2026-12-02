@@ -244,14 +244,14 @@ export async function restoreRelay({ from, to, dryRun = false, socketDir = defau
     const original = join(input, dbName);
     copyFileSync(original, database, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
     const db = new sqlite.DatabaseSync(database);
-    let schema, tasks;
+    let schema, tasks, fields;
     try {
       ({ schema, tasks } = inspectSnapshot(db));
       if (!isDeepStrictEqual(schema, manifest.database) ||
           !isDeepStrictEqual(inventory(tasks), manifest.tasks) ||
           !isDeepStrictEqual(tasks.filter(t => active.has(t.status)).map(t => t.id), manifest.activeTaskIds))
         throw Error('Backup manifest differs from the database snapshot');
-      const fields = restoreWorktrees(tasks, manifest.worktrees, join(input, 'worktrees'), data, target);
+      fields = restoreWorktrees(tasks, manifest.worktrees, join(input, 'worktrees'), data, target);
       db.exec('BEGIN IMMEDIATE');
       const update = db.prepare('UPDATE tasks SET body=? WHERE id=?');
       for (const t of tasks) {
@@ -272,11 +272,9 @@ export async function restoreRelay({ from, to, dryRun = false, socketDir = defau
       compareRelatedRecords(db, original, schema.counts);
     } finally { db.close(); }
     const history = await checkTargetHistory(tasks, checkHistory);
-    const byId = new Map(tasks.map(t => [t.id, t]));
-    const worktrees = manifest.worktrees.map(entry => {
-      const t = byId.get(entry.id);
-      return { id: t.id, state: entry.state, path: t.worktreePath, recovery: t.recoveryWorktree };
-    });
+    const worktrees = tasks.filter(t => fields.has(t.id)).map(t => ({
+      id:t.id, state:t.recoveryWorktree.state, path:t.worktreeArchive || t.worktreePath, recovery:t.recoveryWorktree,
+    }));
     if (!dryRun) {
       // Recheck an initially absent lock/socket immediately before handing over the data.
       await checkEnvironment(runtime, target, locks);

@@ -51,19 +51,86 @@ function safeRelative(path) {
     failure('unsafe checkout path ' + JSON.stringify(path));
   return path;
 }
-const retained = tasks => [...tasks].filter(t => t.worktreePath && !t.worktreeCleanedAt);
+const retained = tasks => [...tasks].filter(t => (t.worktreePath && !t.worktreeCleanedAt) || t.worktreeArchive);
+const leaseFields = ['targetId', 'targetEpoch', 'targetAttempt', 'targetActive', 'targetStopPending',
+  'targetReleasePending', 'targetRetryAt', 'targetBlocker'];
+const sourceFields = ['worktreeTarget', 'worktreeEpoch', 'worktreeAcceptance', ...leaseFields];
+
+function privateFields(task, finalRepo, finalTree, state, archivedPath) {
+  const original = task.recoveryWorktree || {};
+  const originalOperations = original.originalOperations ?? Object.fromEntries(
+    sourceFields.filter(key => task[key] != null).map(key => [key, task[key]]));
+  return {
+    repoRoot:finalRepo, worktreePath:task.worktreePath === null && !task.worktreeCleanedAt ? null : finalTree, cwd:join(finalRepo, task.worktreeSubdir),
+    executionCwd:join(finalTree, task.worktreeSubdir),
+    ...(archivedPath || task.worktreeArchive ? { worktreeArchive:archivedPath || null } : {}),
+    ...Object.fromEntries(sourceFields.filter(key => Object.hasOwn(task, key)).map(key => [key, null])),
+    recoveryWorktree:{ ...original, originalRepoRoot:original.originalRepoRoot ?? task.repoRoot,
+      originalCwd:original.originalCwd ?? task.cwd,
+      originalWorktreePath:original.originalWorktreePath ?? task.worktreePath,
+      ...(task.worktreeArchive ? { originalArchive:original.originalArchive ?? task.worktreeArchive } : {}),
+      originalOperations, state },
+  };
+}
+
+function acceptedNotice(task) {
+  if (!task.worktreeArchive) return null;
+  if (!isAbsolute(task.worktreeArchive)) failure('invalid accepted checkout path for ' + task.id);
+  const parts = task.worktreeArchive.split('/');
+  const notice = parts.pop();
+  if (!notice || !idPattern.test(notice) || parts.pop() !== task.id || parts.pop() !== '.accepted' || parts.pop() !== 'worktrees')
+    failure('invalid accepted checkout path for ' + task.id);
+  if (task.worktreePath && dirname(dirname(dirname(task.worktreeArchive))) !== dirname(task.worktreePath))
+    failure('accepted checkout belongs to another data directory');
+  return notice;
+}
 function checkTask(t) {
   if (!t.worktree || t.host || typeof t.id !== 'string' || !idPattern.test(t.id) ||
       t.worktreeBranch !== 'codex-relay/' + t.id || typeof t.repoRoot !== 'string' || !isAbsolute(t.repoRoot) ||
-      typeof t.cwd !== 'string' || !inside(t.repoRoot, t.cwd) || !isAbsolute(t.worktreePath) ||
-      !t.worktreePath.endsWith('/worktrees/' + t.id) || !/^([a-f0-9]{40}|[a-f0-9]{64})$/.test(t.baseCommit))
+      typeof t.cwd !== 'string' || !inside(t.repoRoot, t.cwd) ||
+      (t.worktreePath != null && (!isAbsolute(t.worktreePath) || !t.worktreePath.endsWith('/worktrees/' + t.id))) || !/^([a-f0-9]{40}|[a-f0-9]{64})$/.test(t.baseCommit))
     failure('invalid worktree ownership or Git reference for task ' + t.id);
   if (t.worktreeSubdir !== '') safeRelative(t.worktreeSubdir);
   if (resolve(t.repoRoot, t.worktreeSubdir) !== t.cwd) failure('inconsistent task cwd for ' + t.id);
 }
 
-function refState(task, hasCheckout) {
-  const { repoRoot, worktreePath, worktreeBranch } = task;
+function captureEvidence(task, format) {
+  const root = task.repoRoot, prefix = 'refs/codex-relay/tasks/' + task.id + '/';
+  const lines = gitText(root, ['for-each-ref', '--format=%(refname) %(objecttype) %(objectname)', prefix]);
+  const refs = [];
+  for (const line of lines.split('\n').filter(Boolean)) {
+    const [name, type, oid] = line.split(' ');
+    if (!name.startsWith(prefix)) failure('unexpected Git evidence namespace');
+    const key = name.slice(prefix.length);
+    if (!validEvidenceRef(key, type, oid, format)) failure('invalid Git evidence ref ' + name);
+    refs.push({ key, type, oid });
+  }
+  const source = task.recoveryWorktree?.originalOperations ?? task;
+  const unavailable = new Set(task.recoveryWorktree?.unavailableEvidence ?? []);
+  const trees = [...new Set([task.deliveryTree, task.worktreeReviewDelta?.from, task.worktreeReviewDelta?.to]
+    .filter(oid => oid && !unavailable.has(oid)))];
+  const commits = [...new Set([source.worktreeTarget?.head, source.worktreeAcceptance?.commit]
+    .filter(oid => oid && oid !== task.baseCommit && !unavailable.has(oid)))];
+  for (const [type, oids] of [['tree', trees], ['commit', commits]]) {
+    for (const oid of oids) {
+      if (!objectId(oid, format) || gitText(root, ['cat-file', '-t', oid]) !== type)
+        failure('missing or invalid ' + type + ' evidence ' + oid);
+    }
+  }
+  return refs.length || trees.length || commits.length ? { refs, trees, commits } : null;
+}
+
+function validEvidenceRef(key, type, oid, format) {
+  return objectId(oid, format) && (type === 'tree' && key === 'trees/' + oid ||
+    type === 'commit' && key.startsWith('accept/') && idPattern.test(key.slice(7)));
+}
+
+function evidenceObjects(evidence) {
+  return evidence ? [...evidence.trees, ...evidence.commits, ...evidence.refs.map(ref => ref.oid)] : [];
+}
+
+function refState(task, hasCheckout, worktreePath) {
+  const { repoRoot, worktreeBranch } = task;
   if (!hasCheckout && !exists(repoRoot)) return {};
   if (realpathSync(gitText(repoRoot, ['rev-parse', '--show-toplevel'])) !== repoRoot)
     failure('repository root differs from task ' + task.id);
@@ -71,16 +138,20 @@ function refState(task, hasCheckout) {
   const branch = git(repoRoot, ['rev-parse', '--verify', '--quiet', ref + '^{commit}'], { exits: [0, 1] });
   // A missing ref is normal during a planned or interrupted worktree creation.
   const branchHead = branch.status ? null : decoder.decode(branch.stdout).trim();
-  if (!hasCheckout && !branchHead) return {};
+
   const format = gitText(repoRoot, ['rev-parse', '--show-object-format']);
   if (!['sha1', 'sha256'].includes(format) || !objectId(task.baseCommit, format) ||
       (branchHead !== null && !objectId(branchHead, format))) failure('unknown Git object format or ref');
   git(repoRoot, ['cat-file', '-e', task.baseCommit + '^{commit}']);
   const refs = { objectFormat: format, branchHead };
+  const evidence = captureEvidence(task, format);
+  if (!hasCheckout && !branchHead && !evidence) return {};
+  if (evidence) refs.evidence = evidence;
   function includeShallowBoundaries() {
     if (gitText(repoRoot, ['rev-parse', '--is-shallow-repository']) === 'true') {
       const path = gitText(repoRoot, ['rev-parse', '--path-format=absolute', '--git-path', 'shallow']);
-      const tips = [...new Set([task.baseCommit, refs.head, branchHead].filter(Boolean))];
+      const tips = [...new Set([task.baseCommit, refs.head, branchHead, ...(evidence?.commits ?? []),
+        ...(evidence?.refs ?? []).filter(ref => ref.type === 'commit').map(ref => ref.oid)].filter(Boolean))];
       const boundaries = readFileSync(plainFile(path), 'utf8').trimEnd().split('\n');
       if (boundaries.some(oid => !objectId(oid, format))) failure('invalid Git shallow boundary');
       refs.shallow = boundaries.filter(oid => tips.some(tip =>
@@ -207,19 +278,16 @@ export function captureWorktrees(tasks, sourceDataDir, archiveDir) {
   const archive = realpathSync(directory(archiveDir)), source = realpathSync(directory(sourceDataDir));
   if (inside(source, archive) || readdirSync(archive).length) failure('expected an empty, separate archive directory');
   const records = [], checks = [];
-  for (const task of retained(tasks)) {
-    checkTask(task);
-    const parent = join(source, 'worktrees'), path = join(parent, task.id);
-    if (task.worktreePath !== path) failure('worktree path outside the source data directory for ' + task.id);
-    if (exists(parent)) directory(parent);
+  const checkoutLists = [];
+  function capture(task, path, dest) {
     const present = !!exists(path);
     if (present) directory(path);
-    const refs = refState(task, present);
-    const record = { id: task.id, state: present ? 'captured' : 'missing', ...refs };
-    const check = { task, present, refs };
+    const refs = refState(task, present, path);
+    const record = { state:present ? 'captured' : 'missing', ...refs };
+    const check = { task, path, present, refs };
     if (refs.objectFormat) {
-      const dest = fresh(join(archive, task.id));
-      const objects = new Set([task.baseCommit, refs.head, refs.branchHead].filter(Boolean));
+      if (!exists(dest)) fresh(dest);
+      const objects = new Set([task.baseCommit, refs.head, refs.branchHead, ...evidenceObjects(refs.evidence)].filter(Boolean));
       if (present) {
         const index = indexState(path);
         check.index = indexDigest(index);
@@ -236,19 +304,50 @@ export function captureWorktrees(tasks, sourceDataDir, archiveDir) {
       }
       savePack(task.repoRoot, join(dest, 'history.pack'), objects);
     }
-    records.push(record);
     checks.push(check);
+    return record;
+  }
+  const namesFor = parent => exists(parent) ? readdirSync(directory(parent)).sort() : [];
+  for (const task of retained(tasks)) {
+    checkTask(task);
+    const parent = join(source, 'worktrees'), activePath = join(parent, task.id);
+    if (task.worktreePath && task.worktreePath !== activePath) failure('worktree path outside the source data directory for ' + task.id);
+    if (exists(parent)) directory(parent);
+    const archiveRoot = join(parent, '.accepted'), group = join(archiveRoot, task.id);
+    if (exists(archiveRoot)) directory(archiveRoot);
+    const notices = namesFor(group);
+    const recordedNotice = acceptedNotice(task);
+    if (recordedNotice && (task.worktreeArchive !== join(group, recordedNotice) || !notices.includes(recordedNotice)))
+      failure('recorded accepted checkout is missing or outside the data directory for ' + task.id);
+    if (notices.some(notice => !idPattern.test(notice))) failure('invalid accepted checkout name for ' + task.id);
+    const dest = join(archive, task.id);
+    const primary = !task.worktreeCleanedAt && task.worktreePath ? capture(task, activePath, dest) : { state:'archived' };
+    const record = { id:task.id, ...primary };
+    if (notices.length) {
+      if (!exists(dest)) fresh(dest);
+      const dests = fresh(join(dest, 'accepted'));
+      record.accepted = notices.map(notice => {
+        const path = join(group, notice);
+        directory(path);
+        const snapshot = capture(task, path, join(dests, notice));
+        return { notice, ...snapshot };
+      });
+    }
+    checkoutLists.push({ group, notices });
+    records.push(record);
   }
   // All initial observations precede this pass, so even independent tasks share one snapshot interval.
-  for (const { task, present, refs, index, files } of checks) {
-    const path = task.worktreePath;
+  for (const { group, notices } of checkoutLists) {
+    if (!isDeepStrictEqual(namesFor(group), notices)) changed();
+  }
+  for (const { task, path, present, refs, index, files } of checks) {
     if (exists(dirname(path))) directory(dirname(path));
     if (!!exists(path) !== present) changed();
     if (present) {
       directory(path);
       if (indexDigest(indexState(path)) !== index || inventoryDigest(inventory(path)) !== files) changed();
     }
-    if (JSON.stringify(refState(task, present)) !== JSON.stringify(refs)) changed();
+    if (JSON.stringify(refState(task, present, path)) !== JSON.stringify(refs)) changed();
   }
   return records;
 }
@@ -293,7 +392,7 @@ function validateRecord(record, task) {
   if (!['sha1', 'sha256'].includes(objectFormat) || !objectId(task.baseCommit, objectFormat) ||
       (branchHead !== null && !objectId(branchHead, objectFormat)) ||
       (state === 'captured' && (!objectId(head, objectFormat) || typeof detached !== 'boolean' || (!detached && head !== branchHead))) ||
-      (state === 'missing' && (!branchHead || head !== undefined || detached !== undefined)))
+      (state === 'missing' && ((!branchHead && !record.evidence) || head !== undefined || detached !== undefined)))
     failure('invalid snapshot Git references for ' + task.id);
 }
 
@@ -307,61 +406,147 @@ function checkPrivateCwd(root, subdir) {
   }
 }
 
+function restoreEvidence(repo, task, evidence, format) {
+  if (!evidence) return;
+  if (!Array.isArray(evidence.refs) || !Array.isArray(evidence.trees) || !Array.isArray(evidence.commits))
+    failure('invalid Git evidence inventory');
+  for (const [type, oids] of [['tree', evidence.trees], ['commit', evidence.commits]]) {
+    for (const oid of oids) {
+      if (!objectId(oid, format) || gitText(repo, ['cat-file', '-t', oid]) !== type)
+        failure('invalid restored Git evidence object');
+      const ref = type === 'tree' ? 'refs/codex-relay/tasks/' + task.id + '/trees/' + oid :
+        'refs/codex-relay-recovery/' + task.id + '/commits/' + oid;
+      git(repo, ['update-ref', ref, oid]);
+    }
+  }
+  for (const { key, type, oid } of evidence.refs) {
+    if (!validEvidenceRef(key, type, oid, format) || gitText(repo, ['cat-file', '-t', oid]) !== type)
+      failure('invalid restored Git evidence ref');
+    git(repo, ['update-ref', 'refs/codex-relay/tasks/' + task.id + '/' + key, oid]);
+  }
+}
+
+function restoreCheckout(task, record, from, repo, checkout, finalTree, archived) {
+  validateRecord(record, task);
+  if (!record.objectFormat) return;
+  if (!exists(repo)) {
+    fresh(repo);
+    git(repo, ['init', '-q', '--template=', '--initial-branch=recovery-base', '--object-format=' + record.objectFormat]);
+  }
+  if (record.shallow?.length) {
+    const path = join(repo, '.git', 'shallow');
+    const prior = exists(path) ? readFileSync(plainFile(path), 'utf8').trimEnd().split('\n') : [];
+    writeFileSync(path, [...new Set([...prior, ...record.shallow])].join('\n') + '\n', { mode:0o600 });
+  }
+  importPack(repo, join(from, 'history.pack'));
+  git(repo, ['reset', '--hard', task.baseCommit]);
+  checkPrivateCwd(repo, task.worktreeSubdir);
+  restoreEvidence(repo, task, record.evidence, record.objectFormat);
+  if (!archived && record.branchHead) git(repo, ['update-ref', 'refs/heads/' + task.worktreeBranch, record.branchHead]);
+  if (record.state === 'captured') {
+    const detached = archived || record.detached;
+    // Git 2.48+ stores both worktree pointers relative to each other. Older Git needs an absolute back-link.
+    git(repo, ['-c', 'worktree.useRelativePaths=true', 'worktree', 'add', '--no-checkout',
+      ...(detached ? ['--detach'] : []), '--', checkout, detached ? record.head : task.worktreeBranch]);
+    const index = readFileSync(plainFile(join(from, 'index.entries')));
+    checkIndex(index, record.objectFormat);
+    git(checkout, ['read-tree', '--empty']);
+    git(checkout, ['update-index', '-z', '--index-info'], { input: index });
+    if (!git(checkout, ['ls-files', '--stage', '-z']).stdout.equals(index)) failure('restored Git index differs');
+    git(checkout, ['write-tree']); // Validate that every staged blob exists in the private repository.
+    restoreFiles(from, checkout);
+    checkPrivateCwd(checkout, task.worktreeSubdir);
+    const admin = gitText(checkout, ['rev-parse', '--absolute-git-dir']);
+    if (dirname(admin) !== join(repo, '.git', 'worktrees')) failure('unexpected private Git administration path');
+    if (isAbsolute(readFileSync(join(admin, 'gitdir'), 'utf8').trimEnd())) {
+      writeFileSync(join(checkout, '.git'), 'gitdir: ' + relative(checkout, admin) + '\n');
+      writeFileSync(join(admin, 'gitdir'), join(finalTree, '.git') + '\n');
+    }
+  }
+}
+
 // Source project paths in task bodies are retained only as provenance. Restore reads no original Git repository.
 export function restoreWorktrees(tasks, metadata, archiveDir, stageDataDir, finalDataDir) {
   const archive = realpathSync(directory(archiveDir)), stage = realpathSync(directory(stageDataDir));
   const kept = retained(tasks);
-  if (!Array.isArray(metadata) || metadata.length !== kept.length || !isAbsolute(finalDataDir) ||
-      inside(archive, stage) || inside(stage, archive)) failure('invalid worktree restore layout');
-  const expected = metadata.filter(record => record?.objectFormat).map(record => record.id);
-  if (!isDeepStrictEqual(readdirSync(archive).sort(), expected.sort())) failure('unexpected or missing worktree archive payload');
+  if (!Array.isArray(metadata) || !isAbsolute(finalDataDir) || inside(archive, stage) || inside(stage, archive))
+    failure('invalid worktree restore layout');
   const records = new Map(metadata.map(record => [record?.id, record]));
+  const known = new Set(kept.map(task => task.id));
+  if (records.size !== metadata.length || metadata.some(record => !known.has(record?.id)))
+    failure('unexpected or repeated worktree snapshot');
+  const expected = metadata.filter(record => record.objectFormat || record.accepted?.length).map(record => record.id);
+  if (!isDeepStrictEqual(readdirSync(archive).sort(), expected.sort())) failure('unexpected or missing worktree archive payload');
   const overrides = new Map();
+  // Even older, already-cleaned tasks may contain absolute paths into the source repository.
+  // A restore must not let a later prune or reopen act on those paths.
+  for (const task of tasks) {
+    if (!task.worktree || !task.worktreeCleanedAt || !task.worktreePath || known.has(task.id)) continue;
+    checkTask(task);
+    const repo = join(finalDataDir, 'recovery-repos', task.id), tree = join(finalDataDir, 'worktrees', task.id);
+    overrides.set(task.id, privateFields(task, repo, tree, 'cleaned', null));
+  }
   if (!kept.length) return overrides;
   const repos = fresh(join(stage, 'recovery-repos')), trees = fresh(join(stage, 'worktrees'));
   for (const task of kept) {
     checkTask(task);
     const record = records.get(task.id);
-    if (!record || overrides.has(task.id)) failure('missing or repeated worktree snapshot for ' + task.id);
-    validateRecord(record, task);
     const repo = join(repos, task.id), checkout = join(trees, task.id);
     const finalRepo = join(finalDataDir, 'recovery-repos', task.id), finalTree = join(finalDataDir, 'worktrees', task.id);
-    if (record.objectFormat) {
-      const from = directory(join(archive, task.id));
-      fresh(repo);
-      git(repo, ['init', '-q', '--template=', '--initial-branch=recovery-base', '--object-format=' + record.objectFormat]);
-      if (record.shallow?.length) writeFileSync(join(repo, '.git', 'shallow'), record.shallow.join('\n') + '\n', { flag: 'wx', mode: 0o600 });
-      importPack(repo, join(from, 'history.pack'));
-      git(repo, ['reset', '--hard', task.baseCommit]);
-      checkPrivateCwd(repo, task.worktreeSubdir);
-      if (record.branchHead) git(repo, ['update-ref', 'refs/heads/' + task.worktreeBranch, record.branchHead]);
-      if (record.state === 'captured') {
-        // Git 2.48+ stores both worktree pointers relative to each other. Older Git needs an absolute back-link.
-        git(repo, ['-c', 'worktree.useRelativePaths=true', 'worktree', 'add', '--no-checkout',
-          ...(record.detached ? ['--detach'] : []), '--', checkout, record.detached ? record.head : task.worktreeBranch]);
-        const index = readFileSync(plainFile(join(from, 'index.entries')));
-        checkIndex(index, record.objectFormat);
-        git(checkout, ['read-tree', '--empty']);
-        git(checkout, ['update-index', '-z', '--index-info'], { input: index });
-        if (!git(checkout, ['ls-files', '--stage', '-z']).stdout.equals(index)) failure('restored Git index differs');
-        git(checkout, ['write-tree']); // Validate that every staged blob exists in the private repository.
-        restoreFiles(from, checkout);
-        checkPrivateCwd(checkout, task.worktreeSubdir);
-        const admin = gitText(checkout, ['rev-parse', '--absolute-git-dir']);
-        if (dirname(admin) !== join(repo, '.git', 'worktrees')) failure('unexpected private Git administration path');
-        if (isAbsolute(readFileSync(join(admin, 'gitdir'), 'utf8').trimEnd())) {
-          writeFileSync(join(checkout, '.git'), 'gitdir: ' + relative(checkout, admin) + '\n');
-          writeFileSync(join(admin, 'gitdir'), join(finalTree, '.git') + '\n');
-        }
+    const latestNotice = acceptedNotice(task);
+    if (!record) {
+      if (!task.worktreeCleanedAt || !latestNotice) failure('missing worktree snapshot for ' + task.id);
+      // Early v1 writers omitted cleaned checkouts. Never inherit a path into the original data directory.
+      overrides.set(task.id, privateFields(task, finalRepo, finalTree, 'accepted-unavailable', null));
+      continue;
+    }
+    const owned = join(archive, task.id);
+    if (record.state !== 'archived') restoreCheckout(task, record, owned, repo, checkout, finalTree, false);
+    else if (record.objectFormat || !record.accepted?.length) failure('invalid archived checkout record');
+    const accepted = record.accepted ?? [];
+    if (!Array.isArray(accepted)) failure('invalid accepted checkout metadata');
+    const names = accepted.map(item => item?.notice);
+    if (names.some(name => typeof name !== 'string' || !idPattern.test(name)) || names.length !== new Set(names).size)
+      failure('invalid or repeated accepted checkout name');
+    let archivedPath = null;
+    if (accepted.length) {
+      const payload = directory(join(owned, 'accepted'));
+      if (!isDeepStrictEqual(readdirSync(payload).sort(), [...names].sort())) failure('invalid accepted checkout payload');
+      const acceptedDir = join(trees, '.accepted', task.id);
+      mkdirSync(acceptedDir, { recursive:true, mode:0o700 });
+      for (const item of accepted) {
+        if (item.state !== 'captured') failure('accepted checkout lacks its files');
+        const target = join(finalDataDir, 'worktrees', '.accepted', task.id, item.notice);
+        restoreCheckout(task, item, directory(join(payload, item.notice)), repo, join(acceptedDir, item.notice), target, true);
+        if (item.notice === latestNotice || !latestNotice) archivedPath = target;
+      }
+      if (latestNotice && !archivedPath) failure('recorded accepted checkout absent from archive');
+    }
+    const fields = privateFields(task, finalRepo, finalTree, record.state, archivedPath);
+    // Early v1 archives carried the displayed diff but not its underlying immutable tree.
+    // Retain the old ID as provenance and let a future round capture a fresh review point.
+    if (!record.evidence && !accepted.some(item => item.evidence)) {
+      const op = fields.recoveryWorktree.originalOperations;
+      const unavailable = new Set(fields.recoveryWorktree.unavailableEvidence ?? []);
+      const format = record.objectFormat ?? accepted[0]?.objectFormat;
+      for (const [oid, type] of [[task.deliveryTree, 'tree'], [task.worktreeReviewDelta?.from, 'tree'],
+        [task.worktreeReviewDelta?.to, 'tree'], [op.worktreeTarget?.head, 'commit'], [op.worktreeAcceptance?.commit, 'commit']]) {
+        if (oid && (!exists(repo) || !objectId(oid, format) ||
+            git(repo, ['cat-file', '-e', oid + '^{' + type + '}'], { exits:[0, 1, 128] }).status !== 0))
+          unavailable.add(oid);
+      }
+      if (unavailable.size) fields.recoveryWorktree.unavailableEvidence = [...unavailable];
+      if (unavailable.has(task.deliveryTree)) {
+        fields.recoveryWorktree.unavailableDeliveryTree = task.deliveryTree;
+        fields.deliveryTree = null;
+      }
+      if (unavailable.has(task.worktreeReviewDelta?.from) || unavailable.has(task.worktreeReviewDelta?.to)) {
+        fields.recoveryWorktree.originalReviewDelta = task.worktreeReviewDelta;
+        fields.worktreeReviewDelta = null;
       }
     }
-    overrides.set(task.id, {
-      repoRoot: finalRepo, worktreePath: finalTree, cwd: join(finalRepo, task.worktreeSubdir),
-      executionCwd: join(finalTree, task.worktreeSubdir),
-      recoveryWorktree: { originalRepoRoot: task.recoveryWorktree?.originalRepoRoot ?? task.repoRoot,
-        originalCwd: task.recoveryWorktree?.originalCwd ?? task.cwd,
-        originalWorktreePath: task.recoveryWorktree?.originalWorktreePath ?? task.worktreePath, state: record.state },
-    });
+    if (!archivedPath && latestNotice) fields.recoveryWorktree.acceptedUnavailable = true;
+    overrides.set(task.id, fields);
   }
   return overrides;
 }
