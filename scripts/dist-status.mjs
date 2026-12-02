@@ -10,11 +10,11 @@ export const provenanceName = 'release-provenance.json';
 const trees = ['rules', 'skills', 'sidecars', 'src', 'scripts', 'docs/demo'];
 const topFiles = ['plugin.json', 'mcp_config.json', 'hooks.json', 'package.json', 'package-lock.json', 'README.md', 'docs/release.md'];
 export const unbundledEntries = ['sidecars/events/worker.mjs', 'scripts/context.mjs', 'scripts/handoff.mjs',
-  'scripts/doctor.mjs', 'scripts/install.mjs', 'scripts/check-dist.mjs', 'scripts/package.mjs'];
+  'scripts/doctor.mjs', 'scripts/recovery.mjs', 'scripts/install.mjs', 'scripts/check-dist.mjs', 'scripts/package.mjs'];
 const required = [...topFiles, ...outputs, ...unbundledEntries, buildManifest, 'rules/AGENTS.md',
   'skills/codex-playbook/SKILL.md', 'sidecars/events/sidecar.json', 'scripts/run-node.sh',
   'scripts/build.mjs', 'scripts/dist-status.mjs', 'scripts/install-transaction.mjs',
-  'scripts/release-archive.py', 'src/discussion-review.md'];
+  'scripts/release-archive.py', 'src/discussion-review.md', 'src/target-runner.cjs'];
 const json = (root, name) => JSON.parse(readFileSync(join(root, name), 'utf8'));
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 export const fingerprint = file => digest(readFileSync(file));

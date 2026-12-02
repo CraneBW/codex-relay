@@ -67,6 +67,14 @@ test('a clean build catches missing direct and lazy dependencies of an unbundled
   assert.match(result.stderr, /Could not resolve .*missing-lazy\.mjs/);
 });
 
+test('a source build requires the recovery CLI and target-side writer before sealing the release', t => {
+  for (const file of ['scripts/recovery.mjs', 'src/target-runner.cjs']) {
+    const f = fixture(t);
+    rmSync(join(f.source, file));
+    assert.throws(() => seal(f.source), error => error.message.includes(file));
+  }
+});
+
 test('a host descriptor that names a missing hook cannot be sealed or packaged', t => {
   const f = fixture(t);
   const hooks = json(join(f.source, 'hooks.json'));
