@@ -9,7 +9,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 test('Linux hooks, SSH clients and workers share the default and discover a listening legacy worker', async t => {
   const dir = mkdtempSync('/tmp/relay-paths-');
   t.after(() => rmSync(dir, { recursive:true, force:true }));
-  const name = 'codex-relay-' + process.getuid();
+  // Keep the live fixture socket outside discovery by other workers, even on this user's active host.
+  const uid = 1000000000 + process.pid;
+  const name = 'codex-relay-' + uid;
   const legacy = join(dir, 'old temp', name), canonical = join('/tmp', name);
   const path = join(legacy, 'events.sock');
   const proc = join(dir, 'unix');
@@ -21,6 +23,8 @@ test('Linux hooks, SSH clients and workers share the default and discover a list
     const read = fs.readFileSync;
     const stat = fs.lstatSync;
     const system = process.platform;
+    const actualUid = process.getuid();
+    process.getuid = () => Number(process.env.FIXTURE_UID);
     Object.defineProperty(process, 'platform', { value:'linux' });
     fs.readFileSync = function(path, ...args) {
       if (path !== '/proc/net/unix') return read(path, ...args);
@@ -35,7 +39,9 @@ test('Linux hooks, SSH clients and workers share the default and discover a list
       // Hide production endpoints in the restricted-procfs fallback as well.
       if (typeof path === 'string' && path.includes('/codex-relay-' + process.getuid()) &&
           !path.startsWith(process.env.FIXTURE_ROOT + '/')) throw Object.assign(Error('fixture only'), {code:'ENOENT'});
-      return stat(path, ...args);
+      const observed = stat(path, ...args);
+      if (observed?.uid === actualUid) observed.uid = process.getuid();
+      return observed;
     };
     require('node:module').syncBuiltinESMExports();
   `);
@@ -43,7 +49,7 @@ test('Linux hooks, SSH clients and workers share the default and discover a list
     const tmp = join(dir, role);
     mkdirSync(tmp, { recursive:true });
     return { ...process.env, CODEX_RELAY_SOCKET_DIR:'', TMPDIR:tmp, XDG_RUNTIME_DIR:join(tmp, 'xdg'),
-      CODEX_RELAY_DATA:join(dir, 'state'), FIXTURE_ROOT:dir, FIXTURE_PROC:proc, FIXTURE_OLD:legacy,
+      CODEX_RELAY_DATA:join(dir, 'state'), FIXTURE_ROOT:dir, FIXTURE_UID:String(uid), FIXTURE_PROC:proc, FIXTURE_OLD:legacy,
       NODE_OPTIONS:'--require=' + preload };
   };
   const ssh = environment('ssh'), gui = environment('gui'), hook = environment('hook');
@@ -80,7 +86,7 @@ test('Linux hooks, SSH clients and workers share the default and discover a list
     assert.deepEqual(readFileSync(join(legacy, 'context.key')), originalKey);
 
     // The older systemd path is discoverable even when neither session inherited XDG_RUNTIME_DIR.
-    const known = join('/run/user', String(process.getuid()), name);
+    const known = join('/run/user', String(uid), name);
     writeFileSync(proc, listening + join(known, 'events.sock') + '\n');
     assert.equal(readDir({ ...hook, XDG_RUNTIME_DIR:'', FIXTURE_KERNEL:'simulated', FIXTURE_ALIAS:known }), known);
     writeFileSync(proc, listening + path + '\n' + listening + join(canonical, 'events.sock') + '\n');
