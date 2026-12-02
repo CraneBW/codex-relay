@@ -762,13 +762,13 @@ export class Supervisor {
         this.store.persist(t); // fence a delayed SSH launch, even if the worker dies before spawn()
       }
       const rpc = new Codex(cwd, packet => this.message(t, run, packet), reason => end({ error: reason }),
-        () => { if (!t.intent) run.idleTimer?.refresh(); }, t.host, sharedWrite ? t : null);
+        () => { if (!t.intent && !run.fallbackStop) run.idleTimer?.refresh(); }, t.host, sharedWrite ? t : null);
       run.rpc = rpc;
       t.pid = rpc.child.pid || null; t.birth = t.pid ? birth(t.pid) : null;
       this.store.persist(t);
       await rpc.init();
       if (sharedWrite && !t.targetId) { t.targetId = rpc.targetId; this.store.persist(t); }
-      if (t.intent) return;
+      if (t.intent || run.fallbackStop) return;
       if (t.host) cwd = t.executionCwd = rpc.cwd;
       const discussion = t.kind === 'discussion';
       const model = t.model = discussion ? astra : t.model || sol;
@@ -791,13 +791,13 @@ export class Supervisor {
       t.executionCwd = data.thread.cwd || cwd;
       this.store.log(t, 'permission', `${permission} · ${sandbox} · ${approvalPolicy}`);
       this.store.persist(t);
-      if (t.intent) return;
+      if (t.intent || run.fallbackStop) return;
       if (t.sessionName && !t.namedSession) {
         await rpc.request('thread/name/set', { threadId: t.threadId, name: t.sessionName });
         t.namedSession = true;
         this.store.persist(t);
       }
-      if (t.intent) return;
+      if (t.intent || run.fallbackStop) return;
       const marker = '[codex-relay:' + t.runKey + ']';
       let live;
       if (t.recovering) {
@@ -805,7 +805,7 @@ export class Supervisor {
         if (t.retryNote && !t.resumePlan) t.resumePlan = { kind:'recover' };
         delete t.retryNote;
         let prior = await findOriginalTurn(rpc, t, marker);
-        if (t.intent) return;
+        if (t.intent || run.fallbackStop) return;
         prior = run.completions.get(prior?.id ?? t.turnId) ?? prior ??
           [...run.completions.values()].find(turn => hasRunMarker(turn, marker));
         delete run.completions;
@@ -828,7 +828,7 @@ export class Supervisor {
           throw Error('原会话中尚未确认本轮结束。请核对原轮次后用 recover 重连。');
         }
       }
-      if (t.intent) return;
+      if (t.intent || run.fallbackStop) return;
       run.watchingTurn = true;
       this.watchTurn(t, run);
       if (!live) {
@@ -856,16 +856,16 @@ export class Supervisor {
         }
       }
       t.recovering = false;
-      if (!t.intent) { t.status = 'running'; if (t.current === '正在连接 Codex' || t.current === '核对退出前的执行记录') t.current = 'Codex 正在执行'; }
+      if (!t.intent && !run.fallbackStop) { t.status = 'running'; if (t.current === '正在连接 Codex' || t.current === '核对退出前的执行记录') t.current = 'Codex 正在执行'; }
       this.store.persist(t);
-      if (t.intent) await this.interrupt(t, run);
+      if (t.intent || run.fallbackStop) await this.interrupt(t, run);
       const finish = await ended;
-      if (!t.intent && !t.savedOutcome) {
+      if (!t.intent && !run.fallbackStop && !t.savedOutcome) {
         t.savedOutcome = stoppedResult('Codex 执行中断。', finish?.error || '', '检查运行环境后继续原会话。');
         this.store.persist(t);
       }
     } catch (e) {
-      if (!t.intent && !t.savedOutcome) {
+      if (!t.intent && !run.fallbackStop && !t.savedOutcome) {
         if (t.host && !t.turnPending) t.lease = false;
         t.savedOutcome = stoppedResult(t.host ? t.host + ' 上的执行需要处理。' : 'Codex 需要反重力处理。', e.message,
           '检查错误后继续原任务。');
@@ -875,7 +875,7 @@ export class Supervisor {
       if (run.rpc) await run.rpc.close();
       try {
         if (run.rpc?.targetId && !t.targetId) t.targetId = run.rpc.targetId;
-        if (run.rpc?.targetStatus === 'busy' && !t.intent) {
+        if (run.rpc?.targetStatus === 'busy' && !t.intent && !run.fallbackStop) {
           t.targetActive = false; t.lease = false; t.status = 'queued';
           t.targetRetryAt = Date.now() + 1400; t.targetBlocker = run.rpc.targetOwner;
           t.current = '等待目标机上其他任务释放目录写锁'; t.savedOutcome = null;
@@ -884,13 +884,18 @@ export class Supervisor {
           this.wakeTargetQueue();
         } else {
           if (run.rpc && t.targetActive) {
-            if (!t.intent && !t.turnPending && !t.threadId && run.rpc.targetStatus !== 'ready') {
+            if (!t.intent && !run.fallbackStop && !t.turnPending && !t.threadId && run.rpc.targetStatus !== 'ready') {
               // No turn was sent. Retry a possibly unacknowledged reservation release independently.
               t.targetActive = false; t.lease = false; t.targetReleasePending = true;
             } else await this.confirmStop(t);
           }
           await this.captureDelivery(t);
-          await this.persistRunEnd(t, run, () => this.settle(run.finished ? { ...t, turnPending:false } : t, false));
+          await this.persistRunEnd(t, run, () => {
+            const state = { ...t };
+            if (run.finished) state.turnPending = false;
+            if (!state.intent && !state.targetStopPending && run.fallbackStop) state.intent = run.fallbackStop;
+            this.settle(state, false);
+          });
         }
       } catch (error) {
         console.error('[codex-relay] 执行结束状态写入失败', t.id, error.message);
@@ -930,7 +935,7 @@ export class Supervisor {
   }
 
   timeout(t, run, reason, ms, summary, evidence) {
-    if (this.closing || run.finished || t.intent || t.savedOutcome) return;
+    if (this.closing || run.finished || t.intent || run.fallbackStop || t.savedOutcome) return;
     const details = stoppedResult(summary, evidence, '检查最后的命令、输出和工作区进度，确认现场后用 resume 继续原任务。');
     this.store.log(t, reason, summary + '\n' + evidence);
     this.markStop(t, 'stall', { ...details, timeoutReason: reason, timeoutMs: ms });
@@ -962,14 +967,14 @@ export class Supervisor {
     if (p.threadId && t.threadId && p.threadId !== t.threadId) return;
     if (method === 'thread/started' && run.startingThread && !t.threadId && p.thread?.id) {
       t.threadId = p.thread.id;
-      this.store.persist(t);
+      this.saveObservation(t, run);
       return;
     }
     if (id != null) {
       // Native input/approval requests transfer ownership without granting new privileges.
       const detail = [p.reason, p.command, p.message, p.questions?.map(q =>
         [q.question, ...(q.options || []).map(o => typeof o === 'string' ? o : o.label)].join(' / ')).join('\n')].filter(Boolean).join('\n');
-      if (!t.intent) this.markStop(t, 'native', stoppedResult('Codex 正在等待处理 ' + method, detail || method,
+      if (!t.intent && !run.fallbackStop) this.markStop(t, 'native', stoppedResult('Codex 正在等待处理 ' + method, detail || method,
         '反重力检查请求、解决阻塞，再向原会话交还处理结果。'));
       void this.interrupt(t, run);
       const result = method.endsWith('requestApproval') && method.includes('/permissions/') ? { permissions: {} }
@@ -994,8 +999,8 @@ export class Supervisor {
     if (method === 'turn/started') {
       if (run.completions && !hasRunMarker(p.turn, '[codex-relay:' + t.runKey + ']')) return;
       if (!run.completions && run.turnId !== p.turn.id) return;
-      this.recordTurn(t, run, p.turn.id); this.store.persist(t);
-      if (t.intent) void this.interrupt(t, run);
+      this.recordTurn(t, run, p.turn.id); this.saveObservation(t, run);
+      if (t.intent || run.fallbackStop) void this.interrupt(t, run);
       return;
     }
     if (method === 'turn/completed') {
@@ -1003,13 +1008,13 @@ export class Supervisor {
       this.recordTurn(t, run, p.turn.id);
       run.finished = true;
       clearWatchdogs(run);
-      if (!t.intent) {
+      if (!t.intent && !run.fallbackStop) {
         t.turnPending = false;
         const text = p.turn.items?.filter(i => i.type === 'agentMessage').at(-1)?.text || run.final;
         t.savedOutcome = p.turn.status === 'completed' ? outcome(text) ||
           stoppedResult('Codex 已结束，交付结果需要核对。', text || '缺少结构化结果。')
           : stoppedResult('Codex 轮次' + (p.turn.status === 'failed' ? '失败' : '中断'), p.turn.error?.message || run.final);
-        this.store.persist(t);
+        this.saveObservation(t, run);
       }
       run.end(); return;
     }
@@ -1029,10 +1034,10 @@ export class Supervisor {
       recordFileChanges(t, p.turnId ?? t.turnId, item.changes);
       this.store.preview(t);
     }
-    if (t.intent) return;
+    if (t.intent || run.fallbackStop) return;
     if (method === 'error' && p.willRetry) {
       t.current = 'Codex 正在重试 · ' + clip(p.error?.message || p.message, 350);
-      this.store.log(t,'retry',t.current); this.store.persist(t); return;
+      this.store.log(t,'retry',t.current); this.saveObservation(t, run); return;
     }
     if (method === 'item/commandExecution/outputDelta') {
       const ongoing = run.activeCommands.get(p.itemId);
@@ -1082,12 +1087,32 @@ export class Supervisor {
       t.current = (finished ? '已完成 ' : '正在执行 ') + (item.tool || item.query || item.type);
       this.store.log(t, 'tool', t.current);
     } else return;
-    this.store.persist(t);
+    this.saveObservation(t, run);
+  }
+
+  saveObservation(t, run) {
+    // These events describe work that already happened. Retry the latest snapshot,
+    // never the RPC or event handler that produced its commands and counters.
+    if (run.nextObservationWrite > Date.now()) { this.store.preview(t); return; }
+    try { this.store.persist(t); run.nextObservationWrite = 0; }
+    catch (error) {
+      if (!Number.isInteger(error.errcode)) throw error;
+      if (!run.nextObservationWrite) console.error('[codex-relay] 执行事件等待存储恢复', t.id, error.message);
+      run.nextObservationWrite = Date.now() + 1000;
+      this.store.preview(t);
+    }
   }
 
   markStop(t, kind, details) {
-    this.store.persist({ ...t, intent:{ kind, details }, status:'stopping', current:'等待 Codex 停止写入' });
-    const run = this.runs.get(t.id);
+    const run = this.runs.get(t.id), intent = {kind,details};
+    try { this.store.persist({ ...t, intent, status:'stopping', current:'等待 Codex 停止写入' }); }
+    catch (error) {
+      if (!run || !Number.isInteger(error.errcode)) throw error;
+      // Deny native requests and interrupt overdue commands even while SQLite is
+      // unavailable. The terminal transaction can commit this same local intent.
+      run.fallbackStop = intent;
+      console.error('[codex-relay] 停止意图等待存储恢复', t.id, error.message);
+    }
     if (run) clearWatchdogs(run);
   }
 
@@ -1401,7 +1426,7 @@ export class Supervisor {
       this.store.persist(t, notify);
       if (t.status === 'queued') this.schedule();
     } else if (a.action === 'steer') {
-      if (t.status !== 'running' || !run || !a.note?.trim()) throw Error('补充指令需要运行中的 Codex 和指令内容。');
+      if (t.status !== 'running' || !run || run.fallbackStop || !a.note?.trim()) throw Error('补充指令需要运行中的 Codex 和指令内容。');
       run.idleTimer?.refresh();
       await run.rpc.request('turn/steer', { threadId: t.threadId, expectedTurnId: t.turnId, input: [{ type: 'text', text: a.note }] });
       const current = this.store.tasks.get(a.id);
@@ -1554,13 +1579,15 @@ export class Supervisor {
     await Promise.allSettled(this.acceptances.values());
     for (const retry of this.startRetries.values()) clearTimeout(retry.timer);
     this.startRetries.clear();
-    await Promise.all([...this.runs].map(async ([id, run]) => {
+    const stops = await Promise.allSettled([...this.runs].map(async ([id, run]) => {
       const t = this.store.tasks.get(id);
-      if (!t.intent && !t.savedOutcome) this.markStop(t, 'shutdown', '');
+      if (!t.intent && !run.fallbackStop && !t.savedOutcome) this.markStop(t, 'shutdown', '');
       void this.interrupt(t, run);
       const error = await run.closed;
       if (error) throw error;
     }));
     await Promise.all(this.targetReleases.values());
+    const failed = stops.find(item => item.status === 'rejected');
+    if (failed) throw failed.reason;
   }
 }

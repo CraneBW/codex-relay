@@ -367,3 +367,120 @@ test('a natural completion retries a refused SQLite terminal checkpoint without 
     assert.deepEqual(f.reopened([id]), f.snapshot([id]));
   } finally { await f.supervisor.stop(); }
 });
+
+test('a completion-event checkpoint can fail without killing the worker or replaying the turn', async t => {
+  const f = fixture(t, Supervisor);
+  environment(t,{ CODEX_RELAY_CODEX:fileURLToPath(new URL('./fake_codex.py',import.meta.url)), RELAY_FIXTURE:f.dir });
+  f.store.db.exec(`CREATE TRIGGER fail_observed_completion BEFORE UPDATE ON tasks
+    WHEN json_type(NEW.body,'$.savedOutcome')='object' BEGIN SELECT RAISE(ABORT,'refuse completed checkpoint'); END`);
+  try {
+    const {id} = await f.dispatch('observed-completion', {goal:'QUICK', mode:'read'});
+    await until(() => f.inspect(id).status === 'review','completed event did not settle');
+    const view = f.inspect(id);
+    const history = JSON.parse(readFileSync(join(f.dir,view.threadId+'.history'),'utf8'));
+    assert.equal(history.length,1);
+    assert.equal(history[0].status,'completed');
+    assert.equal(view.result.outcome,'done');
+    assert.equal(f.store.db.prepare('SELECT count(*) n FROM notices WHERE task_id=?').get(id).n,1);
+  } finally { await f.supervisor.stop(); }
+});
+
+test('an uncommitted thread identity cannot start a model turn', async t => {
+  const f = fixture(t, Supervisor);
+  environment(t,{ CODEX_RELAY_CODEX:fileURLToPath(new URL('./fake_codex.py',import.meta.url)), RELAY_FIXTURE:f.dir });
+  f.store.db.exec(`CREATE TRIGGER fail_start_checkpoint BEFORE UPDATE ON tasks
+    WHEN json_extract(NEW.body,'$.status')='starting' AND json_extract(NEW.body,'$.threadId') IS NOT NULL
+    BEGIN SELECT RAISE(ABORT,'refuse thread identity'); END`);
+  try {
+    const {id} = await f.dispatch('start-checkpoint',{goal:'QUICK',mode:'read'});
+    await until(() => f.inspect(id).status === 'blocked','thread checkpoint should block the unsubmitted turn');
+    const task = f.inspect(id);
+    assert.ok(task.threadId); assert.equal(task.turns,0);
+    f.store.db.exec('DROP TRIGGER fail_start_checkpoint');
+    await f.control(id,'resume',{note:'QUICK retry the unsubmitted work'});
+    await until(() => f.inspect(id).status === 'review','reopened thread did not complete');
+    assert.equal(f.inspect(id).threadId,task.threadId);
+    assert.equal(f.inspect(id).turns,1);
+  } finally { await f.supervisor.stop(); }
+});
+
+test('observed turn startup and intermediate command events retry the state, not the event', async t => {
+  const f = fixture(t,Supervisor);
+  environment(t,{ CODEX_RELAY_CODEX:fileURLToPath(new URL('./fake_codex.py',import.meta.url)), RELAY_FIXTURE:f.dir });
+  try {
+    const {id} = await f.dispatch('start-events',{goal:'HOLD',mode:'read'});
+    await until(() => f.inspect(id).status === 'running' && f.inspect(id).command?.status === 'failed','missing command event');
+    const task = f.store.tasks.get(id), run = f.supervisor.runs.get(id);
+    f.store.db.exec(`CREATE TRIGGER fail_observations BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT,'refuse observation'); END`);
+    const identity = {threadId:task.threadId,turnId:task.turnId};
+    try {
+      f.supervisor.message(task,run,{method:'turn/started',params:{...identity,turn:{id:task.turnId}}});
+      assert.ok(run.nextObservationWrite > Date.now());
+      run.nextObservationWrite = 0;
+      f.supervisor.message(task,run,{method:'item/completed',params:{...identity,
+        item:{id:'second',type:'commandExecution',status:'completed',command:'second',exitCode:0}}});
+      assert.ok(run.nextObservationWrite > Date.now());
+    } finally { f.store.db.exec('DROP TRIGGER fail_observations'); }
+    await f.control(id,'steer',{note:'finish'}).catch(()=>{});
+    await until(() => f.inspect(id).status === 'review','lost turn after progress checkpoint failure');
+    assert.equal(f.inspect(id).turns,1);
+    assert.equal(f.inspect(id).commands.filter(command=>command.id==='second').length,1);
+  } finally { await f.supervisor.stop(); }
+});
+
+for (const [name,fields,match] of [
+  ['native input',{goal:'NATIVE'},/等待处理/],
+  ['command timeout',{goal:'HOLD COMMAND_STALL',commandTimeoutMs:120},/卡死/],
+]) {
+  test('a refused stopping checkpoint still interrupts ' + name, async t => {
+    const f=fixture(t,Supervisor);
+    environment(t,{CODEX_RELAY_CODEX:fileURLToPath(new URL('./fake_codex.py',import.meta.url)),RELAY_FIXTURE:f.dir});
+    f.store.db.exec(`CREATE TRIGGER fail_stop BEFORE UPDATE ON tasks WHEN json_extract(NEW.body,'$.status')='stopping'
+      BEGIN SELECT RAISE(ABORT,'refuse autonomous stop'); END`);
+    try {
+      const {id}=await f.dispatch(name,{...fields,mode:'read'});
+      await until(()=>f.inspect(id).status==='blocked','run did not stop after the storage error',10000);
+      const view=f.inspect(id);
+      assert.match(view.result.summary,match);
+      assert.equal(view.turns,1);
+      const history=JSON.parse(readFileSync(join(f.dir,view.threadId+'.history'),'utf8'));
+      assert.equal(history[0].status,'interrupted');
+    } finally { await f.supervisor.stop(); }
+  });
+}
+
+test('a failed discussion reply transaction retries the reply and its notice together', async t => {
+  const f=fixture(t,Supervisor);
+  environment(t,{CODEX_RELAY_CODEX:fileURLToPath(new URL('./fake_codex.py',import.meta.url)),RELAY_FIXTURE:f.dir});
+  f.store.db.exec(`CREATE TRIGGER fail_reply BEFORE INSERT ON discussion_messages WHEN NEW.speaker='Astra Max'
+    BEGIN SELECT RAISE(ABORT,'refuse discussion reply'); END`);
+  try {
+    const {id}=await f.dispatch('reply-checkpoint',{question:'QUICK discussion'},true);
+    await until(()=>f.supervisor.runs.get(id)?.retryingSettlement,'reply was not retried');
+    const count=table=>f.store.db.prepare('SELECT count(*) n FROM '+table+' WHERE task_id=?').get(id).n;
+    assert.equal(count('notices'),0); assert.equal(count('discussion_messages'),1);
+    f.store.db.exec('DROP TRIGGER fail_reply');
+    await until(()=>f.inspect(id).status==='review','reply did not settle');
+    assert.equal(count('notices'),1); assert.equal(count('discussion_messages'),2);
+    assert.equal(f.inspect(id).turns,1);
+  } finally { await f.supervisor.stop(); }
+});
+
+
+test('shutdown drains all real runners when the final SQLite checkpoints stay unavailable', async t => {
+  const f=fixture(t,Supervisor);
+  environment(t,{CODEX_RELAY_CODEX:fileURLToPath(new URL('./fake_codex.py',import.meta.url)),RELAY_FIXTURE:f.dir});
+  const ids=[];
+  try {
+    for (const key of ['shutdown-a','shutdown-b']) ids.push((await f.dispatch(key,{goal:'HOLD',mode:'read'})).id);
+    await until(()=>ids.every(id=>f.inspect(id).status==='running' && f.inspect(id).turnId),'both runners must start');
+    f.store.db.exec(`CREATE TRIGGER fail_shutdown BEFORE UPDATE ON tasks
+      WHEN json_extract(NEW.body,'$.status') IN ('stopping','queued') BEGIN SELECT RAISE(ABORT,'refuse final shutdown'); END`);
+    await assert.rejects(f.supervisor.stop(),/refuse final shutdown/);
+    assert.equal(f.supervisor.runs.size,0);
+    for (const id of ids) {
+      const history=JSON.parse(readFileSync(join(f.dir,f.inspect(id).threadId+'.history'),'utf8'));
+      assert.deepEqual(history.map(turn=>turn.status),['interrupted']);
+    }
+  } finally { await f.supervisor.stop(); }
+});

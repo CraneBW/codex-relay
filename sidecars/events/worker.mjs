@@ -132,12 +132,17 @@ async function quit() {
   notices.close(); supervisor.closing = true;
   if (server.listening) server.close();
   for (const socket of sockets) socket.destroy();
-  await supervisor.stop();
+  let exitCode = 0;
+  try { await supervisor.stop(); }
+  catch (error) {
+    exitCode = 1;
+    console.error('[codex-relay] 已停止执行，部分任务将从最后一次持久化记录恢复', error.message);
+  }
   try { unlinkSync(socketPath); } catch {}
   store.close();
   dataLock.close();
   lock.close();
-  process.exit(0);
+  process.exit(exitCode);
 }
 process.on('SIGTERM', () => void quit());
 process.on('SIGINT', () => void quit());
