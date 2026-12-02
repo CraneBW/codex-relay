@@ -120,7 +120,7 @@ npm run backup -- --data /path/to/relay-data --out /path/to/new-backup
 npm run restore -- --from /path/to/new-backup --to /path/to/new-data --dry-run
 ```
 
-去掉 `--dry-run` 后会写出验证过的数据库和留存的工作树。恢复前先核对备份中的活动任务、未合入改动、执行主机及线程清单。Codex 历史由原执行机管理，可用 `--check-history local` 或 `--check-history <SSH别名>` 核对引用。停止原后台后，再将恢复的数据目录用于派单。
+去掉 `--dry-run` 后会写出验证过的数据库和留存的工作树。保留期内的验收归档也会恢复，包括暂存区和归档后写入的文件。恢复出的 Git 副本使用独立仓库。原目标分支、审核对象和中断操作的凭据可供核对，待合入内容要人工合入原仓库，再用 `mergeStrategy: "skip"` 验收。恢复前先核对备份中的活动任务、未合入改动、执行主机及线程清单。Codex 历史由原执行机管理，可用 `--check-history local` 或 `--check-history <SSH别名>` 核对引用。停止原后台后，再将恢复的数据目录用于派单。
 
 ## 从源码构建
 

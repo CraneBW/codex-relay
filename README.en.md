@@ -103,7 +103,7 @@ npm run backup -- --data /path/to/relay-data --out /path/to/new-backup
 npm run restore -- --from /path/to/new-backup --to /path/to/new-data --dry-run
 ```
 
-Omit `--dry-run` to publish the verified database and retained worktrees to the new directory. Check the inventory of active tasks, unmerged files and thread references. Codex retains its history on each execution machine. Use `--check-history local` or `--check-history <ssh-alias>` to verify those references. Stop the original sidecar before dispatching from the restored directory.
+Omit `--dry-run` to publish the verified database and retained worktrees to the new directory. This also restores retained acceptance archives, their index entries and files written after acceptance. Restored worktrees use private repositories. Inspect the saved target branch, reviewed objects and interrupted operation before manually applying a pending result to the original repository and accepting it with `mergeStrategy: "skip"`. Check the inventory of active tasks, unmerged files and thread references. Codex retains its history on each execution machine. Use `--check-history local` or `--check-history <ssh-alias>` to verify those references. Stop the original sidecar before dispatching from the restored directory.
 
 ## Building from source
 
