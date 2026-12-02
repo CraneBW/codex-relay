@@ -142,7 +142,8 @@ function commandEntry(task, context, command = task.command, latest = true) {
 }
 
 function eventTone(event) {
-  if (event.kind === 'accepted' || event.kind === 'review') return 'ok';
+  if (event.kind === 'accepted') return 'ok';
+  if (event.kind === 'review') return 'review';
   if (['blocked', 'retry', 'delivery'].includes(event.kind)) return 'failure';
   if (event.kind === 'command') {
     const match = /^结束\s+(-?\d+|failed|declined|interrupted)\b/.exec(event.text || '');
@@ -278,16 +279,18 @@ function activeStep(task) {
 }
 
 function deliveryResult(task) {
-  if (!task.result && !hasText(task.current)) return [];
-  return [['delivery-result', [task.result, task.current], ([result, current]) => {
-    const root = section('交付结论', 'delivery-result');
-    if (hasText(result?.summary)) {
-      root.append(prose(result.summary));
-      if (!sameText(current, result.summary)) field(root, '验收备注', current);
-    } else if (hasText(current)) root.append(prose(current));
-    field(root, '验证结果', result?.evidence);
+  const { status, result, current, events } = task;
+  const acceptance = status === 'done' ? events?.findLast(event => event.kind === 'accepted') : null;
+  if (!result && !hasText(current) && !acceptance) return [];
+  return [['delivery-result', { status, result, current, acceptance }, data => {
+    const { status, result, current, acceptance } = data;
+    const root = section(status === 'review' ? 'Codex 已交付 · 等待验收' : 'Codex 交付', 'delivery-result');
+    if (hasText(result?.summary)) root.append(prose(result.summary));
+    else if (hasText(current) && !acceptance) root.append(prose(current));
+    field(root, 'Codex 报告的验证结果', result?.evidence);
     field(root, '下一步', result?.next);
-    if (hasText(result?.disagreement)) field(root, '分歧与限制', result.disagreement);
+    field(root, '分歧与限制', result?.disagreement);
+    if (acceptance) field(root, '反重力验收记录', acceptance.text);
     return root;
   }]];
 }

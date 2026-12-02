@@ -325,7 +325,9 @@ export class Store {
       this.db.exec('BEGIN IMMEDIATE');
       inTransaction = true;
       const timestamp = now();
-      const updateNotice = this.db.prepare('UPDATE notices SET origin=?, attempts=0, retry_at=0 WHERE task_id=? AND delivered=0');
+      const updateNotice = this.db.prepare(
+        'UPDATE notices SET origin=?, delivered=0, attempts=0, retry_at=0 WHERE task_id=? AND id=? AND status=?'
+      );
       const upsert = this.#upsertTask ??= this.db.prepare(
         'INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET origin=excluded.origin, request_key=excluded.request_key, body=excluded.body'
       );
@@ -335,8 +337,9 @@ export class Store {
           origin: task.origin, originalOrigin: task.originalOrigin, adoptedAt: task.adoptedAt,
           requestKey: task.requestKey, originalRequestKey: task.originalRequestKey,
           delegateOrigin: task.delegateOrigin, awaitingDelegate: task.awaitingDelegate,
-          reviewedRunKey: task.reviewedRunKey, delivery: task.delivery, updated: task.updated,
-          events: task.events,
+          reviewedRunKey: task.reviewedRunKey, reviewedNoticeId: task.reviewedNoticeId,
+          delivery: task.delivery, deliveryError: task.deliveryError,
+          updated: task.updated, events: task.events,
         }]);
         const fromOrigin = task.origin;
         task.originalOrigin ??= fromOrigin;
@@ -355,11 +358,13 @@ export class Store {
           task.awaitingDelegate = false;
         }
         if (task.kind === 'discussion' && task.status === 'review') delete task.reviewedRunKey;
+        delete task.reviewedNoticeId;
         task.events = [...task.events];
         this.log(task, 'adopted', details || `已由对话 ${newOrigin} 从原对话 ${fromOrigin} 接管`);
-        if (updateNotice.run(newOrigin, task.id).changes > 0) {
+        if (task.noticeId && updateNotice.run(newOrigin, task.id, task.noticeId, task.status).changes > 0) {
           pendingNotices = true;
-          if (task.delivery === 'retry') task.delivery = 'pending';
+          task.delivery = 'pending';
+          task.deliveryError = '';
         }
         if (this.#coldDiffs.has(task.id)) deleteDiff.run(task.id);
         upsert.run(task.id, task.origin, task.requestKey, JSON.stringify(task));
@@ -470,8 +475,11 @@ export class Store {
   pendingUpstreams(task) {
     return (task.dependsOn || []).flatMap(id => {
       const upstream = this.tasks.get(id);
-      if (!upstream || upstream.origin !== task.origin) return [{ id, label: id, status: 'missing' }];
-      return upstream.status === 'done' ? [] : [reference(upstream)];
+      // Previously admitted dependencies remain valid when either endpoint is explicitly adopted.
+      if (!upstream || (upstream.origin !== task.origin && !upstream.originalOrigin && !task.originalOrigin))
+        return [{ id, label: id, status: 'missing' }];
+      if (upstream.status === 'done') return [];
+      return [upstream.origin === task.origin ? reference(upstream) : { id, label: id, status: upstream.status }];
     });
   }
 
@@ -514,6 +522,7 @@ export class Store {
     const { id, title, cwd, mode, model, effort, status, current, updated, delivery, created } = task;
     return { id, title, cwd, mode, model, effort, difficulty:task.difficulty || null,
       host: task.host ?? null, executionCwd: task.executionCwd || cwd, sessionName: task.sessionName ?? null,
+      ...(task.notifyGroup ? { notifyGroup: task.notifyGroup } : {}),
       ...(task.template ? { template: task.template } : {}),
       ...sessionPermission({ mode }, task),
       kind: task.kind || 'execution', status, current: clip(current, 400), updated, created, delivery,

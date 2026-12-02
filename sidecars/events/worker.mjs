@@ -47,7 +47,7 @@ const server = net.createServer(socket => {
     for (const controller of active.values()) controller?.abort();
   });
   async function respond({ id, method: wireMethod, args = {} }, legacy) {
-    const method = typeof wireMethod === 'string' && wireMethod.startsWith('v2/') ? wireMethod.slice(3) : wireMethod;
+    const method = typeof wireMethod === 'string' ? wireMethod.replace(/^v[23]\//, '') : wireMethod;
     const controller = method === 'board' && args?.revision ? new AbortController() : null;
     active.set(id, controller);
     let response;

@@ -321,7 +321,7 @@ button.group-badge:hover { color: var(--accent); background: var(--selection) }
   border: 1px solid color-mix(in srgb, var(--line) 80%, var(--panel-tone));
   background: color-mix(in srgb, var(--bg-canvas), var(--panel-tone) var(--panel-tint));
 }
-.delivery-result { --panel-tone: var(--active); --panel-tint: 12% }
+.delivery-result { --panel-tone: var(--review); --panel-tint: 12% }
 .task-overview { --panel-tone: var(--accent); --panel-tint: 8% }
 .review-diff { --panel-tone: var(--token-input); --panel-tint: 7% }
 .current-step { --panel-tone: var(--review); --panel-tint: 10% }
@@ -401,6 +401,7 @@ button.group-badge:hover { color: var(--accent); background: var(--selection) }
 .event-meta { display: flex; align-items: center; gap: 6px; color: var(--muted) }
 .event-dot { border-radius: 50%; width: 5px; height: 5px; background: currentColor }
 .event-row.ok .event-dot { color: var(--active) }
+.event-row.review .event-dot { color: var(--review) }
 .event-row.failure .event-meta { color: var(--failure) }
 .event-kind { font-size: 11.5px; font-weight: 650 }
 .event-body { display: flex; justify-content: space-between; gap: 3px 7px; align-items: start; padding-inline-start: 11px }

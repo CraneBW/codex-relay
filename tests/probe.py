@@ -65,18 +65,36 @@ class MCP:
         if res.get("isError"): raise RuntimeError(res["content"][0]["text"])
         return res.get("structuredContent")
 
-    def scoped(self, name, args, origin=ORIGIN):
+    def scoped(self, name, args, origin=ORIGIN, *, user_input=None, approve=False):
         event={"conversationId":origin,"workspacePaths":[str(PROJECT)],"toolCall":{"name":name,"args":args},"stepIdx":3}
+        if user_input is not None:
+            event["lastUserInput"] = user_input
         hook=json.loads(subprocess.check_output(["node","scripts/context.mjs"],cwd=ROOT,env=ENV,input=json.dumps(event),text=True))
-        assert hook["decision"]=="allow"
+        if hook["decision"] != "allow" and not (approve and hook["decision"] == "force_ask"):
+            raise RuntimeError(hook.get("reason", "宿主拒绝或尚未确认工具调用"))
         return self.call(name,{**args,**hook["overwrite"]})
 
     def dispatch(self,key,goal,mode="write"):
         return self.scoped("relay_dispatch",{"requestKey":key,"title":key,"goal":goal,"difficulty":"simple","mode":mode})
 
     def inspect(self, task): return self.scoped("relay_inspect",{"id": task})
-    def review(self, task): return self.scoped("relay_inspect",{"id": task,"review":True})
+    def review(self, task, origin=ORIGIN, *, expected_notice=None):
+        args = {"id": task, "review": True}
+        if expected_notice is not None:
+            args["expectedNotice"] = expected_notice
+        return self.scoped("relay_inspect", args, origin)
+
+    def accept(self, task, note="", origin=ORIGIN, **extra):
+        view = self.scoped("relay_inspect", {"id": task}, origin)
+        if view["status"] == "review" and view["kind"] == "execution":
+            event = extra.setdefault("expectedNotice", view["noticeId"])
+            self.review(task, origin, expected_notice=event)
+            note = note or "已核对本轮测试交付与证据"
+        return self.scoped("relay_control", {"id": task, "action": "accept", "note": note, **extra}, origin)
+
     def control(self, task, action, note="", **extra):
+        if action == "accept":
+            return self.accept(task, note, **extra)
         return self.scoped("relay_control",{"id":task,"action":action,"note":note,**extra})
 
     def close(self):

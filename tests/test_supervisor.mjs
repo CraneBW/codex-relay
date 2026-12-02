@@ -19,7 +19,7 @@ process.env.CODEX_RELAY_SOCKET_DIR = join(base, 'socket');
 mkdirSync(process.env.CODEX_RELAY_SOCKET_DIR, { mode: 0o700 });
 writeFileSync(join(process.env.CODEX_RELAY_SOCKET_DIR, 'context.key'), 'k'.repeat(32), { mode: 0o600 });
 process.on('exit', () => rmSync(base, { recursive: true, force: true }));
-const { sign } = await import('../src/context.mjs');
+const { sign, signAdoption } = await import('../src/context.mjs');
 const { Store } = await import('../src/store.mjs');
 const { Supervisor } = await import('../src/supervisor.mjs');
 
@@ -54,7 +54,15 @@ function fixture(t, { maxConcurrent = 4 } = {}) {
   let keys = 0;
   const dispatch = (fields = {}, caller = origin) => supervisor.dispatch({ ...context(caller), title: 'T', goal: 'G',
     requestKey: 'k' + ++keys, cwd: workspace, ...fields });
-  const control = (id, action, fields = {}, caller = origin) => supervisor.control({ ...context(caller), id, action, ...fields });
+  const control = (id, action, fields = {}, caller = origin) => {
+    const task = store.tasks.get(id);
+    if (action === 'accept' && task?.status === 'review' && task.kind === 'execution' &&
+        caller === task.origin && fields.note?.trim() && fields.expectedNotice === undefined) {
+      fields = { ...fields, expectedNotice: task.noticeId };
+      supervisor.inspect({ ...context(caller), id, review: true, expectedNotice: fields.expectedNotice });
+    }
+    return supervisor.control({ ...context(caller), id, action, ...fields });
+  };
   const status = id => store.tasks.get(id).status;
   return { store, supervisor, workspace, context, dispatch, control, status };
 }
@@ -214,6 +222,31 @@ test('a second worker using another socket directory cannot recover or terminate
   assert.equal(row(), before);
   assert.equal(processGroup.exitCode, null);
   process.kill(pid, 0);
+});
+
+test('coding acceptance records a committed review only for the current task and event', async t => {
+  const f = fixture(t);
+  const task = await f.dispatch({ mode: 'read' });
+  f.supervisor.finish(task.id);
+  const expectedNotice = f.store.tasks.get(task.id).noticeId;
+  const accept = { ...f.context(), id: task.id, action: 'accept', expectedNotice, note: 'checked result file' };
+  await assert.rejects(f.supervisor.control(accept), /核对这笔任务的当前结果/);
+
+  f.store.db.exec(`CREATE TRIGGER fail_review BEFORE UPDATE ON tasks
+    BEGIN SELECT RAISE(ABORT, 'review write failed'); END`);
+  const review = { ...f.context(), id: task.id, review: true, expectedNotice };
+  assert.throws(() => f.supervisor.inspect(review), /review write failed/);
+  await assert.rejects(f.supervisor.control(accept), /核对这笔任务的当前结果/);
+  f.store.db.exec('DROP TRIGGER fail_review');
+  assert.equal(f.supervisor.inspect(review).status, 'review');
+
+  f.store.db.exec(`CREATE TRIGGER fail_accept BEFORE UPDATE ON tasks
+    BEGIN SELECT RAISE(ABORT, 'accept write failed'); END`);
+  await assert.rejects(f.supervisor.control(accept), /accept write failed/);
+  assert.equal(f.status(task.id), 'review');
+  assert.ok(f.store.tasks.get(task.id).events.every(event => event.kind !== 'accepted'));
+  f.store.db.exec('DROP TRIGGER fail_accept');
+  assert.equal((await f.supervisor.control(accept)).status, 'done');
 });
 
 test('dispatch validates host context, workspace and required fields', async t => {
@@ -497,23 +530,22 @@ test('Linux runtime socket path ignores XDG_RUNTIME_DIR differences between SSH 
   assert.equal(readSocketDir(''), readSocketDir('/run/user/999999'));
 });
 
-test('adopt discovers workspace sessions and transfers tasks, upstream closures and discussions', async t => {
+test('adoption transfers only the explicitly authorized task and keeps dependency ownership', async t => {
   const f = fixture(t);
   const foreignWs = join(base, 'foreign-ws-' + Math.random());
   mkdirSync(foreignWs, { recursive: true });
   const outsider = '11111111-2222-4333-8444-555555555555';
   const targetCaller = '22222222-2222-4333-8444-555555555555';
+  const target = f.context(targetCaller);
+  const approved = id => ({ ...target, id, adoptionProof: signAdoption(target.origin, target.roots, id) });
 
-  const doneUpstream = await f.dispatch({ mode: 'read', requestKey: 'up' });
-  f.supervisor.finish(doneUpstream.id);
-  await f.control(doneUpstream.id, 'accept', { note: 'up done' });
+  const upstream = await f.dispatch({ mode: 'read', requestKey: 'up' });
+  const child = await f.dispatch({ mode: 'read', requestKey: 'child', dependsOn: [upstream.id] });
+  assert.equal(f.status(child.id), 'queued');
 
-  const childBlocked = await f.dispatch({ mode: 'read', requestKey: 'child', dependsOn: [doneUpstream.id] });
-  f.supervisor.finish(childBlocked.id, 'blocked');
-
-  const doneUnrelated = await f.dispatch({ mode: 'read', requestKey: 'done-extra' });
-  f.supervisor.finish(doneUnrelated.id);
-  await f.control(doneUnrelated.id, 'accept', { note: 'unrelated done' });
+  const unrelated = await f.dispatch({ mode: 'read', requestKey: 'extra' });
+  f.supervisor.finish(unrelated.id);
+  await f.control(unrelated.id, 'accept', { note: 'unrelated done' });
 
   const discQueued = await f.supervisor.dispatch({
     ...f.context(), title: 'D', requestKey: 'disc-delegated',
@@ -526,37 +558,65 @@ test('adopt discovers workspace sessions and transfers tasks, upstream closures 
     goal: 'G', cwd: foreignWs, mode: 'read',
   });
 
-  // Discovery mode returns only workspace-matching sessions.
-  const listed = f.supervisor.adopt(f.context(targetCaller));
-  assert.equal(listed.sessions.length, 1);
-  assert.equal(listed.sessions[0].origin, origin);
-  assert.equal(listed.sessions[0].total, 4);
-  assert.equal(listed.sessions[0].counts.blocked, 1);
-  assert.equal(listed.sessions[0].counts.queued, 1);
-  assert.equal(listed.sessions[0].counts.done, 2);
+  const listed = f.supervisor.adopt(target);
+  assert.deepEqual(listed.sessions.map(s => [s.origin, s.total]), [[origin, 4]]);
+  assert.equal(listed.sessions[0].counts.queued, 2);
+  assert.equal(listed.sessions[0].counts.done, 1);
+  assert.throws(() => f.supervisor.adopt({ ...target, fromOrigin: origin }), /单笔任务 ID/);
+  assert.throws(() => f.supervisor.adopt({ ...approved(child.id), scope: 'all' }), /单笔任务 ID/);
+  assert.throws(() => f.supervisor.adopt({ ...target, id: child.id, adoptionProof: target.hostProof }), /用户明确授权/);
+  assert.throws(() => f.supervisor.adopt({ ...approved(child.id), id: upstream.id }), /用户明确授权/);
+  assert.throws(() => f.supervisor.adopt({ ...approved(child.id), ...f.context(outsider) }), /用户明确授权/);
+  assert.throws(() => f.supervisor.adopt(approved(outsideTask.id)), /挂载的工作区/);
+  assert.throws(() => f.supervisor.adopt({ ...approved(child.id), fromOrigin: outsider }), /不属于该原对话/);
 
-  // Rejects adopting out-of-workspace tasks.
-  assert.throws(() => f.supervisor.adopt({ ...f.context(targetCaller), id: outsideTask.id }), /挂载的工作区/);
+  const result = f.supervisor.adopt({ ...approved(child.id), fromOrigin: origin });
+  assert.equal(result.adoptedCount, 1);
+  assert.deepEqual(result.tasks.map(x => x.id), [child.id]);
+  assert.equal(f.store.tasks.get(child.id).origin, targetCaller);
+  assert.equal(f.store.tasks.get(upstream.id).origin, origin);
+  assert.equal(f.store.tasks.get(unrelated.id).origin, origin);
+  assert.equal(f.store.tasks.get(discQueued.id).origin, origin);
+  assert.equal(f.store.tasks.get(discQueued.id).awaitingDelegate, true);
+  assert.throws(() => f.supervisor.inspect({ ...f.context(), id: child.id }), /没有这项派单/);
+  assert.throws(() => f.supervisor.inspect({ ...target, id: upstream.id }), /没有这项派单/);
+  await assert.rejects(f.dispatch({ mode: 'read', dependsOn: [upstream.id] }, targetCaller), /当前对话内已存在/);
+  assert.equal(f.supervisor.inspect({ ...target, id: child.id }).waitInfo.blockers[0].id, upstream.id);
 
-  // Adopting a single task by id includes its upstream dependency closure only.
-  const partial = f.supervisor.adopt({ ...f.context(targetCaller), id: childBlocked.id });
-  assert.equal(partial.adoptedCount, 2);
-  assert.deepEqual(partial.tasks.map(x => x.id).sort(), [doneUpstream.id, childBlocked.id].sort());
-  assert.equal(f.store.tasks.get(doneUpstream.id).origin, targetCaller);
-  assert.equal(f.store.tasks.get(childBlocked.id).origin, targetCaller);
-  assert.equal(f.store.tasks.get(doneUnrelated.id).origin, origin);
+  f.supervisor.finish(upstream.id);
+  assert.equal(f.status(child.id), 'queued');
+  await f.control(upstream.id, 'accept', { note: 'up done' });
+  assert.equal(f.status(child.id), 'starting');
+  assert.deepEqual(f.supervisor.adopt(approved(child.id)).tasks, []);
 
-  // Remaining queued delegated discussion can be adopted by fromOrigin with scope='pending' and starts immediately.
-  const rest = f.supervisor.adopt({ ...f.context(targetCaller), fromOrigin: origin, scope: 'pending' });
-  assert.equal(rest.adoptedCount, 1);
-  assert.equal(rest.tasks[0].id, discQueued.id);
-  assert.equal(f.store.tasks.get(discQueued.id).origin, targetCaller);
+  const pending = f.supervisor.adopt(approved(discQueued.id));
+  assert.deepEqual(pending.tasks.map(task => task.id), [discQueued.id]);
   assert.equal(f.store.tasks.get(discQueued.id).awaitingDelegate, false);
   assert.ok(f.supervisor.started.includes(discQueued.id));
-  assert.equal(f.store.tasks.get(doneUnrelated.id).origin, origin);
+});
 
-  // Old conversation loses ownership; new conversation owns inspection and control.
-  await assert.rejects(f.control(childBlocked.id, 'resume', { note: 'retry' }, origin), /没有这项派单/);
-  await f.control(childBlocked.id, 'resume', { note: 'adopted retry' }, targetCaller);
-  assert.equal(f.status(childBlocked.id), 'starting');
+test('adoption hook signs one task and asks the host when the directive is ambiguous', t => {
+  const f = fixture(t);
+  const id = '11111111-2222-4333-8444-555555555555';
+  const hook = fileURLToPath(new URL('../scripts/context.mjs', import.meta.url));
+  const runHook = (args, lastUserInput, name = 'mcp_codex_relay_relay_adopt') => JSON.parse(execFileSync(
+    process.execPath, [hook], {
+      input: JSON.stringify({ conversationId: origin, workspacePaths: [f.workspace],
+        toolCall: { name, args }, lastUserInput }),
+      encoding: 'utf8',
+    },
+  ));
+  const explicit = runHook({ id }, '请接管任务 ' + id);
+  assert.equal(explicit.decision, 'allow');
+  assert.equal(explicit.overwrite.adoptionProof, signAdoption(origin, [f.workspace], id));
+  assert.equal(runHook({ id }, 'adopt task ' + id).decision, 'allow');
+  for (const phrase of ['请不要接管任务 ' + id, '请回顾这个派单 ' + id,
+    '请接管任务 ' + id + ' 和另一个', '接管同标题的派单', undefined]) {
+    const gated = runHook({ id }, phrase);
+    assert.equal(gated.decision, 'force_ask');
+    assert.ok(gated.reason.includes(id));
+  }
+  assert.equal(runHook({ id: [id] }, '请接管任务 ' + id).decision, 'deny');
+  assert.equal(runHook({}, '').overwrite.adoptionProof, undefined);
+  assert.equal(runHook({ id }, '请接管任务 ' + id, 'relay_inspect').overwrite.adoptionProof, undefined);
 });

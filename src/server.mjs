@@ -29,6 +29,10 @@ const execution = {
   cwd: z.string().max(4096).optional().describe('执行机上的绝对工作目录。SSH 派单必须提供，本机可从当前项目推断。'),
 };
 const taskId = z.string().uuid();
+const notifyGroup = z.string().trim().min(1).max(140).nullable().optional();
+const notification = {
+  notifyGroup: notifyGroup.describe('需要集中回传的任务填相同组名，合并届时已就绪的结果。省略或传 null 时按单独立回传和验收。'),
+};
 const discussionWindow = {
   discussionLimit: z.number().int().min(1).max(100).optional()
     .describe('任务详情的发言条数，默认 8，最多 100；每页按发言先后顺序返回。'),
@@ -70,7 +74,7 @@ register('relay_dispatch', '将实现、修复或测试交给 Codex。常见任�
   worktree: z.boolean().optional().describe('用于本机 write 任务。以 Git 当前 HEAD 建立独立副本，验收时合入原仓库。'),
   difficulty: z.enum(difficulties).optional().describe(codingRoutes),
   model: z.enum(codingModels).optional().describe('独立指定编码模型。高难度或复杂任务可显式指定 gpt-6.2-astra（Astra Max）。省略时使用难度对应的默认模型。'),
-  effort: z.enum(efforts).optional().describe('独立指定思考等级。省略时使用难度对应的默认等级。' + effortLimit), ...sessionPermissions, ...timeouts, ...graph, ...context,
+  effort: z.enum(efforts).optional().describe('独立指定思考等级。省略时使用难度对应的默认等级。' + effortLimit), ...sessionPermissions, ...timeouts, ...graph, ...notification, ...context,
 }, 'dispatch');
 register('relay_templates', '列出可用于 relay_dispatch 的内置和自定义任务模板，包含 ID、默认派单参数和可复制的派单短句。', {}, 'templates');
 register('relay_discuss', '邀请 Astra Max 讨论实验、结果或方案。在只读工作目录中核对材料，返回结论、证据与分歧，唤醒当前控制讨论的对话。', {
@@ -80,14 +84,14 @@ register('relay_discuss', '邀请 Astra Max 讨论实验、结果或方案。在
   delegate:z.enum(['subagent']).optional().describe('待直系子代理 claim 后启动首轮。与 delegateOrigin 互斥。'),
   delegateOrigin:taskId.optional().describe('直接绑定已知的直系子代理对话 ID，通过谱系校验后启动。与 delegate 互斥。'),
   worktree:z.boolean().optional().describe('讨论为只读。传 true 会拒绝。'),
-  ...execution, ...graph, ...context,
+  ...execution, ...graph, ...notification, ...context,
 }, 'discuss');
 register('relay_inspect', '读取本对话派发或当前委托给本对话的任务。省略 id 查看列表，指定 id 查看结果、证据与活动。按事件或用户请求查询。', {
   id:taskId.optional(), offset:z.number().int().nonnegative().optional(),
-  review:z.boolean().optional().describe('发起派单的主对话在讨论完成并交回后使用 true 开始本轮审核。'),
+  review:z.boolean().optional().describe('由当前负责的主对话开始核对。编码任务使用 true 和当前事件 expectedNotice 开始逐项验收，Astra 讨论交回后使用 true 开始审核。'),
   expectedNotice:taskId.optional().describe('从通知进入时可填写当前事件 ID。'), ...discussionWindow, ...context,
 }, 'inspect');
-register('relay_control', 'steer 追加指令，takeover 等 Codex 停止后交出工作区，resume 在原主机的原会话续跑（含已验收任务），ask_user 标记等待用户，accept 验收并放行下游，cancel 取消。讨论任务的直系子代理可 claim、resume、handover。交接填写结论、证据与剩余分歧。主对话审核开始后用 accept 写定论，或用 resume 提交具体追问。讨论的 accept 或 cancel 由主对话负责。编码续跑可独立覆盖 model 和 effort。给出 difficulty 时，省略的参数按新难度取默认值，否则沿用上一轮对应值。权限参数仅用于 resume。给出 permission 时，省略的权限项按预设取值，否则逐项沿用上轮。' + permissionPresets + ' 讨论续跑固定 Astra/max、read-only、on-request。', {
+register('relay_control', 'steer 追加指令，takeover 等 Codex 停止后交出工作区，resume 在原主机的原会话续跑（含已验收任务），ask_user 标记等待用户，accept 在实际核对后验收并放行下游。编码任务先逐项调用 relay_inspect 的 review，再带同一 expectedNotice 和核对依据，cancel 取消。讨论任务的直系子代理可 claim、resume、handover。交接填写结论、证据与剩余分歧。主对话审核开始后用 accept 写定论，或用 resume 提交具体追问。讨论的 accept 或 cancel 由主对话负责。编码续跑可独立覆盖 model 和 effort。给出 difficulty 时，省略的参数按新难度取默认值，否则沿用上一轮对应值。权限参数仅用于 resume。给出 permission 时，省略的权限项按预设取值，否则逐项沿用上轮。' + permissionPresets + ' 讨论续跑固定 Astra/max、read-only、on-request。', {
   id: taskId, action: z.enum(['steer','takeover','resume','ask_user','accept','cancel','claim','handover']),
   cascade: z.boolean().optional().describe('用于 cancel。为 true 时一并取消同一对话内仍在排队的直接和间接下游。默认 false。'),
   mergeStrategy: z.enum(['merge','skip']).optional().describe('仅用于 Worktree 任务的 accept。默认 merge，冲突时保持 review 并交由反重力处理。skip 只验收，保留副本至保留期清理。'),
@@ -96,13 +100,14 @@ register('relay_control', 'steer 追加指令，takeover 等 Codex 停止后交�
   difficulty: z.enum(difficulties).optional().describe('用于编码续跑。省略时保留上一轮难度。' + codingRoutes),
   model: z.enum(codingModels).optional().describe('resume 独立指定下一轮模型。编码任务可指定 gpt-6.2-astra（Astra Max）。省略时按新难度取默认模型，未改难度时沿用上一轮。讨论任务固定使用 gpt-6.2-astra。'),
   effort: z.enum(efforts).optional().describe('resume 独立指定下一轮思考等级。编码任务省略时按新难度取默认等级，未改难度时沿用上一轮。' + effortLimit + ' Astra 讨论固定 max。'),
+  notifyGroup: notifyGroup.describe('仅用于 resume。省略时沿用原回传组，传 null 时本轮独立回传。'),
   ...sessionPermissions, ...timeouts,
 }, 'control');
-register('relay_adopt', '发现或接管原反重力对话派出的 Codex/Astra 任务（例如原对话 compact 报错、中断或重开新对话交接）。不传 fromOrigin 和 id 时只读列出当前工作区可接管的原对话与待处理任务；传入 fromOrigin 或 id 时移交对应任务、前置依赖及未投递通知。', {
-  fromOrigin: taskId.optional().describe('要接管的原对话 UUID。省略且不传 id 时仅只读列出候选会话。'),
-  id: taskId.optional().describe('接管指定任务 UUID 及其同对话内的前置上游依赖。'),
-  scope: z.enum(['all', 'pending']).optional().describe('按 fromOrigin 接管时的范围：all 移交当前工作区内全部任务（默认），pending 仅移交未结束任务及所需前置上游。'),
-  includeRemote: z.boolean().optional().describe('是否包含远端 SSH 任务。默认对纯 SSH 会话或同时含本地任务的源对话包含，传 false 排除。'),
+register('relay_adopt', '默认由原对话接收并处理派单。只有用户在当前新对话中明确指定某笔任务时才能接管。用无参数调用只读查找目标，再提交单个任务 ID。接管仅移交指定任务及其待处理通知。', {
+  id: taskId.optional().describe('用户明确指定要接管的单笔任务 UUID。省略时只读列出候选会话。'),
+  fromOrigin: taskId.optional().describe('与 id 一起提供时，核对任务当前所属对话。'),
+  includeRemote: z.boolean().optional().describe('只读查找时筛选远端 SSH 任务。传 false 时也拒绝接管指定的远端任务。'),
+  adoptionProof: z.string().optional().describe('由宿主钩子填写，调用方省略。'),
   ...context,
 }, 'adopt');
 

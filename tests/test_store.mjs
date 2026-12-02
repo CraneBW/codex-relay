@@ -627,15 +627,21 @@ test('adoptTasks transfers ownership, deduplicates request keys, updates notices
   t.mock.timers.tick(250);
   assert.equal(store.db.prepare('SELECT diff FROM task_diffs WHERE id=?').get(streamed.id).diff, streamed.diff);
 
-  const blocked = task({ requestKey: 'child-key', status: 'blocked', dependsOn: [streamed.id], delivery: 'retry' });
+  const blocked = task({ requestKey: 'child-key', status: 'blocked', dependsOn: [streamed.id] });
   store.persist(blocked, true);
-  store.db.prepare('UPDATE notices SET attempts=2, retry_at=9999999999 WHERE task_id=?').run(blocked.id);
+  blocked.delivery = 'retry';
+  blocked.deliveryError = 'old conversation unavailable';
+  store.persist(blocked, false, null, { delivered: 0, attempts: 2, retryAt: 9999999999 });
 
   const discussion = task({
     requestKey: 'disc-key', kind: 'discussion', status: 'review', runKey: 'r1',
     reviewedRunKey: 'r1', delegateOrigin: 'cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee', awaitingDelegate: true,
   });
   store.persist(discussion, true);
+  const discussionNotice = discussion.noticeId;
+  discussion.delivery = 'failed';
+  discussion.deliveryError = 'old delegate unavailable';
+  store.persist(discussion, false, null, { delivered: 2, attempts: 12, retryAt: 0 });
 
   store.db.exec(`CREATE TRIGGER fail_adopt BEFORE UPDATE ON tasks
     BEGIN SELECT RAISE(ABORT, 'adopt failed'); END`);
@@ -647,6 +653,9 @@ test('adoptTasks transfers ownership, deduplicates request keys, updates notices
   assert.equal(streamed.origin, origin);
   assert.equal(streamed.requestKey, 'shared-key');
   assert.equal(store.db.prepare('SELECT diff FROM task_diffs WHERE id=?').get(streamed.id).diff, streamed.diff);
+  assert.equal(blocked.deliveryError, 'old conversation unavailable');
+  assert.equal(discussion.delivery, 'failed');
+  assert.equal(discussion.deliveryError, 'old delegate unavailable');
 
   const adopted = store.adoptTasks([streamed, blocked, discussion], nextOrigin);
   assert.equal(adopted.length, 3);
@@ -655,6 +664,12 @@ test('adoptTasks transfers ownership, deduplicates request keys, updates notices
   assert.equal(streamed.originalRequestKey, 'shared-key');
   assert.notEqual(streamed.requestKey, 'shared-key');
   assert.equal(blocked.delivery, 'pending');
+  assert.equal(blocked.deliveryError, '');
+  assert.equal(discussion.delivery, 'pending');
+  assert.equal(discussion.deliveryError, '');
+  assert.equal(discussion.noticeId, discussionNotice);
+  assert.deepEqual({ ...store.db.prepare('SELECT origin, delivered, attempts, retry_at FROM notices WHERE id=?').get(discussionNotice) },
+    { origin: nextOrigin, delivered: 0, attempts: 0, retry_at: 0 });
   assert.equal(discussion.delegateOrigin, null);
   assert.equal(discussion.awaitingDelegate, false);
   assert.equal(discussion.reviewedRunKey, undefined);

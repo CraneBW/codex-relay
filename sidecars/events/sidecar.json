@@ -1,6 +1,6 @@
 {
   "display_name": "Codex 任务与唤醒",
-  "description": "派单给本机或 SSH 目标机上的 Codex，将结果发回发起派单的对话。",
+  "description": "派单给本机或 SSH 目标机上的 Codex，将结果回传给负责对话并逐笔核对验收。",
   "command": "/bin/sh",
   "args": ["../../scripts/run-node.sh", "worker.mjs"],
   "restart_policy": "on-failure"

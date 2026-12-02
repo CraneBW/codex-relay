@@ -892,48 +892,163 @@ def check_discussion_history(m):
     print('PASS exact eight messages, recent ten-message window, earlier pages and board expansion')
 
 
-def check_outbox(m):
-    unavailable = str(uuid.uuid4())
-    held = TEMP / f'hold-delivery-{unavailable}'
-    offline = TEMP / f'offline-{unavailable}'
-    held.touch(); offline.touch()
+def delivery_attempts(task):
+    path = TEMP / 'delivery-attempts.jsonl'
+    if not path.exists():
+        return []
+    return [packet for line in path.read_text().splitlines() if task in (packet := json.loads(line))[2]]
 
-    def dispatch(key, origin):
-        return m.scoped('relay_dispatch', dict(requestKey=key, title=key, goal='QUICK', mode='read'), origin)['id']
+
+def check_outbox(m):
+    origin = str(uuid.uuid4())
+    held_origin = TEMP / f'hold-delivery-{origin}'
+    offline = TEMP / f'offline-{origin}'
+    held_origin.touch()
+    held_task = None
+
+    def dispatch(key, recipient):
+        return m.scoped('relay_dispatch', dict(requestKey=key, title=key, goal='QUICK', mode='read'), recipient)['id']
 
     def inspect(task):
-        return m.scoped('relay_inspect', {'id':task}, unavailable)
-
-    def attempts(task):
-        path = TEMP / 'delivery-attempts.jsonl'
-        return [packet for line in path.read_text().splitlines() if task in (packet := json.loads(line))[2]]
+        return m.scoped('relay_inspect', {'id': task}, origin)
 
     try:
-        blocked = dispatch('outbox-held', unavailable)
-        until(lambda: attempts(blocked))
-        same_target = dispatch('outbox-same-target', unavailable)
-        until(lambda: inspect(same_target)['delivery'] == 'pending')
+        first = dispatch('outbox-held', origin)
+        until(lambda: delivery_attempts(first))
+        held_task = TEMP / f'hold-delivery-{first}'
+        held_task.touch()
+        held_origin.unlink()
+        second = dispatch('outbox-same-target', origin)
+        until(lambda: inspect(second)['delivery'] == 'sent')
+        view = inspect(second)
+        assert view['status'] == 'review'
+        assert any(packet[1] == origin and second in packet[2] and view['noticeId'] in packet[2]
+                   for packet in messages())
+        def raw_accept(task, event, note='已逐项核对测试结果'):
+            return m.scoped('relay_control', {'id': task, 'action': 'accept',
+                'expectedNotice': event, 'note': note}, origin)
+
+        first_event = inspect(first)['noticeId']
+        second_event = view['noticeId']
+        rejected(lambda: raw_accept(second, second_event), '核对这笔任务的当前结果')
+        assert inspect(second)['status'] == 'review'
+        rejected(lambda: m.review(second, origin), '当前事件 ID')
+        m.review(second, origin, expected_notice=second_event)
+        rejected(lambda: raw_accept(first, second_event), '这条通知已过期')
+        rejected(lambda: raw_accept(first, first_event), '核对这笔任务的当前结果')
+        rejected(lambda: raw_accept(second, second_event, '    '), '验收需要记录实际核对')
+        assert inspect(first)['status'] == inspect(second)['status'] == 'review'
+        assert raw_accept(second, second_event)['status'] == 'done'
+
         healthy = dispatch('outbox-healthy', ORIGIN)
         notice(healthy, timeout=8)
         until(lambda: m.inspect(healthy)['delivery'] == 'sent')
-        assert len(attempts(blocked)) == 1 and not attempts(same_target)
-        assert inspect(blocked)['delivery'] == 'pending' and inspect(same_target)['delivery'] == 'pending'
-        held.unlink()
-        for task in (blocked, same_target):
-            until(lambda: inspect(task)['delivery'] == 'failed')
-            view = inspect(task)
-            assert view['status'] == 'review' and '目标对话不可达' in view['deliveryError']
-            assert any(e['kind'] == 'delivery' and '已尝试 2 次' in e['text'] for e in view['events'])
-            assert len(attempts(task)) == 2
-            with sqlite3.connect(TEMP / 'state' / 'tasks.sqlite') as db:
-                assert db.execute('SELECT delivered,attempts FROM notices WHERE id=?', (view['noticeId'],)).fetchone() == (2, 2)
-            m.scoped('relay_control', {'id':task, 'action':'accept'}, unavailable)
-            with sqlite3.connect(TEMP / 'state' / 'tasks.sqlite') as db:
-                assert db.execute('SELECT id FROM notices WHERE id=?', (view['noticeId'],)).fetchone() is None
+        assert inspect(first)['delivery'] == 'pending' and len(delivery_attempts(first)) == 1
+        assert not any(first in packet[2] for packet in messages())
+        offline.touch()
+        held_task.unlink()
+
+        until(lambda: inspect(first)['delivery'] == 'failed')
+        view = inspect(first)
+        assert view['status'] == 'review' and '目标对话不可达' in view['deliveryError']
+        assert any(e['kind'] == 'delivery' and '已尝试 2 次' in e['text'] for e in view['events'])
+        assert len(delivery_attempts(first)) == 2
+        with sqlite3.connect(TEMP / 'state' / 'tasks.sqlite') as db:
+            assert db.execute('SELECT delivered,attempts FROM notices WHERE id=?',
+                              (view['noticeId'],)).fetchone() == (2, 2)
+        assert m.accept(first, '通过任务详情人工核对投递失败的结果', origin,
+                        expectedNotice=view['noticeId'])['status'] == 'done'
+        with sqlite3.connect(TEMP / 'state' / 'tasks.sqlite') as db:
+            assert db.execute('SELECT id FROM notices WHERE id=?', (view['noticeId'],)).fetchone() is None
         m.control(healthy, 'accept')
     finally:
-        held.unlink(missing_ok=True); offline.unlink()
-    print('PASS stalled outbox target isolated, same-target serialization, dead letters and cleanup')
+        for marker in (held_origin, held_task, offline):
+            if marker is not None:
+                marker.unlink(missing_ok=True)
+    print('PASS a later direct result is accepted before a stalled same-chat result; each needs its own review, event and note')
+
+
+def check_grouped_outbox(m):
+    recipients = {str(uuid.uuid4()): [] for _ in range(4)}
+    held = [TEMP / f'hold-delivery-{origin}' for origin in recipients]
+    group_name = '联合核对'
+
+    def dispatch(origin, position, group=None, goal='QUICK'):
+        args = {'requestKey': f'parallel-notice-{position}', 'title': '并行通知', 'goal': goal, 'mode': 'read'}
+        if group is not None:
+            args['notifyGroup'] = group
+        return m.scoped('relay_dispatch', args, origin)['id']
+
+    def inspect(origin, task):
+        return m.scoped('relay_inspect', {'id': task}, origin)
+
+    def accept(origin, task):
+        return m.accept(task, '已按任务及事件核对结果', origin)
+
+    for marker in held:
+        marker.touch()
+    try:
+        for origin, tasks in recipients.items():
+            tasks.append(dispatch(origin, 0))
+        for tasks in recipients.values():
+            until(lambda: delivery_attempts(tasks[0]))
+        for origin, tasks in recipients.items():
+            tasks.extend(dispatch(origin, position, group_name) for position in range(1, 4))
+            tasks.append(dispatch(origin, 4))
+        for origin, tasks in recipients.items():
+            for task in tasks[1:]:
+                until(lambda: inspect(origin, task)['delivery'] == 'pending')
+                assert not delivery_attempts(task)
+    finally:
+        for marker in held:
+            marker.unlink(missing_ok=True)
+
+    for origin, tasks in recipients.items():
+        for task in tasks:
+            until(lambda: inspect(origin, task)['delivery'] == 'sent')
+    packets = [packet for packet in messages() if packet[1] in recipients]
+    for origin, tasks in recipients.items():
+        own = [packet for packet in packets if packet[1] == origin]
+        assert len(own) == 3
+        members = set(tasks[1:4])
+        bundle, = [packet for packet in own if '逐项核对' in packet[2]]
+        assert {task for task in tasks if task in bundle[2]} == members
+        for task in tasks:
+            view = inspect(origin, task)
+            matches = [packet for packet in packets if task in packet[2]]
+            assert len(matches) == 1 and matches[0][1] == origin and view['noticeId'] in matches[0][2]
+            assert view.get('notifyGroup') == (group_name if task in members else None)
+            assert accept(origin, task)['status'] == 'done'
+    print('PASS four conversations group selected results and deliver direct tasks separately with original event IDs')
+
+    origin = str(uuid.uuid4())
+    slow = dispatch(origin, 0, group_name, 'HOLD')
+    until(lambda: inspect(origin, slow)['command'])
+    fast = dispatch(origin, 1, group_name)
+    assert dispatch(origin, 1, group_name) == fast
+    rejected(lambda: dispatch(origin, 1, '另一组'), '首次回传组不同')
+    until(lambda: inspect(origin, fast)['delivery'] == 'sent')
+    assert inspect(origin, slow)['status'] == 'running'
+    assert not delivery_attempts(slow)
+    assert accept(origin, fast)['status'] == 'done'
+    m.scoped('relay_control', {'id': slow, 'action': 'steer', 'note': 'finish'}, origin)
+    until(lambda: inspect(origin, slow)['delivery'] == 'sent')
+    assert accept(origin, slow)['status'] == 'done'
+
+    old = inspect(origin, fast)
+    m.scoped('relay_control', {'id': fast, 'action': 'resume', 'note': 'QUICK 独立核对',
+        'notifyGroup': None}, origin)
+    until(lambda: inspect(origin, fast)['status'] == 'review' and inspect(origin, fast)['delivery'] == 'sent')
+    resumed = inspect(origin, fast)
+    assert resumed.get('notifyGroup') is None and resumed['threadId'] == old['threadId']
+    assert resumed['noticeId'] != old['noticeId']
+    rejected(lambda: m.scoped('relay_control', {'id': fast, 'action': 'accept',
+        'expectedNotice': old['noticeId'], 'note': '上一轮结果的核对'}, origin), '这条通知已过期')
+    rejected(lambda: m.scoped('relay_control', {'id': fast, 'action': 'accept',
+        'expectedNotice': resumed['noticeId'], 'note': '用旧的审核状态尝试验收新一轮'}, origin), '核对这笔任务的当前结果')
+    assert inspect(origin, fast)['status'] == 'review'
+    assert accept(origin, fast)['status'] == 'done'
+    print('PASS a ready group member delivers while another runs; resume can switch mode and requires a fresh review')
 
 
 def check_concurrency(m):
@@ -1221,7 +1336,8 @@ def check_worktree_conflict_and_cancel(m):
     before = m.inspect(second)
     path = Path(before['worktreePath'])
     main_head, task_head = git(repo, 'rev-parse', 'HEAD'), git(path, 'rev-parse', 'HEAD')
-    args = {'id': second, 'action': 'accept'}
+    m.review(second, expected_notice=before['noticeId'])
+    args = {'id': second, 'action': 'accept', 'expectedNotice': before['noticeId'], 'note': '已核对第二笔工作树结果'}
     event = {'conversationId': ORIGIN, 'workspacePaths': [str(PROJECT)], 'toolCall': {'name': 'relay_control', 'args': args}, 'stepIdx': 3}
     hook = json.loads(subprocess.check_output(['node', 'scripts/context.mjs'], cwd=ROOT, env=ENV, input=json.dumps(event), text=True))
     result = m.req('tools/call', {'name': 'relay_control', 'arguments': {**args, **hook['overwrite']}})
@@ -1410,35 +1526,77 @@ def check_adopt(m):
     review_task = m.scoped("relay_dispatch", {
         "requestKey": "adopt-review", "title": "adopt review", "goal": "QUICK", "difficulty": "simple", "mode": "read",
     }, old_origin)["id"]
-    until(lambda: m.scoped("relay_inspect", {"id": review_task}, old_origin)["status"] == "review")
+
+    def inspect(task, origin):
+        return m.scoped("relay_inspect", {"id": task}, origin)
+
+    until(lambda: inspect(review_task, old_origin)["delivery"] == "sent")
+    review_event = inspect(review_task, old_origin)["noticeId"]
+    m.review(review_task, old_origin, expected_notice=review_event)
     held_task = m.scoped("relay_dispatch", {
         "requestKey": "adopt-held", "title": "adopt held", "goal": "HOLD", "difficulty": "simple", "mode": "read",
         "dependsOn": [review_task],
     }, old_origin)["id"]
-    assert m.scoped("relay_inspect", {"id": held_task}, old_origin)["status"] == "queued"
+    assert inspect(held_task, old_origin)["status"] == "queued"
+    delivery_hold = TEMP / f"hold-delivery-{old_origin}"
+    delivery_hold.touch()
+    try:
+        sending = m.scoped("relay_dispatch", {
+            "requestKey": "adopt-sending", "title": "adopt sending", "goal": "QUICK", "difficulty": "simple", "mode": "read",
+        }, old_origin)["id"]
+        until(lambda: delivery_attempts(sending))
+        expected = {task: inspect(task, old_origin) for task in (review_task, sending)}
+        assert expected[sending]["delivery"] == "pending"
 
-    discovered = m.scoped("relay_adopt", {}, new_origin)
-    entry = next(s for s in discovered["sessions"] if s["origin"] == old_origin)
-    assert entry["total"] == 2 and entry["counts"]["review"] == 1 and entry["counts"]["queued"] == 1
+        discovered = m.scoped("relay_adopt", {}, new_origin)
+        entry = next(s for s in discovered["sessions"] if s["origin"] == old_origin)
+        assert entry["total"] == 3 and entry["counts"]["review"] == 2 and entry["counts"]["queued"] == 1
+        rejected(lambda: m.scoped("relay_adopt", {"fromOrigin": old_origin}, new_origin), "单笔任务 ID")
+        rejected(lambda: m.scoped("relay_adopt", {"id": sending}, new_origin), sending)
+        rejected(lambda: m.scoped("relay_adopt", {"id": sending}, new_origin,
+                                   user_input=f"请接管任务 {review_task}"), sending)
+        assert inspect(sending, old_origin)["delivery"] == "pending"
+        rejected(lambda: inspect(sending, new_origin), "没有这项派单")
 
-    adopted = m.scoped("relay_adopt", {"fromOrigin": old_origin}, new_origin)
-    assert adopted["adoptedCount"] == 2 and adopted["fromOrigin"] == old_origin
-    assert m.scoped("relay_inspect", {"id": review_task}, new_origin)["originalOrigin"] == old_origin
-    rejected(lambda: m.scoped("relay_inspect", {"id": review_task}, old_origin), "没有这项派单")
+        adopted = m.scoped("relay_adopt", {"id": sending, "fromOrigin": old_origin}, new_origin,
+                           user_input=f"请接管任务 {sending}")
+        assert adopted["adoptedCount"] == 1 and adopted["fromOrigin"] == old_origin
+        assert [task["id"] for task in adopted["tasks"]] == [sending]
+        for task in (review_task, held_task):
+            assert inspect(task, old_origin)["id"] == task
+            rejected(lambda: inspect(task, new_origin), "没有这项派单")
 
-    m.scoped("relay_control", {"id": review_task, "action": "accept", "note": "adopted accept"}, new_origin)
-    until(lambda: m.scoped("relay_inspect", {"id": held_task}, new_origin)["status"] == "running")
-    m.scoped("relay_control", {"id": held_task, "action": "takeover", "note": "finish check"}, new_origin)
-    m.scoped("relay_control", {"id": held_task, "action": "cancel"}, new_origin)
+        received = until(lambda: [packet for packet in messages()
+                                  if packet[1] == new_origin and sending in packet[2]])
+        assert len(received) == 1 and expected[sending]["noticeId"] in received[0][2]
+        assert not any(packet[1] == old_origin and sending in packet[2] for packet in messages())
+        assert not any(packet[1] == new_origin and review_task in packet[2] for packet in messages())
 
-    start = len(messages())
-    reopened = m.scoped("relay_dispatch", {
-        "requestKey": "adopt-follow", "title": "adopt follow", "goal": "QUICK", "difficulty": "simple",
-        "mode": "read", "dependsOn": [review_task],
-    }, new_origin)["id"]
-    until(lambda: any(pkt[1] == new_origin and reopened in pkt[2] for pkt in messages()[start:]))
-    m.scoped("relay_control", {"id": reopened, "action": "accept"}, new_origin)
-    print("PASS cross-conversation adoption discovers sessions, preserves DAG and routes wakeups to the new conversation")
+        adopted = m.scoped("relay_adopt", {"id": review_task}, new_origin,
+                           user_input="请接管 adopt review 这笔任务", approve=True)
+        assert adopted["adoptedCount"] == 1 and [task["id"] for task in adopted["tasks"]] == [review_task]
+        received = until(lambda: [packet for packet in messages()
+                                  if packet[1] == new_origin and review_task in packet[2]])
+        assert len(received) == 1 and review_event in received[0][2]
+        rejected(lambda: m.scoped("relay_control", {"id": review_task, "action": "accept",
+            "expectedNotice": review_event, "note": "还没有在接管对话重新核对"}, new_origin), "核对这笔任务的当前结果")
+        for task, old in expected.items():
+            migrated = inspect(task, new_origin)
+            assert migrated["originalOrigin"] == old_origin
+            assert (migrated["threadId"], migrated["noticeId"]) == (old["threadId"], old["noticeId"])
+            rejected(lambda: inspect(task, old_origin), "没有这项派单")
+            rejected(lambda: m.scoped("relay_control", {"id": task, "action": "accept",
+                "note": "原对话试图验收已移交任务", "expectedNotice": old["noticeId"]}, old_origin), "没有这项派单")
+            assert m.accept(task, "已核对该笔接管任务的结果", new_origin,
+                            expectedNotice=old["noticeId"])["status"] == "done"
+    finally:
+        delivery_hold.unlink(missing_ok=True)
+
+    until(lambda: inspect(held_task, old_origin)["status"] == "running")
+    rejected(lambda: inspect(held_task, new_origin), "没有这项派单")
+    m.scoped("relay_control", {"id": held_task, "action": "takeover", "note": "finish check"}, old_origin)
+    m.scoped("relay_control", {"id": held_task, "action": "cancel"}, old_origin)
+    print("PASS only explicitly approved individual tasks adopt; sent and in-flight notices keep their event IDs and DAG links")
 
 
 def check():
@@ -1614,6 +1772,7 @@ def check():
         worker = start_worker()
         check_concurrency(m)
         check_outbox(m)
+        check_grouped_outbox(m)
         worker.terminate(); worker.wait(timeout=10)
         ENV.update(CODEX_RELAY_MAX_CONCURRENT='4')
         worker = start_worker()

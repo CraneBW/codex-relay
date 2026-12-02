@@ -701,6 +701,27 @@ test('task panels render semantic classes for overview, records, goal and diagno
     { usage:['task-usage'], metadata:['task-metadata'], dependencies:['task-dependencies'], delivery:['delivery-diagnostics'] });
 });
 
+test('Codex delivery and its reported evidence stay distinct from actual Antigravity acceptance', t => {
+  mockDom(t, []);
+  const context = { state:{ outputs:new Map() } };
+  const delivered = { kind:'review', text:'Codex 交付', time:'2026-01-01T00:01:00Z' };
+  const oldAcceptance = { kind:'accepted', text:'上一轮验收', time:'2026-01-01T00:00:00Z' };
+  const task = { status:'review', current:'执行报告', result:{ summary:'功能已交付', evidence:'测试通过' },
+    events:[oldAcceptance, delivered] };
+  const resultPanel = value => renderEntry(overviewEntries(value, context).find(([key]) => key === 'delivery-result'));
+  const pending = resultPanel(task);
+  assert.match(pending.textContent, /Codex 已交付 · 等待验收/);
+  assert.match(pending.textContent, /Codex 报告的验证结果测试通过/);
+  assert.doesNotMatch(pending.textContent, /反重力验收记录|上一轮验收|执行报告/);
+  const timeline = renderEntry(recordEntries(task, context).find(([key]) => key === 'timeline'));
+  assert.equal(timeline.querySelectorAll('.review').length, 1);
+  assert.equal(timeline.querySelectorAll('.ok').length, 1);
+  const accepted = { kind:'accepted', text:'原对话逐项复核通过', time:'2026-01-01T00:02:00Z' };
+  const finished = resultPanel({ ...task, status:'done', events:[...task.events, accepted] });
+  assert.match(finished.textContent, /反重力验收记录原对话逐项复核通过/);
+  assert.doesNotMatch(finished.textContent, /等待验收|上一轮验收/);
+});
+
 test('Diff index, copy and reader preserve literal unified text and unavailable files', async t => {
   const { elements, node, copied } = mockDom(t, ['reader', 'reader-title', 'reader-text', 'reader-actions', 'reader-close']);
   const dialog = elements.get('reader');

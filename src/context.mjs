@@ -6,13 +6,20 @@ import { socketDir } from './paths.mjs';
 export const contextKey = join(socketDir, 'context.key');
 let cachedKey;
 
-export function sign(origin, roots) {
+function signPayload(payload) {
   const { dev, ino, mtimeNs, ctimeNs } = statSync(contextKey, { bigint: true });
   if (cachedKey?.dev !== dev || cachedKey.ino !== ino || cachedKey.mtimeNs !== mtimeNs || cachedKey.ctimeNs !== ctimeNs)
     cachedKey = { dev, ino, mtimeNs, ctimeNs, bytes: readFileSync(contextKey) };
-  return createHmac('sha256', cachedKey.bytes).update(JSON.stringify([origin, roots])).digest('hex');
+  return createHmac('sha256', cachedKey.bytes).update(JSON.stringify(payload)).digest('hex');
 }
-export function checkContext(args) {
-  if (!/^[a-f0-9]{64}$/.test(args.hostProof || '')) return false;
-  return timingSafeEqual(Buffer.from(sign(args.origin, args.roots), 'hex'), Buffer.from(args.hostProof, 'hex'));
+
+export const sign = (origin, roots) => signPayload([origin, roots]);
+export const signAdoption = (origin, roots, id) => signPayload([origin, roots, 'adopt', id]);
+
+function checkProof(proof, expected) {
+  return typeof proof === 'string' && /^[a-f0-9]{64}$/.test(proof) &&
+    timingSafeEqual(Buffer.from(expected(), 'hex'), Buffer.from(proof, 'hex'));
 }
+
+export const checkContext = args => checkProof(args.hostProof, () => sign(args.origin, args.roots));
+export const checkAdoption = args => checkProof(args.adoptionProof, () => signAdoption(args.origin, args.roots, args.id));

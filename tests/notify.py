@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import json, os, sys, time
+import json, os, re, sys, time
 from pathlib import Path
 root=Path(os.environ["RELAY_FIXTURE"])
 command, target, *args = sys.argv[1:]
@@ -18,9 +18,10 @@ if command == "get-conversation-metadata":
     print(json.dumps({"response": {"conversationMetadata": {"metadata": metadata, "staticConfig": "x" * 500_000}}}))
 elif command == "send-message":
     record("delivery-attempts.jsonl", sys.argv[1:])
-    held = root / f"hold-delivery-{target}"
+    tasks = re.findall(r"^任务 ([0-9a-f-]{36})$", args[0], re.MULTILINE)
+    held = [root / f"hold-delivery-{key}" for key in (target, *tasks)]
     deadline = time.monotonic() + 15
-    while held.exists():
+    while any(marker.exists() for marker in held):
         if time.monotonic() >= deadline:
             sys.exit("测试投递等待超时")
         time.sleep(.02)

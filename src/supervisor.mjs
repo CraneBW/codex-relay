@@ -6,7 +6,7 @@ import { Codex, discussionInstructions, discussionSchema, instructions, outcome,
 import { astra, codingProfile, sessionPermission, sol, terra } from './models.mjs';
 import { active, clip, now, tail, taskLabel, terminal } from './store.mjs';
 import { inside, realWorkspacePath } from './paths.mjs';
-import { checkContext } from './context.mjs';
+import { checkAdoption, checkContext } from './context.mjs';
 import { recordDiff, recordFileChanges } from './diffs.mjs';
 import { requireDirectChild } from './lineage.mjs';
 import { renderTemplate } from './templates.mjs';
@@ -83,6 +83,13 @@ function owner(a) {
     throw Error('缺少反重力原对话 ID。请启用插件自带的 PreToolUse 钩子后重新派单。');
   if (!checkContext(a)) throw Error('派单上下文未通过宿主校验。请通过反重力直接调用本插件的工具。');
   return a.origin;
+}
+
+function checkedNotifyGroup(value) {
+  if (value == null) return null;
+  const group = typeof value === 'string' ? value.trim() : '';
+  if (!group || group.length > 140) throw Error('notifyGroup 必须是 1 至 140 个字符的组名，或使用 null 直接回传。');
+  return group;
 }
 
 function taskPermission(a, mode, discussion, previous) {
@@ -170,6 +177,7 @@ export class Supervisor {
     if (worktree && host) throw Error('SSH 派单使用目标机的指定目录。请省略 worktree。');
     const access = taskPermission(a, mode, discussion);
     const timeouts = timeoutOptions(a);
+    const notifyGroup = checkedNotifyGroup(a.notifyGroup);
     const initialDelegate = discussion ? a.delegate ?? null : null;
     const initialDelegateOrigin = discussion ? a.delegateOrigin ?? null : null;
     if (initialDelegate && initialDelegateOrigin) throw Error('delegate 与 delegateOrigin 只能传一个。');
@@ -194,6 +202,8 @@ export class Supervisor {
         throw Error('这个 requestKey 的首次委托参数不同。变更委托需要新的 requestKey。');
       if (timeoutKeys.some(key => known.initialTimeouts?.[key] !== timeouts[key]))
         throw Error('这个 requestKey 的首次超时配置不同。变更派单超时需要新的 requestKey。');
+      if ((known.initialNotifyGroup ?? null) !== notifyGroup)
+        throw Error('这个 requestKey 的首次回传组不同。变更派单需要新的 requestKey。');
       if ((known.template ?? null) !== template ||
           (templated && (known.title !== title || known.initialDifficulty !== difficulty)) ||
           (known.host ?? null) !== host || known.cwd !== cwd || known.goal !== goal || known.mode !== mode || (known.initialModel ?? known.model) !== model ||
@@ -205,6 +215,7 @@ export class Supervisor {
     }
     const t = { id, origin, host, cwd, title, goal, requestKey: a.requestKey, graphId, graphTitle, nodeLabel, dependsOn,
       ...(templated ? { template, acceptanceCriteria: a.acceptanceCriteria, initialDifficulty: difficulty } : {}),
+      ...(notifyGroup ? { notifyGroup, initialNotifyGroup: notifyGroup } : {}),
       kind, mode, worktree, ...(worktree ? { repoRoot: worktreeRepo(cwd) } : {}),
       model, effort, difficulty, initialModel:model, initialEffort:effort,
       ...access, initialSandbox:access.sandbox, initialApprovalPolicy:access.approvalPolicy,
@@ -233,8 +244,16 @@ export class Supervisor {
       if (!visible(t)) throw Error('当前反重力对话没有这项派单。');
       if (a.expectedNotice && a.expectedNotice !== t.noticeId) throw Error('这条通知已过期，请检查任务的最新状态。');
       if (a.review) {
-        if (caller !== t.origin || t.kind !== 'discussion' || t.status !== 'review' || t.delegateOrigin || t.awaitingDelegate)
-          throw Error('讨论完成并交回控制权后，由发起派单的主对话开始审核。');
+        const discussion = t.kind === 'discussion';
+        if (caller !== t.origin || t.status !== 'review' || t.delegateOrigin || t.awaitingDelegate)
+          throw Error(discussion ? '讨论完成并交回控制权后，由发起派单的主对话开始审核。' : '任务交付后，由当前负责的对话开始验收。');
+        if (!discussion) {
+          if (!t.noticeId || a.expectedNotice !== t.noticeId) throw Error('开始验收时请提供这笔任务的当前事件 ID。');
+          if (t.reviewedNoticeId === t.noticeId) return this.store.view(t, true, a);
+          const reviewed = { ...t, reviewedNoticeId: t.noticeId };
+          this.store.persist(reviewed);
+          return this.store.view(reviewed, true, a);
+        }
         const reviewPrompt = readReviewPrompt();
         if (t.reviewedRunKey !== t.runKey) {
           t.reviewedRunKey = t.runKey;
@@ -244,7 +263,7 @@ export class Supervisor {
       }
       return this.store.view(t, true, a);
     }
-    if (a.review) throw Error('开始审核需要指定讨论任务 ID。');
+    if (a.review) throw Error('开始审核或验收需要指定单个任务 ID。');
     const all = [...this.store.tasks.values()].filter(visible)
       .sort((a,b) => Number(terminal.has(a.status)) - Number(terminal.has(b.status)) || b.updated.localeCompare(a.updated));
     const offset = a.offset || 0;
@@ -253,6 +272,9 @@ export class Supervisor {
 
   adopt(a) {
     const caller = owner(a);
+    if (a.scope !== undefined || (!a.id && a.fromOrigin))
+      throw Error('跨对话接管须指定单笔任务 ID。');
+    if (a.id && !checkAdoption(a)) throw Error('跨对话接管须由用户明确授权此任务。');
     if (!Array.isArray(a.roots) || !a.roots.length) throw Error('请在反重力项目中接管任务。当前对话没有挂载工作目录。');
     const callerRoots = a.roots.map(root => {
       try { return realWorkspacePath(root); } catch { return root; }
@@ -265,13 +287,7 @@ export class Supervisor {
       try { resolved = realWorkspacePath(path); } catch { /* Keep stored path if directory moved. */ }
       return callerRoots.some(root => inside(root, resolved));
     };
-    const remoteAllowed = (originTasks, explicitId) => {
-      if (a.includeRemote === false) return false;
-      if (explicitId || a.includeRemote === true) return true;
-      return originTasks.some(inWorkspace) || originTasks.every(t => !!t.host);
-    };
-
-    if (!a.fromOrigin && !a.id) {
+    if (!a.id) {
       const byOrigin = new Map();
       for (const task of this.store.tasks.values()) {
         if (task.origin === caller) continue;
@@ -280,7 +296,8 @@ export class Supervisor {
       }
       const sessions = [];
       for (const [origin, originTasks] of byOrigin) {
-        const allowRemote = remoteAllowed(originTasks, false);
+        const allowRemote = a.includeRemote !== false &&
+          (a.includeRemote === true || originTasks.some(inWorkspace) || originTasks.every(t => !!t.host));
         const visible = originTasks.filter(t => (t.host ? allowRemote : inWorkspace(t)));
         if (!visible.length) continue;
         const counts = { running: 0, queued: 0, review: 0, blocked: 0, waiting_user: 0, host: 0, done: 0, cancelled: 0 };
@@ -310,57 +327,20 @@ export class Supervisor {
       return { caller, sessions: sessions.slice(0, 20) };
     }
 
-    let fromOrigin = a.fromOrigin || null;
-    let rootTask = null;
-    if (a.id) {
-      rootTask = this.store.tasks.get(a.id);
-      if (!rootTask) throw Error('找不到指定的任务：' + a.id);
-      if (fromOrigin && rootTask.origin !== fromOrigin) throw Error('指定任务不属于该原对话：' + fromOrigin);
-      fromOrigin = rootTask.origin;
-      if (!rootTask.host && !inWorkspace(rootTask)) {
-        throw Error('被接管任务的工作目录必须位于当前反重力对话挂载的工作区。');
-      }
-    }
+    const task = this.store.tasks.get(a.id);
+    if (!task) throw Error('找不到指定的任务：' + a.id);
+    const fromOrigin = task.origin;
+    if (a.fromOrigin && a.fromOrigin !== fromOrigin)
+      throw Error('指定任务不属于该原对话：' + a.fromOrigin);
     if (fromOrigin === caller) return { adoptedCount: 0, fromOrigin, tasks: [] };
-
-    const originTasks = [...this.store.tasks.values()].filter(t => t.origin === fromOrigin);
-    if (!originTasks.length) throw Error('找不到该原对话的派单任务：' + fromOrigin);
-
-    const allowRemote = remoteAllowed(originTasks, !!rootTask);
-    const eligible = originTasks.filter(task => (task.host ? allowRemote : inWorkspace(task)));
-    if (!eligible.length) throw Error('原对话没有位于当前工作区的可接管任务。');
-
-    const collectClosure = (seeds, strict) => {
-      const byId = new Map(eligible.map(t => [t.id, t]));
-      const closure = new Map();
-      const queue = [...seeds];
-      while (queue.length) {
-        const item = queue.pop();
-        if (!item || closure.has(item.id)) continue;
-        if (!byId.has(item.id)) {
-          if (strict) throw Error('被接管任务的上游依赖不在当前工作区：' + item.id);
-          continue;
-        }
-        closure.set(item.id, item);
-        for (const depId of item.dependsOn || []) {
-          const dep = this.store.tasks.get(depId);
-          if (dep?.origin === fromOrigin) queue.push(dep);
-        }
-      }
-      return [...closure.values()];
-    };
-    const selected = rootTask ? collectClosure([rootTask], true)
-      : a.scope === 'pending' ? collectClosure(eligible.filter(t => !terminal.has(t.status)), false)
-      : eligible;
-
-    if (!selected.length) return { adoptedCount: 0, fromOrigin, tasks: [] };
-    selected.sort((x, y) => Number(terminal.has(x.status)) - Number(terminal.has(y.status)) || y.updated.localeCompare(x.updated));
-    const adopted = this.store.adoptTasks(selected, caller);
+    if (task.host ? a.includeRemote === false : !inWorkspace(task))
+      throw Error('被接管任务的工作目录必须位于当前反重力对话挂载的工作区，或明确接管该远端任务。');
+    this.store.adoptTasks([task], caller);
     this.schedule();
     return {
-      adoptedCount: adopted.length,
+      adoptedCount: 1,
       fromOrigin,
-      tasks: adopted.map(t => ({ ...this.store.view(t), ...(t.noticeId ? { noticeId: t.noticeId } : {}) })),
+      tasks: [{ ...this.store.view(task), ...(task.noticeId ? { noticeId: task.noticeId } : {}) }],
     };
   }
 
@@ -832,6 +812,7 @@ export class Supervisor {
     if (a.action !== 'resume' && (a.permission !== undefined || a.sandbox !== undefined || a.approvalPolicy !== undefined))
       throw Error('会话权限参数仅用于 resume。');
     if (a.action !== 'resume' && timeoutKeys.some(key => a[key] !== undefined)) throw Error('超时参数仅用于 resume。');
+    if (a.action !== 'resume' && a.notifyGroup !== undefined) throw Error('notifyGroup 仅用于派单或续跑。');
     if (a.mergeStrategy !== undefined && (a.action !== 'accept' || !t.worktree || !['merge', 'skip'].includes(a.mergeStrategy)))
       throw Error('mergeStrategy 仅用于 Worktree 任务的 accept，取值为 merge 或 skip。');
     if (a.action === 'claim' && t.delegateOrigin !== caller) {
@@ -888,6 +869,7 @@ export class Supervisor {
         throw Error('继续任务需要原任务和具体的新线索或用户答复。');
       const access = taskPermission(a, t.mode, discussion, t);
       const timeouts = timeoutOptions(a, t.timeouts);
+      const notifyGroup = a.notifyGroup === undefined ? t.notifyGroup : checkedNotifyGroup(a.notifyGroup);
       if (discussion) {
         if (a.difficulty !== undefined || (a.model !== undefined && a.model !== astra) ||
             (a.effort !== undefined && a.effort !== 'max')) throw Error('讨论固定使用 Astra/max，且不接受编码难度。');
@@ -904,6 +886,8 @@ export class Supervisor {
       t.initialApprovalPolicy ??= legacyAccess.approvalPolicy;
       Object.assign(t, access);
       t.timeouts = timeouts;
+      if (notifyGroup) t.notifyGroup = notifyGroup;
+      else delete t.notifyGroup;
       if (reopening && t.worktree) {
         t.mergeStatus = null; t.mergeError = null; t.conflicts = [];
         // An accepted worktree can be recreated at the same location from the current HEAD.
@@ -918,8 +902,9 @@ export class Supervisor {
           : '反重力已处理上一阶段。原目标：' + t.goal + '\n继续指令：' + a.note;
         t.runKey = randomUUID(); t.turnId = null;
       }
-      t.intent = null; t.recovering = reconciling; t.status = 'queued';
+      t.intent = null; t.recovering = reconciling; t.status = 'queued'; t.current = '等待继续执行';
       t.result = null; t.noticeId = null; t.delivery = null; t.deliveryError = '';
+      delete t.reviewedNoticeId;
       this.store.log(t, 'host', a.note);
       this.store.persist(t, false, discussion ? { key:t.runKey+'/question', speaker:'反重力', actor:main ? 'main' : 'subagent', text:a.note } : null);
       this.schedule();
@@ -934,13 +919,20 @@ export class Supervisor {
       }
       if (t.status !== 'review') throw Error('只有 Codex 已交付并待验收的任务可以标为完成。');
       if (discussion && !a.note?.trim()) throw Error('结束讨论前，请写出主对话独立综合后的结论或仍存的分歧。');
-      if (discussion) { t.delegateOrigin = null; t.awaitingDelegate = false; }
-      if (t.worktree) this.acceptWorktree(t, a.mergeStrategy);
-      t.status = 'done'; t.current = clip(a.note || '反重力已验收'); t.lease = false;
-      this.store.log(t, 'accepted', t.current);
-      this.store.persist(t, false, discussion ? { key:t.runKey+'/conclusion', speaker:'反重力', actor:'main', text:a.note } : null);
-      if (t.mergeStatus === 'merged') this.cleanupFinishedWorktree(t);
+      if (!discussion) {
+        if (!a.expectedNotice || t.reviewedNoticeId !== t.noticeId)
+          throw Error('请先用 relay_inspect(id, review: true, expectedNotice) 核对这笔任务的当前结果。');
+        if (!a.note?.trim()) throw Error('验收需要记录实际核对的依据和结论。');
+      }
+      const accepted = { ...t, events: [...t.events] };
+      if (discussion) { accepted.delegateOrigin = null; accepted.awaitingDelegate = false; }
+      if (accepted.worktree) this.acceptWorktree(accepted, a.mergeStrategy);
+      accepted.status = 'done'; accepted.current = clip(a.note); accepted.lease = false;
+      this.store.log(accepted, 'accepted', accepted.current);
+      this.store.persist(accepted, false, discussion ? { key:t.runKey+'/conclusion', speaker:'反重力', actor:'main', text:a.note } : null);
+      if (accepted.mergeStatus === 'merged') this.cleanupFinishedWorktree(accepted);
       this.schedule();
+      return this.store.view(accepted, true);
     } else throw Error('未知操作。');
     return this.store.view(t, true);
   }

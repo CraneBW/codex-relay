@@ -28,7 +28,7 @@ function updateTaskRow(row, task) {
   row.title = title;
   row.classList.toggle('upstream-cancelled', upstreamCancelled(task));
   const light = row.querySelector('.task-light');
-  if (light.firstElementChild?.title !== statusLabel(task)) light.replaceChildren(stateBadge(task, true));
+  if (light.firstElementChild?.title !== statusLabel(task)) light.replaceChildren(stateBadge(task, task.status !== 'review'));
   patch(row.querySelector('.task-model'), [
     ['model', [task.model, task.effort], () => modelBadge(task)],
     ['permission', [task.mode, task.sandbox, task.approvalPolicy], () => permissionBadge(task)],
