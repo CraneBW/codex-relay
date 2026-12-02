@@ -10,7 +10,7 @@ const eventLabels = {
   model:'模型', permission:'会话权限', command:'命令', file:'文件', tool:'工具', host:'反重力', accepted:'验收',
   blocked:'阻塞', review:'交付', retry:'重试', message:'消息', user:'用户', cancelled:'取消',
   delegate:'讨论委托', handover:'控制权交接', delivery:'通知投递',
-  handoff_started:'开始处理结果', handoff_unacknowledged:'结果尚未处理',
+  handoff_started:'开始处理结果', handoff_unacknowledged:'结果尚待处理', handoff_wait:'等待人工验收', handoff_resumed:'继续处理结果',
   worktree_merge:'工作树合并', worktree_cleanup:'工作树清理',
   rpc_idle:'无活动超时', command_idle:'命令无输出卡死', turn_timeout:'总耗时超时',
 };
@@ -19,7 +19,7 @@ const mergeLabels = { changed:'交付已更新', merged:'已合入', skipped:'�
 const deliveryLabels = { pending:'等待投递通知', sent:'通知已送达', retry:'正在重试投递通知', failed:'通知投递失败' };
 const handoffLabels = {
   awaiting:'通知已送达，等待负责对话处理', retry:'尚未开始处理，已安排再次提醒',
-  unacknowledged:'多次提醒后，负责对话仍未开始处理', started:'负责对话已开始处理',
+  unacknowledged:'多次提醒后，负责对话仍未开始处理', started:'负责对话已开始处理', waiting_user:'等待用户亲自验收',
 };
 const failedCommand = new Set(['failed', 'declined', 'interrupted']);
 
@@ -303,7 +303,9 @@ function deliveryResult(task) {
 export function handoffEntry(task) {
   const { status, kind, delegateOrigin, delivery, handoffState, handoffReminderAt, handoffStartedAt, handoffError } = task;
   if (status !== 'review' && status !== 'blocked') return [];
-  const label = handoffLabels[handoffState] || (delivery === 'failed' ? deliveryLabels.failed : '');
+  const label = handoffStartedAt && handoffState === 'retry' ? '本轮处理已中断，已安排再次提醒' :
+    handoffStartedAt && handoffState === 'unacknowledged' ? '多次提醒后，本轮结果仍待处理' :
+    handoffLabels[handoffState] || (delivery === 'failed' ? deliveryLabels.failed : '');
   if (!label) return [];
   const needsAttention = handoffState === 'unacknowledged' || label === deliveryLabels.failed;
   const title = status === 'blocked' || delegateOrigin ? '处理进度' : kind === 'discussion' ? '主对话审核进度' : '验收进度';

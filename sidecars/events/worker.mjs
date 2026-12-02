@@ -34,6 +34,10 @@ const dataLock = lockDirectory(dataDir, dataLockName, '数据目录已由另一 
 writeFileSync(contextKey, randomBytes(32), { mode: 0o600 });
 try { unlinkSync(socketPath); } catch (e) { if (e.code !== 'ENOENT') throw e; }
 const store = new Store(dataDir);
+store.changes.on('storage', status => {
+  if (status.degraded) console.error(`[codex-relay] SQLite 预览写入失败，存储降级（任务 ${status.taskId}）：${status.message}`);
+  else console.error('[codex-relay] SQLite 写入已恢复');
+});
 const supervisor = new Supervisor(store);
 const notices = new Notices(store);
 const sockets = new Set();

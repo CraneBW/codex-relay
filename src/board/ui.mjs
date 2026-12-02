@@ -42,6 +42,13 @@ export function setText(node, text) {
   if (node.textContent !== text) node.textContent = text;
 }
 
+export function showStorageIssue(storage) {
+  const warning = $('storage-warning');
+  const subject = storage?.affectedTasks > 1 ? `${storage.affectedTasks} 项任务的最新预览` : '最新任务预览';
+  setText(warning, storage?.degraded ? subject + '尚未保存。' + storage.message : '');
+  warning.hidden = !storage?.degraded;
+}
+
 export function button(text, classes = 'control') {
   const node = el('button', text, classes);
   node.type = 'button';

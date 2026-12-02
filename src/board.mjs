@@ -1,7 +1,7 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from './board/client.mjs';
 import 'temml/dist/Temml-Local.css';
 import './board/board.css';
-import { $, graphName, setText } from './board/ui.mjs';
+import { $, graphName, setText, showStorageIssue } from './board/ui.mjs';
 import { createNavigation, orderTasks } from './board/navigation.mjs';
 import { createDetail } from './board/detail.mjs';
 import { createGraph } from './board/graph.mjs';
@@ -179,6 +179,7 @@ async function follow(token) {
       const incoming = await readBoard(args, poll.signal);
       if (token !== generation) return;
       const data = mergeBoard(base, incoming, knownDetail);
+      showStorageIssue(data.storage);
       useHints = true;
       const total = data.filteredTotal ?? data.total;
       if (offset && offset >= total) {
@@ -236,6 +237,7 @@ app.ontoolresult = response => {
   if (!data || board) return;
   if (data.offline) { showError(data.offline); return; }
   if (!data.tasks) return;
+  showStorageIssue(data.storage);
   if (!selected && data.tasks.length) selected = orderTasks(data.tasks)[0].id;
   receive({ ...data, tasks:data.tasks.slice(0, limit) });
   if (connected) restart();

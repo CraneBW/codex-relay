@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { actionableNotice, clip, noticeRecipient } from './store.mjs';
+import { actionableNotice, clearHandoff, clip, noticeRecipient } from './store.mjs';
 import { executionLocation } from './execution.mjs';
 import { checkContext } from './context.mjs';
 
@@ -18,9 +18,15 @@ const quotaResetBuffer = 2000;
 
 const positiveInteger = value => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : undefined;
 const timeText = ms => new Date(ms).toISOString();
-const receipt = task => task.handoffState === 'started' || !!task.reviewedNoticeId && task.reviewedNoticeId === task.noticeId ||
+const legacyReceipt = task => task.handoffState === 'started' || !!task.reviewedNoticeId && task.reviewedNoticeId === task.noticeId ||
   task.kind === 'discussion' && task.status === 'review' && !task.delegateOrigin &&
   !!task.runKey && task.reviewedRunKey === task.runKey;
+const processing = task => task.handoffState === 'started' && task.handoffNoticeId === task.noticeId &&
+  task.handoffSession === noticeRecipient(task);
+export function handoffDeadline(progress) {
+  const leaseMs = positiveInteger(process.env.CODEX_RELAY_HANDOFF_LEASE_MS);
+  return progress + (leaseMs && leaseMs <= 2147483647 ? leaseMs : 15 * 60000);
+}
 
 function noticeText(task, notice) {
   const review = notice.status === 'review';
@@ -35,6 +41,7 @@ function noticeText(task, notice) {
     ? '调用 relay_inspect，传入任务 id、review: true 和本条 expectedNotice，开始核对本轮结果。'
     : '调用 relay_inspect，传入任务 id、acknowledge: true 和本条 expectedNotice，开始核对任务与证据。';
   return [subject, '任务 ' + task.id, '事件 ' + notice.id,
+    task.handoffStartedAt && '本轮结果已打开，请接续已有核对进度。',
     task.host && '执行位置 ' + executionLocation(task), inspect].filter(Boolean).join('\n');
 }
 
@@ -79,10 +86,17 @@ export class Notices {
 
   recover() {
     const at = Date.now();
-    for (const notice of this.store.db.prepare('SELECT * FROM notices WHERE delivered=1 AND retry_at=0').all()) {
+    for (const notice of this.store.db.prepare('SELECT * FROM notices WHERE delivered=0 OR retry_at=0').all()) {
       const task = this.store.tasks.get(notice.task_id);
-      if (!actionableNotice(task) || !current(task, notice) || task.handoffState) continue;
-      if (receipt(task)) this.commit(task, { handoffState:'started' }, { retryAt:0 });
+      if (!actionableNotice(task) || !current(task, notice) || task.handoffState && task.handoffState !== 'started') continue;
+      if (legacyReceipt(task)) {
+        if (notice.delivered === 0 && processing(task)) continue;
+        const progress = Date.parse(task.handoffProgressAt || task.handoffStartedAt || task.updated) || at;
+        const deadline = Date.parse(task.handoffDeadlineAt) || handoffDeadline(progress);
+        this.commit(task, { handoffState:'started', handoffSession:noticeRecipient(task), handoffNoticeId:notice.id,
+          handoffStartedAt:task.handoffStartedAt || timeText(progress), handoffProgressAt:timeText(progress),
+          handoffDeadlineAt:timeText(deadline) }, notice.delivered === 0 ? null : { retryAt:deadline });
+      } else if (notice.delivered !== 1) continue;
       else if (at - Date.parse(task.updated) <= legacyWindow) {
         const retryAt = at + this.delayReminder(0);
         this.commit(task, { handoffState:'awaiting', handoffReminderAt:timeText(retryAt) }, { retryAt });
@@ -97,7 +111,8 @@ export class Notices {
       // Ownership or state changed while the helper was running. Current rows can be retried.
       if (notices.some(notice => {
         const task = this.taskFor(notice, target);
-        return !task || notice.delivered === 1 && (receipt(task) || Date.parse(task.handoffReminderAt) > Date.now());
+        return !task || task.handoffState === 'waiting_user' || notice.delivered !== 0 &&
+          (processing(task) || Date.parse(task.handoffReminderAt) > Date.now());
       })) controller.abort();
       activeByTarget.set(target, (activeByTarget.get(target) ?? 0) + 1);
     }
@@ -108,18 +123,15 @@ export class Notices {
     const batches = new Map();
     let earliest = Infinity;
     const candidates = db.prepare(`SELECT rowid,* FROM notices WHERE delivered=0
-      UNION ALL SELECT rowid,* FROM notices WHERE delivered=1 AND retry_at>0 ORDER BY delivered,rowid`).all();
+      UNION ALL SELECT rowid,* FROM notices WHERE delivered IN (1,2) AND retry_at>0 ORDER BY delivered,rowid`).all();
     for (const notice of candidates) {
       const task = this.store.tasks.get(notice.task_id);
       if (!current(task, notice)) {
         db.prepare('DELETE FROM notices WHERE id=?').run(notice.id);
         continue;
       }
-      const reminder = notice.delivered === 1;
-      if (reminder && receipt(task)) {
-        db.prepare('UPDATE notices SET retry_at=0 WHERE id=?').run(notice.id);
-        continue;
-      }
+      if (task.handoffState === 'waiting_user') continue;
+      const reminder = notice.delivered !== 0;
       const target = noticeRecipient(task);
       if ((activeByTarget.get(target) ?? 0) >= maxPerConversation) continue;
       const key = JSON.stringify(task.notifyGroup
@@ -135,9 +147,11 @@ export class Notices {
         earliest = Math.min(earliest, due);
         continue;
       }
+      if (reminder && processing(task))
+        this.interrupt(task, timestamp, '本轮处理期限已到，等待负责对话继续核对。');
       if (reminder && (task.handoffReminders ?? 0) >= this.maxReminders) {
         this.commit(task, { handoffState:'unacknowledged', handoffReminderAt:null }, { retryAt:0 },
-          'handoff_unacknowledged', '提醒次数已用完，负责的对话尚未开始处理。');
+          'handoff_unacknowledged', '提醒次数已用完，结果仍待处理。');
         continue;
       }
       if (!reminder && !task.delegateOrigin && notice.attempts >= this.maxAttempts) {
@@ -174,7 +188,7 @@ export class Notices {
   }
 
   async deliver(notices, target, signal) {
-    const messages = notices.map(notice => (notice.delivered === 1 ? '待处理结果提醒\n' : '') +
+    const messages = notices.map(notice => (notice.delivered !== 0 ? '待处理结果提醒\n' : '') +
       noticeText(this.store.tasks.get(notice.task_id), notice));
     const text = messages.length === 1
       ? 'Codex 调度台 · ' + messages[0] + '\n如果事件已处理，直接结束本次通知。'
@@ -188,9 +202,9 @@ export class Notices {
     if (this.closed || signal.aborted) return;
     for (const notice of notices) {
       const task = this.taskFor(notice, target);
-      if (!task) continue;
-      if (notice.delivered === 1) {
-        if (!receipt(task)) this.recordReminder(task, failure);
+      if (!task || task.handoffState === 'waiting_user') continue;
+      if (notice.delivered !== 0) {
+        if (!processing(task) && !(Date.parse(task.handoffReminderAt) > Date.now())) this.recordReminder(task, failure);
       } else this.recordDelivery(task, notice, failure);
     }
   }
@@ -199,13 +213,17 @@ export class Notices {
     const delegated = !!task.delegateOrigin;
     if (!failure) {
       const sentAt = Date.now();
-      const started = receipt(task);
-      const retryAt = started ? 0 : sentAt + this.delayReminder(0);
+      const started = processing(task);
+      const interrupted = !!task.handoffStartedAt && task.handoffState === 'retry';
+      const retryAt = started ? Date.parse(task.handoffDeadlineAt) :
+        interrupted ? Date.parse(task.handoffReminderAt) : sentAt + this.delayReminder(0);
       this.commit(task, { delivery:'sent', deliveryError:'', handoffSentAt:timeText(sentAt),
-        handoffState:started ? 'started' : 'awaiting', handoffReminderAt:retryAt ? timeText(retryAt) : null },
+        handoffState:started || interrupted ? task.handoffState : 'awaiting', handoffReminderAt:started ? null : timeText(retryAt) },
       { delivered:1, attempts:notice.attempts, retryAt });
     } else if (delegated && notice.attempts >= 1) {
-      this.commit(task, { delegateOrigin: null, awaitingDelegate: false }, { delivered: 0, attempts: 0, retryAt: 0 },
+      const next = { ...task };
+      clearHandoff(next);
+      this.commit(next, { delegateOrigin: null, awaitingDelegate: false }, { delivered: 0, attempts: 0, retryAt: 0 },
         'handover', '子代理通知失败，控制权已回退给主对话');
     } else {
       const attempts = notice.attempts + 1;
@@ -213,7 +231,8 @@ export class Notices {
       if (!delegated && attempts >= this.maxAttempts) {
         this.fail(task, attempts, deliveryError);
       } else {
-        const retryAt = Date.now() + Math.min(60000, 1000 * 2 ** Math.min(notice.attempts, 6));
+        const retryAt = Math.max(Date.parse(task.handoffQuotaUntil) || 0,
+          Date.now() + Math.min(60000, 1000 * 2 ** Math.min(notice.attempts, 6)));
         this.commit(task, { delivery: 'retry', deliveryError }, { delivered: 0, attempts, retryAt });
       }
     }
@@ -225,31 +244,43 @@ export class Notices {
     const retryAt = at + this.delayReminder(count);
     const fields = { handoffState:'retry', handoffReminders:count, handoffReminderAt:timeText(retryAt) };
     if (failure) fields.handoffError = '补发通知失败：' + clip(failure.stderr || failure.code || failure.message, 300);
-    else fields.handoffSentAt = timeText(at);
-    this.commit(task, fields, { retryAt });
+    else Object.assign(fields, { handoffSentAt:timeText(at), delivery:'sent', deliveryError:'' });
+    this.commit(task, fields, { retryAt, ...(failure ? {} : { delivered:1 }) });
+  }
+
+  interrupt(task, retryAt, reason, quotaUntil = null) {
+    return this.commit(task, { handoffState:'retry', handoffDeadlineAt:null, handoffReminderAt:timeText(retryAt),
+      handoffQuotaUntil:quotaUntil, handoffError:reason }, { retryAt }, 'retry', reason);
   }
 
   onStop(args) {
     if (!args.origin || !Array.isArray(args.roots) || !checkContext(args)) throw Error('缺少可信的反重力对话上下文。');
+    if (!['quota', 'idle', 'error'].includes(args.kind)) throw Error('未知的反重力交接事件。');
     const timestamp = Date.now();
     const backlog = [...this.store.tasks.values()].filter(task => actionableNotice(task) &&
-      noticeRecipient(task) === args.origin && !receipt(task));
-    if (args.kind === 'quota') {
-      const { model, resetAt } = args.evidence ?? {};
-      const label = typeof model === 'string' && /^[a-z0-9_.-]{1,80}$/i.test(model) ? ` (${model})` : '';
-      for (const task of backlog) {
+      noticeRecipient(task) === args.origin && task.handoffState !== 'waiting_user');
+    const { model, resetAt } = args.evidence ?? {};
+    const label = typeof model === 'string' && /^[a-z0-9_.-]{1,80}$/i.test(model) ? ` (${model})` : '';
+    const quotaUntil = args.kind === 'quota' && Number.isSafeInteger(resetAt) && resetAt > timestamp &&
+      resetAt - timestamp <= 7 * legacyWindow ? resetAt + quotaResetBuffer : 0;
+    const reason = args.kind === 'quota' ? `反重力报告本对话模型配额已用尽${label}。` :
+      args.kind === 'idle' ? '负责对话已空闲，本轮结果仍待处理。' : '负责对话因错误结束，本轮结果仍待处理。';
+    for (const task of backlog) {
+      if (processing(task)) {
+        const retryAt = Math.max(quotaUntil, timestamp + this.delayReminder(0));
+        this.interrupt(task, retryAt, reason, quotaUntil ? timeText(quotaUntil) : null);
+      } else if (args.kind === 'quota') {
         const sinceSend = timestamp - Date.parse(task.handoffSentAt);
-        if (!(sinceSend >= 0 && sinceSend <= quotaWindow) || task.delivery !== 'sent') continue;
-        const knownReset = Number.isSafeInteger(resetAt) && resetAt > timestamp && resetAt - timestamp <= 7 * legacyWindow;
-        const retryAt = knownReset ? Math.max(resetAt + quotaResetBuffer, Date.parse(task.handoffReminderAt) || 0) :
-          Date.parse(task.handoffReminderAt) || 0;
-        this.commit(task, { handoffError:`反重力报告本对话模型配额已用尽${label}。`,
+        const previousHold = Date.parse(task.handoffQuotaUntil) || 0;
+        if (previousHold <= timestamp && (!(sinceSend >= 0 && sinceSend <= quotaWindow) || task.delivery !== 'sent')) continue;
+        const heldUntil = Math.max(quotaUntil, previousHold);
+        const retryAt = Math.max(heldUntil, Date.parse(task.handoffReminderAt) || 0);
+        this.commit(task, { handoffError:reason, handoffQuotaUntil:heldUntil ? timeText(heldUntil) : null,
           handoffReminderAt:retryAt ? timeText(retryAt) : null }, { retryAt });
       }
-      return {};
     }
-    if (args.kind !== 'idle') throw Error('未知的反重力交接事件。');
-    const pending = backlog.filter(task => !task.handoffContinued &&
+    if (args.kind !== 'idle') return {};
+    const pending = backlog.filter(task => !task.handoffContinued && !(Date.parse(task.handoffQuotaUntil) > timestamp) &&
       (task.handoffError || task.delivery === 'failed' || task.handoffState === 'retry' ||
        task.handoffState === 'unacknowledged' || timestamp - Date.parse(task.handoffSentAt) >= 15000))
       .sort((a, b) => a.updated.localeCompare(b.updated)).slice(0, maxNoticesPerMessage);
@@ -261,21 +292,18 @@ export class Notices {
 
   fail(task, attempts, deliveryError) {
     // The outbox uses 0 for pending, 1 for sent and 2 for permanent failure.
-    this.commit(task, { delivery: 'failed', deliveryError }, { delivered: 2, attempts, retryAt: 0 },
+    const retryAt = Date.parse(task.handoffDeadlineAt || task.handoffReminderAt) || 0;
+    this.commit(task, { delivery: 'failed', deliveryError }, { delivered: 2, attempts, retryAt },
       'delivery', `唤醒通知投递失败（已尝试 ${attempts} 次）：${deliveryError}`);
   }
 
   commit(task, fields, state, kind, message) {
-    const previous = {};
-    for (const key of Object.keys(fields)) previous[key] = task[key];
+    const next = { ...task, ...fields };
     if (kind) {
-      previous.events = task.events;
-      task.events = [...task.events];
-      this.store.log(task, kind, message);
+      next.events = [...task.events];
+      this.store.log(next, kind, message);
     }
-    Object.assign(task, fields);
-    try { this.store.persist(task, false, null, state); }
-    catch (error) { Object.assign(task, previous); throw error; }
+    return this.store.persist(next, false, null, state);
   }
 
   close() {

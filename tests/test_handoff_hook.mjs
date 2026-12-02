@@ -63,9 +63,12 @@ test('Stop continues only on a worker-approved first healthy idle turn', async t
     hostProof: createHmac('sha256', key).update(JSON.stringify([origin, roots])).digest('hex') } });
 
   for (const overrides of [{ continuationActive: true }, { executionNum: 1 }, { fullyIdle: false },
-    { terminationReason: 'USER_CANCELED' }, { terminationReason: 'ERROR', error: 'HTTP 429 Too Many Requests' }])
+    { terminationReason: 'USER_CANCELED' }])
     assert.deepEqual(await run({ ...idle, ...overrides }), { decision: 'stop' });
   assert.equal(calls.length, 1);
+  assert.deepEqual(await run({ ...idle, terminationReason:'ERROR', error:'HTTP 500' }), { decision:'stop' });
+  assert.equal(calls[1].args.kind, 'error');
+  assert.equal(calls[1].args.error, undefined);
 });
 
 test('Stop reports an explicit quota error and always allows that turn to end', async t => {

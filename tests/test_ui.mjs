@@ -3,7 +3,7 @@ import test from 'node:test';
 import DOMPurify from 'dompurify';
 import { astra, codingProfile, luna, sessionPermission, sol, terra } from '../src/models.mjs';
 import {
-  delegateBadge, formatDuration, formatTokens, modelBadge, patch, permissionBadge, plainPreview, queueText, stateBadge, worktreeBadge,
+  delegateBadge, formatDuration, formatTokens, modelBadge, patch, permissionBadge, plainPreview, queueText, showStorageIssue, stateBadge, worktreeBadge,
 } from '../src/board/ui.mjs';
 import { diagnosticEntries, goalEntry, overviewEntries, recordEntries } from '../src/board/content.mjs';
 import { App, applyDocumentTheme, applyHostStyleVariables } from '../src/board/client.mjs';
@@ -320,6 +320,21 @@ test('host theme and CSS custom properties are applied to the document or provid
   assert.equal(root.style['--missing'], undefined);
   assert.equal(root.style.display, undefined);
   assert.equal(child.style['--font-sans'], 'system-ui');
+});
+
+test('board shows and clears storage failures independently of connection errors', t => {
+  const { elements } = mockDom(t, ['error', 'storage-warning']);
+  const warning = elements.get('storage-warning'), error = elements.get('error');
+  error.textContent = 'connection error';
+  showStorageIssue({ degraded:true, message:'database is locked' });
+  assert.equal(warning.hidden, false);
+  assert.match(warning.textContent, /预览尚未保存.*database is locked/);
+  showStorageIssue({ degraded:true, affectedTasks:2, message:'database is locked' });
+  assert.match(warning.textContent, /2 项任务的最新预览尚未保存/);
+  showStorageIssue();
+  assert.equal(warning.hidden, true);
+  assert.equal(warning.textContent, '');
+  assert.equal(error.textContent, 'connection error');
 });
 
 test('template dialog lists built-in and custom presets, copies a phrase and reports configuration errors', async t => {

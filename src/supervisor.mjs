@@ -14,6 +14,7 @@ import { runWorktreeJob } from './worktree-job.mjs';
 import { assertMergeSource, createWorktree, legacyWorktreePlan, planWorktree, removeWorktree, worktreeCwd, worktreeDestination, worktreeRepo } from './worktrees.mjs';
 import { executionHost, executionLocation, releaseTarget, remoteCwd, reserveTarget, sessionTitle } from './execution.mjs';
 import { readReviewPrompt, withoutReview } from './review.mjs';
+import { handoffDeadline } from './notices.mjs';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const dependencyHeader = '\n\n已验收的上游产出。以下内容供本任务引用。\n';
@@ -21,6 +22,7 @@ const maxDependencyContext = 12000;
 const maxRecentCommands = 5;
 const stoppedResult = (summary, evidence = '', next = '') => ({ outcome: 'blocked', summary: clip(summary), evidence: clip(evidence), next: clip(next) });
 const worktreeBlocked = error => stoppedResult('任务 Worktree 不可用。', error.message, '请反重力核对并恢复原 Worktree 后续跑。');
+const taskDraft = task => ({ ...task, events:[...(task.events ?? [])] });
 function canonicalPath(path) {
   try { return realWorkspacePath(path); } catch { return path; }
 }
@@ -116,6 +118,7 @@ export class Supervisor {
   constructor(store) {
     this.store = store; this.runs = new Map(); this.closing = false;
     this.acceptances = new Map(); this.repoAcceptances = new Map();
+    this.startRetries = new Map();
     this.idleMs = envTimeout('CODEX_RELAY_TURN_IDLE_MS', 1800000);
     this.commandIdleMs = envTimeout('CODEX_RELAY_COMMAND_IDLE_MS', 600000);
   }
@@ -283,11 +286,20 @@ export class Supervisor {
     }
     this.store.persist(t, false, discussion ? { key: t.runKey + '/question', speaker: '反重力', text: goal } : null);
     this.schedule();
-    return this.store.view(t);
+    return this.controlResult(t);
+  }
+
+  controlResult(task, detail = false) {
+    const view = this.store.view(task, detail);
+    const retry = this.startRetries.get(task.id);
+    if (task.status === 'queued' && retry) view.schedulingError = retry.message;
+    return view;
   }
 
   inspect(a) {
     const caller = owner(a);
+    if (a.waitForUser !== undefined && (!a.review || !a.expectedNotice || !a.id || typeof a.waitForUser !== 'boolean'))
+      throw Error('设置人工验收等待时须提供任务 ID、review: true 和当前 expectedNotice。');
     const visible = t => t && (t.origin === caller || t.delegateOrigin === caller);
     if (a.id) {
       const t = this.store.tasks.get(a.id);
@@ -301,7 +313,7 @@ export class Supervisor {
           throw Error('开始验收时请提供这笔任务的当前事件 ID。');
         const reviewPrompt = discussion ? readReviewPrompt() : null;
         const fields = discussion ? { reviewedRunKey:t.runKey } : { reviewedNoticeId:t.noticeId };
-        const reviewed = this.beginHandoff(t, fields);
+        const reviewed = this.beginHandoff(t, caller, fields, a.waitForUser);
         const result = this.store.view(reviewed, true, a);
         return discussion ? { ...result, reviewPrompt } : result;
       }
@@ -309,7 +321,7 @@ export class Supervisor {
         if (!actionableNotice(t) || !a.expectedNotice) throw Error('开始处理时请提供这笔任务的当前事件 ID。');
         if (noticeRecipient(t) !== caller) throw Error('这条通知应由当前负责的对话处理。');
         if (t.status === 'review' && !t.delegateOrigin) throw Error('主对话请使用 review: true 开始审核或验收。');
-        return this.store.view(this.beginHandoff(t), true, a);
+        return this.store.view(this.beginHandoff(t, caller), true, a);
       }
       return this.store.view(t, true, a);
     }
@@ -320,18 +332,31 @@ export class Supervisor {
     return { total:all.length, offset, tasks:all.slice(offset,offset+40).map(t => this.store.view(t)) };
   }
 
-  beginHandoff(task, fields = {}) {
-    const start = actionableNotice(task) && !task.handoffStartedAt;
-    if (!start && Object.entries(fields).every(([key, value]) => task[key] === value)) return task;
+  beginHandoff(task, caller, fields = {}, waitForUser) {
     const next = { ...task, ...fields };
-    if (start) {
-      Object.assign(next, { handoffState:'started', handoffStartedAt:now(), handoffReminderAt:null, handoffError:'' });
-      next.events = [...task.events];
-      this.store.log(next, 'handoff_started', '负责的对话已打开本轮结果并开始处理。');
+    let state = null;
+    if (actionableNotice(task)) {
+      const waiting = waitForUser ?? task.handoffState === 'waiting_user';
+      if (waiting && task.handoffState === 'waiting_user' && task.handoffSession === caller &&
+          task.handoffNoticeId === task.noticeId && Object.entries(fields).every(([key, value]) => task[key] === value)) return task;
+      const progress = Date.now();
+      const deadline = handoffDeadline(progress);
+      const handoffState = waiting ? 'waiting_user' : 'started';
+      Object.assign(next, { handoffState, handoffSession:caller, handoffNoticeId:task.noticeId,
+        handoffStartedAt:task.handoffStartedAt || new Date(progress).toISOString(),
+        handoffProgressAt:new Date(progress).toISOString(), handoffDeadlineAt:waiting ? null : new Date(deadline).toISOString(),
+        handoffReminderAt:null, handoffQuotaUntil:null, handoffError:'' });
+      if (task.handoffState !== handoffState) {
+        next.handoffReminders = 0;
+        next.events = [...task.events];
+        const event = !task.handoffStartedAt ? 'handoff_started' : waiting ? 'handoff_wait' : 'handoff_resumed';
+        this.store.log(next, event, waiting ? '按用户要求等待人工验收。' : '负责的对话已开始处理本轮结果。');
+      }
+      // An early manual review still allows the pending first delivery to finish.
+      if (waiting || task.handoffState === 'waiting_user' || task.delivery === 'sent' || task.delivery === 'failed')
+        state = { retryAt:!waiting && ['sent', 'failed'].includes(task.delivery) ? deadline : 0 };
     }
-    // Preserve the first delivery attempt when a manual check got here before agentapi returned.
-    this.store.persist(next, false, null, start && task.delivery === 'sent' ? { retryAt:0 } : null);
-    return next;
+    return this.store.persist(next, false, null, state);
   }
 
   adopt(a) {
@@ -533,16 +558,33 @@ export class Supervisor {
     const owners = this.store.writeOwners();
     for (const t of this.store.tasks.values()) {
       if (this.runs.size >= this.store.maxConcurrent) break;
-      if (t.status !== 'queued' || t.awaitingDelegate || this.runs.has(t.id)) continue;
+      if (t.status !== 'queued' || t.awaitingDelegate || this.runs.has(t.id) || this.startRetries.get(t.id)?.timer) continue;
       if (!t.host && !t.worktree && t.mode === 'write' && [...this.repoAcceptances.keys()].some(
         root => inside(root, t.cwd) || inside(t.cwd, root))) continue;
       if (this.store.pendingUpstreams(t).length || this.store.writeBlockers(t, owners).length) continue;
-      if (t.mode === 'write' && !t.worktree && !t.lease) owners.push(t);
-      t.lease = true;
-      t.status = 'starting'; t.current = t.recovering ? '核对退出前的执行记录' : '正在连接 Codex';
-      t.runStartedAt = now(); t.startedAt ??= t.runStartedAt; t.finishedAt = null;
-      t.durationMs ??= 0;
-      this.store.persist(t);
+      const started = now();
+      try {
+        this.store.persist({ ...t, lease:true, status:'starting',
+          current:t.recovering ? '核对退出前的执行记录' : '正在连接 Codex',
+          runStartedAt:started, startedAt:t.startedAt ?? started, finishedAt:null, durationMs:t.durationMs ?? 0 });
+      } catch (error) {
+        if (!Number.isInteger(error.errcode)) throw error;
+        // Dispatch/resume already committed the queue entry. Retry admission from
+        // that entry without issuing another control transition or starting a CLI.
+        const delay = Math.min(60000, 2 * (this.startRetries.get(t.id)?.delay ?? 500));
+        const retry = { delay, message:error.message };
+        console.error('[codex-relay] 排队任务启动写入失败，将重试', t.id, error.message);
+        retry.timer = setTimeout(() => {
+          retry.timer = null;
+          if (this.store.tasks.get(t.id)?.status !== 'queued') this.startRetries.delete(t.id);
+          this.schedule();
+        }, delay).unref();
+        this.startRetries.set(t.id, retry);
+        if ((error.errcode & 0xff) === 19) continue; // A row constraint can leave other tasks runnable.
+        break;
+      }
+      this.startRetries.delete(t.id);
+      if (t.mode === 'write' && !t.worktree && !owners.includes(t)) owners.push(t);
       void this.execute(t);
     }
   }
@@ -696,7 +738,15 @@ export class Supervisor {
       if (run.rpc) await run.rpc.close();
       await this.captureDelivery(t);
       this.runs.delete(t.id);
-      this.settle(t, false);
+      try {
+        this.settle(run.finished ? { ...t, turnPending:false } : t, false);
+      } catch (error) {
+        // The CLI has exited. A control waiter gets the write error; the durable
+        // stop intent can be settled by a retry or by recovery after restart.
+        console.error('[codex-relay] 执行结束状态写入失败', t.id, error.message);
+        closed(error);
+        return;
+      }
       closed();
       this.schedule();
     }
@@ -777,9 +827,9 @@ export class Supervisor {
       if (t.turnId && p.turn.id !== t.turnId) return;
       this.recordTurn(t, run, p.turn.id);
       run.finished = true;
-      t.turnPending = false;
       clearWatchdogs(run);
       if (!t.intent) {
+        t.turnPending = false;
         const text = p.turn.items?.filter(i => i.type === 'agentMessage').at(-1)?.text || run.final;
         t.savedOutcome = p.turn.status === 'completed' ? outcome(text) ||
           stoppedResult('Codex 已结束，交付结果需要核对。', text || '缺少结构化结果。')
@@ -861,10 +911,9 @@ export class Supervisor {
   }
 
   markStop(t, kind, details) {
+    this.store.persist({ ...t, intent:{ kind, details }, status:'stopping', current:'等待 Codex 停止写入' });
     const run = this.runs.get(t.id);
     if (run) clearWatchdogs(run);
-    t.intent = { kind, details }; t.status = 'stopping'; t.current = '等待 Codex 停止写入';
-    this.store.persist(t);
   }
 
   async interrupt(t, run) {
@@ -880,11 +929,18 @@ export class Supervisor {
     try { await run.ended; } finally { clearTimeout(timer); }
   }
 
-  settle(t, afterCrash) {
+  settle(task, afterCrash) {
+    const { task:next, notice, message } = this.settlement(taskDraft(task), afterCrash);
+    const live = this.store.persist(next, notice, message);
+    if (live.status === 'cancelled') this.cleanupFinishedWorktree(live);
+  }
+
+  settlement(t, afterCrash) {
     const intent = t.intent;
     if (t.runStartedAt) {
       t.finishedAt = afterCrash ? t.updated : now();
       const elapsed = Math.max(0, Date.parse(t.finishedAt) - Date.parse(t.runStartedAt));
+      if (t.modelUsage) t.modelUsage = structuredClone(t.modelUsage);
       this.store.modelBucket(t).durationMs += elapsed;
       t.durationMs = (t.durationMs ?? 0) + elapsed;
       delete t.runStartedAt;
@@ -917,12 +973,12 @@ export class Supervisor {
       t.status = 'blocked'; t.result = stoppedResult('执行意外停止。'); t.current = t.result.summary; notify = true;
     }
     t.savedOutcome = null; t.intent = null;
-    this.store.persist(t, notify, message);
-    if (t.status === 'cancelled') this.cleanupFinishedWorktree(t);
+    return { task:t, notice:notify, message };
   }
 
-  cleanupFinishedWorktree(t) {
-    if (!t.worktreePath || t.worktreeCleanedAt) return;
+  cleanupFinishedWorktree(task) {
+    if (!task.worktreePath || task.worktreeCleanedAt) return;
+    const t = taskDraft(task);
     try {
       removeWorktree(t);
       t.worktreeCleanedAt = now(); t.worktreeCleanupError = null;
@@ -1052,7 +1108,8 @@ export class Supervisor {
     return this.store.view(done, true);
   }
 
-  cancelQueuedDownstreams(root) {
+  queuedCancellations(root) {
+    const changes = [];
     const downstreams = new Map();
     for (const task of this.store.tasks.values()) {
       if (task.origin !== root.origin) continue;
@@ -1068,14 +1125,16 @@ export class Supervisor {
         if (visited.has(task.id)) continue;
         visited.add(task.id);
         if (task.status !== 'queued') continue;
-        this.settle({ ...task, events: [...task.events], delegateOrigin: null, awaitingDelegate: false,
-          intent: { kind: 'cancel', details } }, false);
+        changes.push(this.settlement({ ...taskDraft(task), delegateOrigin:null, awaitingDelegate:false,
+          intent:{ kind:'cancel', details } }, false));
       }
     }
+    return changes;
   }
 
   async control(a) {
-    const caller = owner(a), t = this.store.tasks.get(a.id);
+    const caller = owner(a);
+    let t = this.store.tasks.get(a.id);
     if (!t) throw Error('当前反重力对话没有这项派单。');
     const main = t.origin === caller;
     const discussion = t.kind === 'discussion';
@@ -1098,8 +1157,15 @@ export class Supervisor {
     if (a.mergeStrategy !== undefined && (a.action !== 'accept' || !t.worktree || !['merge', 'skip'].includes(a.mergeStrategy)))
       throw Error('mergeStrategy 仅用于 Worktree 任务的 accept，取值为 merge 或 skip。');
     if (a.action === 'claim' && t.delegateOrigin !== caller) {
-      await requireDirectChild(t.origin, caller);
+      const { origin, runKey } = t;
+      const version = this.store.taskVersion(a.id);
+      await requireDirectChild(origin, caller);
       if (this.closing) throw Error('反重力正在关闭，进度已保存。');
+      t = this.store.tasks.get(a.id);
+      if (!t || t.origin !== origin) throw Error('任务归属已变更，请重新检查任务。');
+      if (terminal.has(t.status)) throw Error('讨论已结束，无法认领。');
+      if (this.store.taskVersion(a.id) !== version && !(t.delegateOrigin === caller && t.runKey === runKey))
+        throw Error('讨论在认领期间已变更，请重新检查任务。');
     }
     if (a.expectedNotice && a.expectedNotice !== t.noticeId) throw Error('这条通知已过期，请检查任务的最新状态。');
     if (t.recoveryWorktree) {
@@ -1121,7 +1187,8 @@ export class Supervisor {
         throw Error('上次工作树验收需要恢复，请使用原事件重新提交验收。');
       return this.acceptanceResult(this.newAcceptanceAttempt(t, t.worktreeAcceptance.note), a.waitForMerge);
     }
-    const run = this.runs.get(t.id);
+    const live = t, run = this.runs.get(t.id);
+    t = taskDraft(live);
     if (a.action === 'claim') {
       if (terminal.has(t.status)) throw Error('讨论已结束，无法认领。');
       if (t.delegateOrigin === caller) return this.store.view(t, true);
@@ -1150,20 +1217,40 @@ export class Supervisor {
       if (t.status !== 'running' || !run || !a.note?.trim()) throw Error('补充指令需要运行中的 Codex 和指令内容。');
       run.idleTimer?.refresh();
       await run.rpc.request('turn/steer', { threadId: t.threadId, expectedTurnId: t.turnId, input: [{ type: 'text', text: a.note }] });
+      const current = this.store.tasks.get(a.id);
+      if (current?.origin !== caller || current.status !== 'running' || current.turnId !== t.turnId ||
+          current.runKey !== t.runKey || this.runs.get(a.id) !== run)
+        throw Error('指令返回时任务归属或轮次已变更，请检查最新状态。');
+      t = taskDraft(current);
       this.store.log(t, 'host', a.note); this.store.persist(t);
     } else if (a.action === 'cancel' || a.action === 'takeover') {
       const cascade = a.action === 'cancel' && a.cascade;
-      if (a.action === 'cancel' && terminal.has(t.status) || a.action === 'takeover' && t.status === 'host') {
-        if (t.status === 'cancelled') this.cleanupFinishedWorktree(t);
-        if (cascade) this.cancelQueuedDownstreams(t);
-        return this.store.view(t);
+      const alreadyStopped = a.action === 'cancel' ? terminal.has(t.status) : t.status === 'host';
+      const changes = cascade ? this.queuedCancellations(t) : [];
+      if (!alreadyStopped) {
+        if (terminal.has(t.status) || (a.action === 'takeover' && !t.lease)) throw Error('任务尚未获得工作目录，或已结束。');
+        if (t.status === 'stopping' && (run || t.intent?.kind !== a.action))
+          throw Error('正在停止 Codex，请待此次接手调用完成。');
+        if (discussion) { t.delegateOrigin = null; t.awaitingDelegate = false; }
+        if (t.status !== 'stopping') t.intent = { kind:a.action, details:a.note || '' };
+        if (run) {
+          t.status = 'stopping'; t.current = '等待 Codex 停止写入';
+          changes.unshift({ task:t });
+        } else changes.unshift(this.settlement(t, false));
       }
-      if (terminal.has(t.status) || (a.action === 'takeover' && !t.lease)) throw Error('任务尚未获得工作目录，或已结束。');
-      if (t.status === 'stopping') throw Error('正在停止 Codex，请待此次接手调用完成。');
-      if (discussion) { t.delegateOrigin = null; t.awaitingDelegate = false; }
-      this.markStop(t, a.action, a.note || '');
-      if (run) { void this.interrupt(t, run); await run.closed; } else this.settle(t, false);
-      if (cascade) this.cancelQueuedDownstreams(t);
+      const committed = this.store.persistAll(changes);
+      if (run && !alreadyStopped) {
+        clearWatchdogs(run);
+        void this.interrupt(live, run);
+        const error = await run.closed;
+        if (error) throw error;
+        if (live.origin !== caller) throw Error('任务归属已变更，请重新检查任务。');
+      }
+      for (const task of committed) if (task.status === 'cancelled') this.cleanupFinishedWorktree(task);
+      if (alreadyStopped) {
+        if (live.status === 'cancelled') this.cleanupFinishedWorktree(live);
+        return this.store.view(live);
+      }
       this.schedule();
     } else if (a.action === 'resume') {
       const reopening = t.status === 'done';
@@ -1180,7 +1267,7 @@ export class Supervisor {
         const profile = codingProfile(a.difficulty, a.effort, t, a.model);
         if (!t.modelUsage && (t.turns || t.durationMs)) this.store.modelBucket(t);
         // Old checkpoints lack the model needed to attribute resumed usage replays.
-        if (t.threadUsage) t.threadUsage.model ??= t.model;
+        if (t.threadUsage && !t.threadUsage.model) t.threadUsage = { ...t.threadUsage, model:t.model };
         Object.assign(t, profile);
       }
       const legacyAccess = sessionPermission({ mode:t.mode });
@@ -1221,8 +1308,8 @@ export class Supervisor {
       t.status = 'waiting_user'; t.current = clip(a.note); this.store.log(t, 'user', a.note); this.store.persist(t);
     } else if (a.action === 'accept') {
       if (t.status === 'done') {
-        if (t.mergeStatus === 'merged') await this.cleanupAcceptedWorktree(t);
-        return this.store.view(t);
+        if (t.mergeStatus === 'merged') await this.cleanupAcceptedWorktree(live);
+        return this.store.view(live);
       }
       if (t.status !== 'review') throw Error('只有 Codex 已交付并待验收的任务可以标为完成。');
       if (discussion && !a.note?.trim()) throw Error('结束讨论前，请写出主对话独立综合后的结论或仍存的分歧。');
@@ -1242,18 +1329,21 @@ export class Supervisor {
       this.store.log(accepted, 'accepted', accepted.current);
       this.store.persist(accepted, false, discussion ? { key:t.runKey+'/conclusion', speaker:'反重力', actor:'main', text:a.note } : null);
       this.schedule();
-      return this.store.view(accepted, true);
     } else throw Error('未知操作。');
-    return this.store.view(t, true);
+    return this.controlResult(live, true);
   }
 
   async stop() {
     this.closing = true;
     await Promise.allSettled(this.acceptances.values());
+    for (const retry of this.startRetries.values()) clearTimeout(retry.timer);
+    this.startRetries.clear();
     await Promise.all([...this.runs].map(async ([id, run]) => {
       const t = this.store.tasks.get(id);
       if (!t.intent && !t.savedOutcome) this.markStop(t, 'shutdown', '');
-      void this.interrupt(t, run); await run.closed;
+      void this.interrupt(t, run);
+      const error = await run.closed;
+      if (error) throw error;
     }));
   }
 }

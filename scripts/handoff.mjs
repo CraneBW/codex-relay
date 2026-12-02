@@ -34,11 +34,12 @@ async function handle(event) {
   const evidence = quotaEvidence(event);
   const idle = event.terminationReason === 'NO_TOOL_CALL' && event.fullyIdle === true &&
     event.executionNum === 0 && event.continuationActive !== true;
-  if (!evidence && !idle) return stop;
+  const error = /^ERROR$/i.test(event.terminationReason ?? '');
+  if (!error && !idle) return stop;
 
   const roots = Array.isArray(event.workspacePaths) ? event.workspacePaths.filter(path => typeof path === 'string') : [];
   const args = { origin, roots, hostProof: sign(origin, roots),
-    ...(evidence ? { kind: 'quota', evidence } : { kind: 'idle' }) };
+    ...(evidence ? { kind: 'quota', evidence } : { kind: error ? 'error' : 'idle' }) };
   const client = new WorkerClient(socketPath);
   try {
     const result = await client.request('handoffStop', args, AbortSignal.timeout(timeoutMs));

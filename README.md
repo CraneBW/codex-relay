@@ -99,7 +99,7 @@ SQLite 的 `tasks.sqlite` 位于 Antigravity 分配给该后台组件的持久�
 
 任务转入“等待反重力”或“等待验收”时，状态和通知一起提交到 SQLite。省略 `notifyGroup` 或传 `null` 的任务通过 `agentapi send-message` 独立异步回传，按到达的事件逐项验收。同一对话中填相同 `notifyGroup` 的任务合并回传短窗口内已就绪的结果，晚完成的任务随后送达。后台组件最多同时投递 4 条通知，每个对话最多可同时收到 2 条。失败后退避重试，主对话默认最多尝试 12 次，可通过环境变量 `CODEX_RELAY_NOTICE_MAX_ATTEMPTS` 设置。达到上限后任务的 `delivery` 为 `failed`，详情保留错误及活动记录。已失效的通知记录会被清理。极端情况下，宿主已收件但插件尚未来得及记录回执，重开会重送同一个事件 ID。接收方按事件 ID 和任务当前状态核对。外部命令的副作用由续跑时的现场检查确认。
 
-通知送达后，Relay 继续等负责的对话打开本轮结果。待验收、阻塞和 Astra 子代理回报会在缺少开始处理回执时，以同一事件 ID 逐步延长间隔补发。补发计划在重启后保留，处理已开始、事件已替换或任务已结束时停止。若反重力报告模型配额错误且提供重置时间，Relay 会等到配额重置后再尝试。原对话的下一次正常轮次也可以继续处理积压结果。面板分别显示通知投递、开始处理和补发时间。
+待验收、阻塞和 Astra 子代理回报按同一事件 ID 提醒。负责对话打开结果后有 15 分钟处理时间，可用 `CODEX_RELAY_HANDOFF_LEASE_MS` 调整。再次用 `review: true` 或 `acknowledge: true` 核对该事件会续期。对话报错、空闲或处理期限届满时，Relay 再次提示继续核对。配额错误附有重置时间时，提醒排在重置之后。重启沿用已保存的期限。用户指定亲自验收时，在审核调用中传入 `waitForUser: true` 和当前 `expectedNotice` 暂停催办；用户确认后可沿用原事件验收，或用 `waitForUser: false` 恢复核对。
 
 编码结果由原对话调用 `relay_inspect(id, review: true, expectedNotice)` 开始核对。阻塞或子代理收到 Astra 回报时，负责的对话用 `relay_inspect(id, acknowledge: true, expectedNotice)` 开始处理。验收需要在 `relay_control(action: 'accept')` 提交同一事件 ID 和实际核对依据。续跑可更换 `notifyGroup`，传 `null` 时本轮独立回传。
 

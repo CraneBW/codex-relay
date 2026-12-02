@@ -15,14 +15,17 @@ const choiceHash = label => createHash('sha256').update(label).digest('hex');
 const defaultDiscussionLimit = 8;
 const maxDiscussionLimit = 100;
 const discussionColumns = "message_key AS messageKey, speaker, body, at, CASE WHEN speaker='Astra Max' THEN 'astra' ELSE actor END AS actor";
+const previewFlushDelays = [250, 1000, 4000];
+const criticalBusyTimeout = 5000;
 export const clip = (value, size = 2400) => String(value ?? '').slice(0, size);
 export const tail = (value, size = 2400) => String(value ?? '').slice(-size);
 export const now = () => new Date().toISOString();
 export const noticeRecipient = task => task.delegateOrigin || task.origin;
 export const actionableNotice = task => task?.noticeId && (task.status === 'review' || task.status === 'blocked');
 const handoffFields = ['handoffState', 'handoffReminderAt', 'handoffStartedAt', 'handoffError',
-  'handoffSentAt', 'handoffReminders', 'handoffContinued'];
-function clearHandoff(task) {
+  'handoffSentAt', 'handoffReminders', 'handoffContinued', 'handoffSession', 'handoffNoticeId',
+  'handoffProgressAt', 'handoffDeadlineAt', 'handoffQuotaUntil'];
+export function clearHandoff(task) {
   for (const key of handoffFields) delete task[key];
 }
 export const taskLabel = task => task.nodeLabel || task.title;
@@ -126,6 +129,7 @@ const taskOrder = (a, b) => Number(terminal.has(a.status)) - Number(terminal.has
 
 export class Store {
   #syncMode = 'FULL';
+  #previewFailures = new Map();
   #persisted = new WeakMap();
   #diffs = new WeakMap();
   #coldDiffs = new Map();
@@ -149,7 +153,7 @@ export class Store {
     const concurrency = Number(process.env.CODEX_RELAY_MAX_CONCURRENT);
     this.maxConcurrent = Number.isSafeInteger(concurrency) && concurrency > 0 ? concurrency : 10;
     this.db.exec(`
-      PRAGMA busy_timeout=5000;
+      PRAGMA busy_timeout=${criticalBusyTimeout};
       PRAGMA journal_mode=WAL;
       PRAGMA synchronous=FULL;
       CREATE TABLE IF NOT EXISTS tasks (
@@ -260,6 +264,7 @@ export class Store {
       this.#coldDiffs.delete(task.id);
     }
     this.#topology = this.#global = this.#ordered = undefined;
+    this.#storageRecovered(removed);
     this.sequence++;
     this.changes.emit('change');
     this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
@@ -269,89 +274,112 @@ export class Store {
   close() {
     for (const timer of this.previewTimers.values()) clearTimeout(timer);
     this.previewTimers.clear();
+    this.#previewFailures.clear();
     this.db.close();
   }
 
   persist(task, notice = false, message = null, noticeState = null) {
-    this.#persist(task, notice, message, noticeState, false);
+    return this.#persist(task, notice, message, noticeState, false);
   }
 
   #sync(mode) {
     if (this.#syncMode === mode) return;
-    this.db.exec('PRAGMA synchronous=' + mode);
+    // A preview can be retried later. Waiting on a writer here would block every socket on the worker.
+    this.db.exec(`PRAGMA synchronous=${mode}; PRAGMA busy_timeout=${mode === 'NORMAL' ? 0 : criticalBusyTimeout}`);
     this.#syncMode = mode;
   }
 
+  taskVersion(id) {
+    return this.#persisted.get(this.tasks.get(id))?.version;
+  }
+
   #rememberCommit(task) {
-    this.#persisted.set(task, { status:task.status, noticeId:task.noticeId, delivery:task.delivery, lease:task.lease });
+    this.#persisted.set(task, { version:(this.#persisted.get(task)?.version ?? 0) + 1,
+      status:task.status, noticeId:task.noticeId, delivery:task.delivery, lease:task.lease });
   }
 
   #persist(task, notice, message, noticeState, streaming) {
-    const previous = this.#persisted.get(this.tasks.get(task.id));
-    const invalidatedNotice = !!previous?.noticeId && (task.status !== previous.status || task.noticeId !== previous.noticeId);
-    const resetHandoff = notice || !streaming && !actionableNotice(task) && (task.handoffState || task.handoffContinued);
-    const keys = resetHandoff ? ['updated', 'noticeId', 'delivery', 'deliveryError', ...handoffFields] : ['updated'];
-    const cwd = previous || task.host ? task.cwd : localWorkspace(task.cwd);
-    if (cwd !== task.cwd) keys.push('cwd');
-    const snapshot = keys.map(key => [key, Object.getOwnPropertyDescriptor(task, key)]);
-    const cold = this.#coldDiffs.get(task.id);
-    const split = streaming && typeof task.diff === 'string' && task.diff.length > 0;
-    let inTransaction = false;
+    return this.#commitTasks([{ task, notice, message, noticeState }], streaming)[0];
+  }
+
+  persistAll(changes) {
+    return this.#commitTasks(changes, false);
+  }
+
+  #commitTasks(changes, streaming) {
+    if (!changes.length) return [];
+    this.#sync(streaming ? 'NORMAL' : 'FULL');
+    this.db.exec('BEGIN IMMEDIATE');
+    let written;
     try {
-      this.#sync(streaming ? 'NORMAL' : 'FULL');
-      this.db.exec('BEGIN IMMEDIATE');
-      inTransaction = true;
-      if (cwd !== task.cwd) task.cwd = cwd;
-      task.updated = now();
-      if (resetHandoff) clearHandoff(task);
-      if (notice) {
-        task.noticeId = randomUUID();
-        task.delivery = 'pending';
-        task.deliveryError = '';
-        this.db.prepare('INSERT INTO notices(id, task_id, origin, status) VALUES(?,?,?,?)')
-          .run(task.noticeId, task.id, task.origin, task.status);
-      }
-      if (noticeState) this.db.prepare(`UPDATE notices SET delivered=coalesce(?,delivered),
-        attempts=coalesce(?,attempts),retry_at=? WHERE id=?`)
-        .run(noticeState.delivered ?? null, noticeState.attempts ?? null, noticeState.retryAt, task.noticeId);
-      if (message) this.db.prepare(`INSERT INTO discussion_messages(task_id,message_key,speaker,body,at,actor) VALUES(?,?,?,?,?,?)
-        ON CONFLICT(task_id,message_key) DO UPDATE SET body=excluded.body WHERE ?`)
-        .run(task.id, message.key, message.speaker, clip(message.text, 16000), task.updated,
-          message.actor ?? (message.speaker === 'Astra Max' ? 'astra' : 'main'), Number(!!message.amend));
-      if (split && task.diff !== cold) {
-        const diff = task.diff.isWellFormed() && !task.diff.includes('\0') ? task.diff : Buffer.from(task.diff, 'utf16le');
-        (this.#upsertDiff ??= this.db.prepare(`INSERT INTO task_diffs VALUES(?,?,?)
-          ON CONFLICT(id) DO UPDATE SET diff=excluded.diff, updated=excluded.updated`)).run(task.id, diff, Date.parse(task.updated));
-      } else if (!split && cold !== undefined) {
-        (this.#deleteDiff ??= this.db.prepare('DELETE FROM task_diffs WHERE id=?')).run(task.id);
-      }
-      const body = split ? { ...task, diff: undefined } : task;
-      (this.#upsertTask ??= this.db.prepare(
-        'INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET origin=excluded.origin, request_key=excluded.request_key, body=excluded.body'
-      )).run(task.id, task.origin, task.requestKey, JSON.stringify(body));
-      if (!streaming) {
-        (this.#deleteNotices ??= this.db.prepare('DELETE FROM notices WHERE task_id=? AND delivered<>0 AND (id IS NOT ? OR status<>?)'))
-          .run(task.id, task.noticeId ?? null, task.status);
-      }
+      written = changes.map(change => this.#writeTask(change, streaming));
       this.db.exec('COMMIT');
     } catch (error) {
-      if (inTransaction) { try { this.db.exec('ROLLBACK'); } catch { /* Preserve the write error. */ } }
-      for (const [key, descriptor] of snapshot) {
-        if (descriptor) Object.defineProperty(task, key, descriptor);
-        else delete task[key];
-      }
+      try { this.db.exec('ROLLBACK'); } catch { /* Preserve the write error. */ }
       throw error;
     }
-    clearTimeout(this.previewTimers.get(task.id));
-    this.previewTimers.delete(task.id);
-    if (split) this.#coldDiffs.set(task.id, task.diff);
-    else this.#coldDiffs.delete(task.id);
-    this.tasks.set(task.id, task);
-    this.#indexChange(task, !!message);
-    if (!streaming) this.#rememberCommit(task);
+
+    // The runner and its command callbacks retain these live objects. Publish only
+    // after the whole transaction commits, before waking any board or notice reader.
+    for (const { live, task, split, message } of written) {
+      for (const key of Object.keys(live)) if (!Object.hasOwn(task, key)) delete live[key];
+      Object.assign(live, task);
+      clearTimeout(this.previewTimers.get(task.id));
+      this.previewTimers.delete(task.id);
+      if (split) this.#coldDiffs.set(task.id, task.diff);
+      else this.#coldDiffs.delete(task.id);
+      this.tasks.set(task.id, live);
+      this.#indexChange(live, !!message);
+      if (!streaming) this.#rememberCommit(live);
+    }
+    const committed = written.map(change => change.live);
+    this.#storageRecovered(committed);
     this.sequence++;
     this.changes.emit('change');
-    if (notice || noticeState || invalidatedNotice) this.changes.emit('notice');
+    if (written.some(change => change.signalNotice)) this.changes.emit('notice');
+    return committed;
+  }
+
+  #writeTask({ task: proposed, notice, message, noticeState }, streaming) {
+    const live = this.tasks.get(proposed.id) ?? proposed;
+    const previous = this.#persisted.get(live);
+    const task = { ...proposed, updated: now() };
+    if (!previous && !task.host) task.cwd = localWorkspace(task.cwd);
+    const invalidatedNotice = !!previous?.noticeId && (task.status !== previous.status || task.noticeId !== previous.noticeId);
+    const resetHandoff = notice || !streaming && !actionableNotice(task) && (task.handoffState || task.handoffContinued);
+    const cold = this.#coldDiffs.get(task.id);
+    const split = streaming && typeof task.diff === 'string' && task.diff.length > 0;
+    if (resetHandoff) clearHandoff(task);
+    if (notice) {
+      task.noticeId = randomUUID();
+      task.delivery = 'pending';
+      task.deliveryError = '';
+      this.db.prepare('INSERT INTO notices(id, task_id, origin, status) VALUES(?,?,?,?)')
+        .run(task.noticeId, task.id, task.origin, task.status);
+    }
+    if (noticeState) this.db.prepare(`UPDATE notices SET delivered=coalesce(?,delivered),
+      attempts=coalesce(?,attempts),retry_at=? WHERE id=?`)
+      .run(noticeState.delivered ?? null, noticeState.attempts ?? null, noticeState.retryAt, task.noticeId);
+    if (message) this.db.prepare(`INSERT INTO discussion_messages(task_id,message_key,speaker,body,at,actor) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(task_id,message_key) DO UPDATE SET body=excluded.body WHERE ?`)
+      .run(task.id, message.key, message.speaker, clip(message.text, 16000), task.updated,
+        message.actor ?? (message.speaker === 'Astra Max' ? 'astra' : 'main'), Number(!!message.amend));
+    if (split && task.diff !== cold) {
+      const diff = task.diff.isWellFormed() && !task.diff.includes('\0') ? task.diff : Buffer.from(task.diff, 'utf16le');
+      (this.#upsertDiff ??= this.db.prepare(`INSERT INTO task_diffs VALUES(?,?,?)
+        ON CONFLICT(id) DO UPDATE SET diff=excluded.diff, updated=excluded.updated`)).run(task.id, diff, Date.parse(task.updated));
+    } else if (!split && cold !== undefined) {
+      (this.#deleteDiff ??= this.db.prepare('DELETE FROM task_diffs WHERE id=?')).run(task.id);
+    }
+    const body = split ? { ...task, diff: undefined } : task;
+    (this.#upsertTask ??= this.db.prepare(
+      'INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET origin=excluded.origin, request_key=excluded.request_key, body=excluded.body'
+    )).run(task.id, task.origin, task.requestKey, JSON.stringify(body));
+    if (!streaming) {
+      (this.#deleteNotices ??= this.db.prepare('DELETE FROM notices WHERE task_id=? AND (id IS NOT ? OR status<>?)'))
+        .run(task.id, task.noticeId ?? null, task.status);
+    }
+    return { live, task, split, message, signalNotice:notice || noticeState || invalidatedNotice };
   }
 
   pruneAdoptionBindings() {
@@ -459,7 +487,9 @@ export class Store {
         }
         if (task.kind === 'discussion' && task.status === 'review') delete task.reviewedRunKey;
         delete task.reviewedNoticeId;
+        const waitingForUser = task.status === 'review' && task.handoffState === 'waiting_user';
         clearHandoff(task);
+        if (waitingForUser) task.handoffState = 'waiting_user';
         task.events = [...task.events];
         this.log(task, 'adopted', `已由对话 ${newOrigin} 从原对话 ${fromOrigin} 接管`);
         if (task.noticeId && updateNotice.run(newOrigin, task.id, task.noticeId, task.status).changes > 0) {
@@ -489,6 +519,7 @@ export class Store {
       this.#indexChange(task, false);
       this.#rememberCommit(task);
     }
+    this.#storageRecovered(tasks);
     this.sequence++;
     this.changes.emit('change');
     if (pendingNotices) this.changes.emit('notice');
@@ -499,13 +530,37 @@ export class Store {
     // Batch streaming stdout. Command completion, ownership and notices still commit immediately.
     this.#invalidateView(task);
     if (this.previewTimers.has(task.id)) return;
+    this.#schedulePreview(task, 0);
+  }
+
+  #schedulePreview(task, attempt) {
+    // After the last retry, only a new output event or an authoritative write will attempt to save again.
+    const delay = this.#previewFailures.has(task.id) && attempt === 0 ? previewFlushDelays.at(-1) : previewFlushDelays[attempt];
     this.previewTimers.set(task.id, setTimeout(() => {
       this.previewTimers.delete(task.id);
+      const current = this.tasks.get(task.id);
+      if (current && current !== task) return;
       const committed = this.#persisted.get(task);
       const streaming = task.status === 'running' && committed?.status === task.status &&
         committed.noticeId === task.noticeId && committed.delivery === task.delivery && committed.lease === task.lease;
-      this.#persist(task, false, null, null, streaming);
-    }, 250));
+      if (attempt && !streaming) return;
+      try {
+        this.#persist(task, false, null, null, streaming);
+      } catch (error) {
+        if (!this.#previewFailures.has(task.id)) {
+          const issue = { degraded:true, operation:'preview', taskId:task.id, since:now(), message:clip(error.message, 450) };
+          this.#previewFailures.set(task.id, issue);
+          this.changes.emit('storage', issue);
+        }
+        if (streaming && attempt + 1 < previewFlushDelays.length) this.#schedulePreview(task, attempt + 1);
+      }
+    }, delay));
+  }
+
+  #storageRecovered(tasks) {
+    if (!this.#previewFailures.size) return;
+    for (const task of tasks) this.#previewFailures.delete(task.id);
+    if (!this.#previewFailures.size) this.changes.emit('storage', { degraded:false });
   }
 
   log(task, kind, text) {
@@ -565,11 +620,13 @@ export class Store {
       const finish = () => {
         clearTimeout(timer);
         this.changes.off('change', finish);
+        this.changes.off('storage', finish);
         signal.removeEventListener('abort', finish);
         resolve();
       };
       const timer = setTimeout(finish, 20000);
       this.changes.once('change', finish);
+      this.changes.once('storage', finish);
       signal.addEventListener('abort', finish, { once: true });
     });
   }
@@ -629,7 +686,9 @@ export class Store {
       ...sessionPermission({ mode }, task),
       kind: task.kind || 'execution', status, current: clip(current, 400), updated, created, delivery,
       ...(task.handoffState ? { handoffState: task.handoffState, handoffReminderAt: task.handoffReminderAt ?? null,
-        handoffStartedAt: task.handoffStartedAt ?? null, handoffError: task.handoffError ?? '' } : {}),
+        handoffStartedAt: task.handoffStartedAt ?? null, handoffError: task.handoffError ?? '',
+        ...(task.handoffNoticeId ? { handoffSession:task.handoffSession, handoffNoticeId:task.handoffNoticeId,
+          handoffProgressAt:task.handoffProgressAt, handoffDeadlineAt:task.handoffDeadlineAt ?? null } : {}) } : {}),
       delegateOrigin: task.delegateOrigin || null, awaitingDelegate: !!task.awaitingDelegate, hasHandoff: !!task.handoff?.note,
       graphId: task.graphId ?? null, graphTitle: task.graphTitle ?? null, nodeLabel: task.nodeLabel ?? null,
       dependsOn: task.dependsOn || [], waitInfo: this.waitInfo(task, snapshot), holdsWriteLock: holdsWriteLock(task),
@@ -834,11 +893,13 @@ export class Store {
     filter = 'all', query = '', workspace, workspaceHost, includeGraphs = true, summaryOnly = false, autoSelect = false,
     knownRevision, templatesVersion, knownDiffKey, includeDiff = true } = {}) {
     const total = this.tasks.size;
-    if (summaryOnly) return { total };
+    const issue = this.#previewFailures.values().next().value;
+    const storage = issue ? { storage:{ ...issue, affectedTasks:this.#previewFailures.size } } : {};
+    if (summaryOnly) return { total, ...storage };
 
     const incremental = autoSelect || knownRevision !== undefined || templatesVersion !== undefined || knownDiffKey !== undefined;
     const { templatesVersion:version, templates, templateError } = templateSnapshot();
-    const metadata = { revision:this.revision, total, offset };
+    const metadata = { revision:this.revision, total, offset, ...storage };
     if (!incremental || version !== templatesVersion) {
       metadata.templates = templates.map(entry => ({ ...entry }));
       if (templateError) metadata.templateError = templateError;

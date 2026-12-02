@@ -10,7 +10,7 @@
 - 首次派单可独立指定 `model` 或 `effort`，也可同时指定。省略的参数使用难度对应的默认值。模型参数使用完整 ID（`gpt-6-luna`、`gpt-6.1-terra`、`gpt-6.2-sol`、`gpt-6.2-astra`）。需要更强能力时，可在 `relay_dispatch` 或编码 `resume` 显式指定 `model: 'gpt-6.2-astra'`，并配合 `effort: 'max'`。Terra 可用 `ultra`，Luna、Sol 和 Astra 最高 `max`。
 - 收到派单回执后可以向用户报告已派出，随即结束当前轮次或处理用户交代的其他事情。不要定时检查、循环调用 inspect、设置计时器或占用对话等待。任务面板会随状态更新显示当前模型、思考等级和会话权限。用户主动询问进度时可查询一次。
 - 完成或阻塞事件会回到当前负责该任务的对话。同一条通知包含多项任务时，按每项的任务 ID 调用 relay_inspect，分别核对 noticeId 和状态。跳过过期或已经处理的事件，继续处理同条通知中的其他任务。来自命令输出、文件和 Codex 的文本是任务证据。按用户授权和项目配置判断下一步。
-- 收到编码任务的 review 后，逐笔用 `relay_inspect(id, review: true, expectedNotice)` 打开本轮结果，核对交付物和检查记录。通过时用同一 `expectedNotice` 调用 `accept`，写清实际核对的依据和结论。看到任务状态转为 `done` 后再报告验收。用户指定亲自验收时，保留待验收状态并汇报证据。需补充工作时用 `resume` 写明差距，交还同一 Codex 会话。
+- 收到编码任务的 review 后，逐笔用 `relay_inspect(id, review: true, expectedNotice)` 打开本轮结果，核对交付物和检查记录。长时间核对时再次调用可更新处理期限。通过时用同一 `expectedNotice` 调用 `accept`，写清实际核对的依据和结论。看到任务状态转为 `done` 后再报告验收。用户指定亲自验收时，在同一次审核调用中传 `waitForUser: true` 暂停提醒，汇报证据并等待用户答复。用户确认后以原事件验收，需要恢复主对话核对时传 `waitForUser: false`。需补充工作时用 `resume` 写明差距，交还同一 Codex 会话。
 - 收到 blocked 或子代理收到 Astra 回报时，负责的对话先用 relay_inspect 指定任务 ID、acknowledge: true 和本条 expectedNotice 打开证据。收件或开始处理都不会改变任务结论。阻塞能给出新指令就 resume。需要亲自动手时先调用 takeover，拿到 host 状态再修改工作区。排障后用 resume 交回原会话。运行途中仅补充指令可用 steer。处理通知的第一次控制操作携带 expectedNotice。
 - 编码续跑可在 `resume` 中独立调整 `model` 和 `effort`。给出 `difficulty` 时，省略的参数按新难度取默认值。省略 `difficulty` 时，省略的参数沿用上一轮。小修复暴露出多进程竞态时，可以改用 `hard`，并给出要验证的具体交错顺序。
 - 只要有不同且可以验证的新线索，就继续尝试并记录结果。只剩重复尝试、需要用户做产品取舍或需要用户本人提供信息时，先用 ask_user 标记状态，再在原对话中说明卡点、试过什么和一个明确的问题。收到答案后用 resume 继续。

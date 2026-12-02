@@ -89,6 +89,7 @@ register('relay_discuss', '邀请 Astra Max 讨论实验、结果或方案。在
 register('relay_inspect', '读取本对话派发或当前委托给本对话的任务。省略 id 查看列表，指定 id 查看结果、证据与活动。按事件或用户请求查询。', {
   id:taskId.optional(), offset:z.number().int().nonnegative().optional(),
   review:z.boolean().optional().describe('由当前负责的主对话开始核对。编码任务使用 true 和当前事件 expectedNotice 开始逐项验收，Astra 讨论交回后使用 true 开始审核。'),
+  waitForUser:z.boolean().optional().describe('用户指定亲自验收时，与 review: true 和当前 expectedNotice 一起传 true 暂停催办。传 false 恢复主对话审核。'),
   acknowledge:z.boolean().optional().describe('负责的对话开始处理阻塞或子代理讨论回报时使用 true，并提供该任务当前的 expectedNotice。'),
   expectedNotice:taskId.optional().describe('从通知进入时可填写当前事件 ID。'), ...discussionWindow, ...context,
 }, 'inspect');
