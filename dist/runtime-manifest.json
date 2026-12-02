@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "version": "0.3.0",
-  "buildId": "596ab524e8254cff1d38597d6afe428c149db46e3aeed48528ecb68603357ef2",
+  "buildId": "2ae4a0206fb4fd091170d62a15385172eba33cf08bc5ce9ca0e4ac76540c4d37",
   "files": {
     "README.en.md": "bdd1370ca92703ecd6acfa007a18ac42d5edde1b7a9ab0dc931e86ff1f7e812e",
     "README.md": "00269396691460d8a1820fa4f0992e91ab78bc3795e8a26330ec3daf5f64053f",
@@ -28,7 +28,7 @@
     "scripts/doctor-runtime.mjs": "5a1c9d63c3fa2cc1d9f05bd51b6d10af4704e2dede3cf76062f56536a2ec36bf",
     "scripts/doctor.mjs": "4de7b65c213c9da6f88a77e80213c5764d3cb9148a52eb40a8111011ad8fa03a",
     "scripts/handoff.mjs": "bb3bcb35fd2011b4613c710eef05793f3067dbf77144a35f76df8396150a513f",
-    "scripts/install-transaction.mjs": "1cd4287e414e23c46706703c94763ff17721588bab8a931ae8764a73379a385d",
+    "scripts/install-transaction.mjs": "c631167864b2d859a9e447fdcf5268ad1c427b1ea7fe9f14efa4c2ff324e3d52",
     "scripts/install.mjs": "ea5806efec8506c03e376ccd2c77d9e809ad0b4cf15edf0041ed8dd7d99fbb7c",
     "scripts/package.mjs": "459fe3d80145cc07d4992dcc919f40508282baba889e6e30040d2a4f88bcb531",
     "scripts/recovery.mjs": "486363110965c703aac2de340981713061384b32472b7714bdefb2941e3e65fc",
