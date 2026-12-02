@@ -24,7 +24,7 @@ ssh_fixture = TEMP / 'fixture-ssh'
 ssh_fixture.write_text('''#!/usr/bin/env python3
 import os, sys
 host, command = sys.argv[-2:]
-if host == 'fixture-offline':
+if host == 'fixture-offline' or (host == 'fixture-partition' and os.path.exists(os.path.join(os.environ['RELAY_FIXTURE'], 'partition-active'))):
     print('test host unavailable', file=sys.stderr)
     sys.exit(255)
 if host == 'fixture-no-codex':
@@ -1714,6 +1714,38 @@ def check_remote(m):
     print('PASS SSH transport, target path quoting, native name once, stable resume and no fallback on failure')
 
 
+
+def check_target_coordination(m):
+    directory = PROJECT / "cross-host-writers"
+    child = directory / "child"
+    child.mkdir(parents=True)
+    offline = TEMP / "partition-active"
+    def dispatch(key, goal, cwd, host=None, mode="write"):
+        args = dict(requestKey=key, title=key, goal=goal, cwd=str(cwd), mode=mode)
+        if host: args["host"] = host
+        return m.scoped("relay_dispatch", args)["id"]
+    owner = dispatch("cross-owner", "HOLD IGNORE_INTERRUPT", directory, "fixture-partition")
+    until(lambda: m.inspect(owner)["status"] == "running")
+    waiting = dispatch("cross-wait", "QUICK", child)
+    reader = dispatch("cross-reader", "QUICK", child, "fixture-independent", "read")
+    until(lambda: m.inspect(waiting)["status"] == "queued" and (m.inspect(waiting).get("waitInfo") or {}).get("kind") == "write_lock")
+    until(lambda: m.inspect(reader)["status"] == "review")
+    m.control(reader, "accept")
+    offline.touch()
+    try:
+        pending = m.control(owner, "takeover")
+        assert pending["status"] == "blocked" and pending["holdsWriteLock"] and "停写待确认" in pending["current"], pending
+        assert m.inspect(waiting)["status"] in ("queued", "starting")
+    finally:
+        offline.unlink(missing_ok=True)
+    taken = m.control(owner, "takeover")
+    assert taken["status"] == "host" and taken["holdsWriteLock"]
+    assert m.control(owner, "cancel")["status"] == "cancelled"
+    until(lambda: m.inspect(waiting)["status"] == "review", timeout=14)
+    m.control(waiting, "accept")
+    print("PASS local/SSH target writer exclusion, independent reader, partitioned stop and confirmed reconnect")
+
+
 def check_adopt(m):
     old_origin = str(uuid.uuid4())
     new_origin = str(uuid.uuid4())
@@ -2181,6 +2213,7 @@ def check():
         check_discussion_history(m)
         check_review_prompt(m)
         check_remote(m)
+        check_target_coordination(m)
         worker.terminate(); worker.wait(timeout=10)
         ENV.update(CODEX_RELAY_MAX_CONCURRENT='2', CODEX_RELAY_NOTICE_MAX_ATTEMPTS='2')
         worker = start_worker()

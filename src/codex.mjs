@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { tail } from './store.mjs';
 import { version } from './version.mjs';
-import { sshCommand, sshCwdPrefix } from './execution.mjs';
+import { sshCommand, sshCwdPrefix, targetCommand, targetPrefix } from './execution.mjs';
 
 export const resultSchema = {
   type: 'object', additionalProperties: false,
@@ -35,12 +35,12 @@ Only the delegated scope is authorized. Keep commands bound to this run and avoi
 When recovering an interrupted run, inspect existing files, processes and test output before repeating a step.`;
 
 export class Codex {
-  constructor(cwd, onMessage, onExit, onActivity, host = null) {
+  constructor(cwd, onMessage, onExit, onActivity, host = null, lease = null) {
     this.id = 0;
     this.pending = new Map();
     this.stderr = '';
-    this.host = host;
-    const command = host ? sshCommand(host, cwd) : {
+    this.host = host; this.guarded = !!lease;
+    const command = lease ? targetCommand(host, cwd, lease.id, lease.targetEpoch, 'run', lease.targetId, lease.targetAttempt) : host ? sshCommand(host, cwd) : {
       file: process.env.CODEX_RELAY_CODEX || 'codex', args: ['app-server', '--listen', 'stdio://'],
     };
     // Linux clears the worker's pipes on exit. The parent-death signal also covers an active CLI
@@ -54,6 +54,14 @@ export class Codex {
     this.child.stdin.on('error', () => {});
     this.lines = createInterface({ input: this.child.stdout });
     this.lines.on('line', line => {
+      if (lease && !this.targetStatus && line.startsWith(targetPrefix)) {
+        try {
+          const info = JSON.parse(line.slice(targetPrefix.length));
+          this.targetStatus = info.status; this.targetOwner = info.owner; this.targetId = info.targetId;
+          if (info.status === 'ready') this.cwd = info.cwd;
+        } catch { /* initialization requires a valid target receipt */ }
+        return;
+      }
       if (host && !this.cwd && line.startsWith(sshCwdPrefix)) {
         const path = Buffer.from(line.slice(sshCwdPrefix.length), 'base64').toString('utf8').replace(/\n$/, '');
         if (path.startsWith('/')) this.cwd = path;
@@ -113,6 +121,7 @@ export class Codex {
   async init() {
     await this.request('initialize', { clientInfo: { name: 'antigravity_codex_relay', version },
       capabilities: { experimentalApi: true } });
+    if (this.guarded && (this.targetStatus !== 'ready' || !this.targetId)) throw this.error('写锁','缺少目标机写锁回执。');
     if (this.host && !this.cwd) throw this.error('工作目录', '目标机没有返回实际工作目录。');
     this.send({ method: 'initialized' });
   }
@@ -127,7 +136,12 @@ export class Codex {
       this.closing = (async () => {
         this.child.stdin.end();
         this.killGroup('SIGTERM');
-        const timer = setTimeout(() => this.killGroup('SIGKILL'), 2000);
+        const timer = setTimeout(() => {
+          this.killGroup('SIGKILL');
+          // A detached target group can still hold its original pipes after a launcher crash.
+          // Finish this transport so the supervisor can reconnect and fence that group.
+          this.child.stdout.destroy(); this.child.stderr.destroy(); this.child.stdin.destroy();
+        }, 2000);
         try { await this.ended; } finally { clearTimeout(timer); }
         // The CLI can exit before a child in its dedicated process group notices TERM.
         this.killGroup('SIGKILL');

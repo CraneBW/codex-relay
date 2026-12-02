@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { promisify } from 'node:util';
+import test from 'node:test';
+import { releaseTarget, reserveTarget, targetCommand, targetPrefix } from '../src/execution.mjs';
+
+const execute = promisify(execFile);
+function fixture(t) {
+  const tmp = realpathSync(mkdtempSync(join(tmpdir(),'relay-target-')));
+  const project = join(tmp,'work'), sub = join(project,'sub'), peer = join(tmp,'peer');
+  mkdirSync(sub,{recursive:true}); mkdirSync(peer);
+  const alias = join(tmp,'alias'); symlinkSync(project,alias);
+  const ssh = join(tmp,'ssh');
+  writeFileSync(ssh,'#!/bin/sh\nfor command; do :; done\nexec /bin/sh -c "$command"\n',{mode:0o700});
+  const env = { CODEX_RELAY_TARGET_DATA:join(tmp,'registry'), CODEX_RELAY_SSH:ssh };
+  const previous = Object.fromEntries(Object.keys(env).map(key=>[key,process.env[key]]));
+  Object.assign(process.env,env);
+  t.after(() => {
+    for (const [key,value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    rmSync(tmp,{recursive:true,force:true});
+  });
+  async function ask(host,cwd,id,epoch,action) {
+    const {file,args} = targetCommand(host,cwd,id,epoch,action);
+    const {stdout} = await execute(file,args);
+    return JSON.parse(stdout.trim().slice(targetPrefix.length));
+  }
+  return {tmp,project,sub,peer,alias,ask};
+}
+
+test('different senders, host aliases, symlinks and renamed paths share target leases', async t => {
+  const {tmp,project,sub,peer,alias,ask} = fixture(t);
+  const results = await Promise.all([ask('arch-a',sub,'a',1,'reserve'),ask('arch-b',alias,'b',1,'reserve')]);
+  assert.deepEqual(results.map(x=>x.status).sort(), ['busy','held']);
+  const winner = results[0].status === 'held' ? 'a' : 'b';
+  await assert.rejects(reserveTarget(project,'merge/branch',1),/占用/);
+  await reserveTarget(peer,'merge/peer',1);
+  const renamed = join(tmp,'moved'); renameSync(project,renamed);
+  assert.equal((await ask(null,renamed,'c',1,'reserve')).status,'busy');
+  await releaseTarget(renamed,winner,1);
+  await reserveTarget(renamed,'merge/branch',1);
+  await reserveTarget(renamed,'merge/branch',1);
+  await releaseTarget(renamed,'merge/branch',1);
+  await releaseTarget(renamed,'merge/branch',1);
+  await assert.rejects(reserveTarget(renamed,'merge/branch',1),/旧执行代次/);
+  await reserveTarget(renamed,'merge/branch',2);
+  await assert.rejects(releaseTarget(renamed,'merge/branch',1),/旧操作/);
+  assert.equal((await ask('arch-b',renamed,'other',1,'reserve')).status,'busy');
+});
+
+test('a crashed target helper leaves an identifiable group that a reconnect can stop and release', async t => {
+  const {tmp,project,ask} = fixture(t);
+  const cli = join(tmp,'fixture-cli');
+  writeFileSync(cli,'#!/bin/sh\ntrap "" TERM\nwhile :; do sleep 1; done\n',{mode:0o700});
+  const {file,args} = targetCommand('arch-a',project,'old-run',1,'run');
+  const wrapper = spawn(file,args,{env:{...process.env,CODEX_RELAY_CODEX:cli},stdio:['ignore','pipe','pipe']});
+  const exited = once(wrapper,'exit');
+  const lines = createInterface({input:wrapper.stdout});
+  try {
+    const [line] = await once(lines,'line');
+    assert.equal(JSON.parse(line.slice(targetPrefix.length)).status,'ready');
+    wrapper.kill('SIGKILL'); await exited;
+    assert.equal((await ask(null,project,'new-run',1,'reserve')).status,'busy');
+    const receipt = await ask('arch-b',project,'old-run',1,'stop');
+    assert.equal(receipt.status,'stopped'); assert.equal(receipt.held,true);
+    const wrong = targetCommand('arch-b',project,'old-run',1,'release','other-target');
+    await assert.rejects(execute(wrong.file,wrong.args),/身份已改变/);
+    const copied = targetCommand(null,project,'old-run',1,'release',receipt.targetId,'stale-launch-at-same-epoch');
+    await assert.rejects(execute(copied.file,copied.args),/执行凭据不匹配/);
+    assert.equal((await ask(null,project,'new-run',1,'reserve')).status,'busy');
+    await releaseTarget(project,'old-run',1);
+    await reserveTarget(project,'new-run',1);
+  } finally {
+    wrapper.kill(); lines.close();
+    await ask(null,project,'old-run',1,'release').catch(()=>{});
+  }
+});

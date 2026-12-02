@@ -5,7 +5,7 @@ import {
 import { diagnosticEntries, goalEntry, overviewEntries, recordEntries } from './content.mjs';
 import { discussionEntries } from './discussion.mjs';
 import { diffEntries, hasDiff, resumeDiff } from './diff.mjs';
-import { executionLocation } from '../execution.mjs';
+import { executionLocation } from '../execution-location.mjs';
 
 const tabsFor = {
   execution: [['overview', '概览'], ['goal', '目标'], ['records', '执行记录'], ['diagnostic', '详细信息']],

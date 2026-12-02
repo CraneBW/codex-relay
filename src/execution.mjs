@@ -1,3 +1,11 @@
+import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const runFile = promisify(execFile);
+const targetFile = fileURLToPath(new URL('./target-runner.cjs', import.meta.url));
+let targetSource;
 export function executionHost(value) {
   if (value == null || value === 'local') return null;
   if (typeof value !== 'string' || value.length > 140 ||
@@ -19,7 +27,7 @@ export function sessionTitle(title, date) {
   return `反重力派出_${stamp}_${name}`;
 }
 
-export const executionLocation = task => `${task.host ? task.host + ':' : ''}${task.executionCwd || task.cwd}`;
+export { executionLocation } from './execution-location.mjs';
 
 export const sshCwdPrefix = 'CODEX_RELAY_CWD ';
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -40,8 +48,45 @@ pwd -P | base64 | tr -d '\\r\\n'
 printf '\\n'
 exec "$codex" app-server --listen stdio://`;
 
-export function sshCommand(host, cwd) {
+function sshExec(host, command) {
   return { file: process.env.CODEX_RELAY_SSH || 'ssh',
     args: ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=10',
-      '-o', 'ServerAliveCountMax=2', '--', host, `/bin/sh -c ${quote(launch)} codex-relay ${quote(cwd)}`] };
+      '-o', 'ServerAliveCountMax=2', '--', host, command] };
 }
+
+
+export function sshCommand(host, cwd) {
+  return sshExec(host, `/bin/sh -c ${quote(launch)} codex-relay ${quote(cwd)}`);
+}
+
+export const targetPrefix = 'CODEX_RELAY_TARGET ';
+export function targetCommand(host, cwd, id, epoch, action, targetId = '', attempt = '') {
+  const args = [action, id, String(epoch), cwd, targetId, attempt];
+  if (!host) return {file:process.execPath, args:['--no-warnings', targetFile, ...args]};
+  targetSource ??= readFileSync(targetFile, 'utf8');
+  const shell = `
+PATH="\${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH
+if ! command -v node >/dev/null 2>&1; then echo '目标机写租约需要 Node.js 22.13 或更新版本。' >&2; exit 69; fi
+if [ "$1" = run ] && ! command -v "\${CODEX_RELAY_CODEX:-codex}" >/dev/null 2>&1; then echo '目标机找不到 Codex CLI' >&2; exit 69; fi
+exec node --no-warnings -e ${quote(targetSource)} codex-relay-target "$@"`;
+  return sshExec(host, `/bin/sh -c ${quote(shell)} codex-relay ${args.map(quote).join(' ')}`);
+}
+
+async function targetControl(host, cwd, id, epoch, action, targetId, attempt) {
+  const command = targetCommand(host, cwd, id, epoch, action, targetId, attempt);
+  try {
+    const {stdout} = await runFile(command.file, command.args, { timeout:12000, maxBuffer:65536, killSignal:'SIGKILL' });
+    const line = stdout.split('\n').find(line => line.startsWith(targetPrefix));
+    const answer = line && JSON.parse(line.slice(targetPrefix.length));
+    if (answer?.status === 'busy') throw Error('目标机目录有写任务占用：' + answer.owner);
+    if (answer?.status !== (action === 'reserve' ? 'held' : 'stopped')) throw Error('缺少目标机写锁回执。');
+  } catch (error) {
+    throw Error(String(error.stderr || (error.killed ? '目标机写锁请求超时。' : error.code || error.message)).trim().slice(-800));
+  }
+}
+
+export const stopTarget = (task, action = 'stop') =>
+  targetControl(task.host, task.executionCwd || task.cwd, task.id, task.targetEpoch, action, task.targetId, task.targetAttempt);
+export const reserveTarget = (cwd, id, epoch) => targetControl(null, cwd, id, epoch, 'reserve');
+export const releaseTarget = (cwd, id, epoch) => targetControl(null, cwd, id, epoch, 'release');

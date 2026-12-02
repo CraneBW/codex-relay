@@ -230,7 +230,7 @@ export class Store {
     const referenced = new Set();
     for (const task of this.tasks.values())
       if (!terminal.has(task.status)) for (const id of task.dependsOn || []) referenced.add(id);
-    return [...this.tasks.values()].filter(task => terminal.has(task.status) && !referenced.has(task.id) &&
+    return [...this.tasks.values()].filter(task => terminal.has(task.status) && !task.targetReleasePending && !referenced.has(task.id) &&
       Date.parse(task.updated) < cutoff);
   }
 
@@ -649,7 +649,7 @@ export class Store {
   writeBlockers(task, owners) {
     if (task.mode !== 'write' || task.worktree) return [];
     return (owners ?? this.writeOwners()).filter(other => !other.worktree && other.id !== task.id &&
-      (other.host ?? null) === (task.host ?? null) && (task.host || inside(task.cwd, other.cwd) || inside(other.cwd, task.cwd)));
+      (other.host ?? null) === (task.host ?? null) && (inside(task.cwd, other.cwd) || inside(other.cwd, task.cwd)));
   }
 
   queueSnapshot() {
@@ -673,6 +673,7 @@ export class Store {
     snapshot ??= this.queueSnapshot();
     const conflicts = this.writeBlockers(task, snapshot.owners);
     if (conflicts.length) return { kind: 'write_lock', blockers: conflicts.map(t => ({ ...reference(t), cwd: t.cwd, ...(t.host ? { host: t.host } : {}) })) };
+    if (task.targetBlocker) return { kind:'write_lock', blockers:[{ id:task.targetBlocker, label:'目标机目录写锁', status:'held' }] };
     if (task.awaitingDelegate) return { kind: 'awaiting_delegate', blockers: [] };
     return snapshot.concurrency;
   }

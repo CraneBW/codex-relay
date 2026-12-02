@@ -12,7 +12,7 @@ import { conversationWorkspacePaths, requireDirectChild } from './lineage.mjs';
 import { renderTemplate } from './templates.mjs';
 import { runWorktreeJob } from './worktree-job.mjs';
 import { assertMergeSource, createWorktree, legacyWorktreePlan, planWorktree, removeWorktree, worktreeCwd, worktreeDestination, worktreeRepo } from './worktrees.mjs';
-import { executionHost, executionLocation, releaseTarget, remoteCwd, reserveTarget, sessionTitle } from './execution.mjs';
+import { executionHost, executionLocation, releaseTarget, remoteCwd, reserveTarget, sessionTitle, stopTarget } from './execution.mjs';
 import { readReviewPrompt, withoutReview } from './review.mjs';
 import { handoffDeadline } from './notices.mjs';
 
@@ -119,6 +119,7 @@ export class Supervisor {
     this.store = store; this.runs = new Map(); this.closing = false;
     this.acceptances = new Map(); this.repoAcceptances = new Map();
     this.startRetries = new Map();
+    this.targetReleases = new Map(); this.targetReleaseRetries = new Map(); this.targetWake = null;
     this.idleMs = envTimeout('CODEX_RELAY_TURN_IDLE_MS', 1800000);
     this.commandIdleMs = envTimeout('CODEX_RELAY_COMMAND_IDLE_MS', 600000);
   }
@@ -129,6 +130,7 @@ export class Supervisor {
         this.retireRestoredAcceptance(t);
         if (t.status === 'review' || terminal.has(t.status)) continue;
       }
+      if (!t.recoveryWorktree && t.targetReleasePending) void this.releaseTarget(t);
       if (!active.has(t.status)) {
         if (!t.recoveryWorktree && t.worktreeAcceptance?.releasePending) {
           try { await this.releaseAcceptanceTarget(t); }
@@ -152,6 +154,8 @@ export class Supervisor {
         await delay(200);
         if (birth(t.pid) === t.birth) { try { process.kill(-t.pid, 'SIGKILL'); } catch {} }
       }
+      if (t.targetActive) await this.confirmStop(t);
+      else if (t.host && t.mode === 'write' && (t.turnPending || t.turnId) && !t.targetEpoch) this.legacyStopPending(t);
       await this.captureDelivery(t);
       this.settle(t, true);
     }
@@ -553,6 +557,72 @@ export class Supervisor {
     return this.conversationAdoptionResult(caller, binding, chosen.pending.length, visible);
   }
 
+  wakeTargetQueue() {
+    if (this.closing || this.targetWake) return;
+    this.targetWake = setTimeout(() => {
+      this.targetWake = null;
+      for (const task of this.store.tasks.values()) if (task.targetReleasePending) void this.releaseTarget(task);
+      this.schedule();
+    }, 1500);
+    this.targetWake.unref();
+  }
+
+  async releaseTarget(t) {
+    if (this.targetReleases.has(t.id)) return this.targetReleases.get(t.id);
+    const epoch = t.targetEpoch;
+    const retry = this.targetReleaseRetries.get(t.id);
+    if (retry?.epoch === epoch && retry.after > Date.now()) { this.wakeTargetQueue(); return; }
+    const release = (async () => {
+      try {
+        await stopTarget(t, 'release');
+        this.targetReleaseRetries.delete(t.id);
+        const latest = this.store.tasks.get(t.id);
+        if (latest?.targetEpoch === epoch && latest.targetReleasePending) {
+          const cleared = { ...latest };
+          delete cleared.targetReleasePending;
+          this.store.persist(cleared);
+        }
+      } catch {
+        const interval = Math.min(300000, (retry?.epoch === epoch ? retry.interval * 2 : 5000));
+        this.targetReleaseRetries.set(t.id, {epoch,interval,after:Date.now() + interval});
+        this.wakeTargetQueue();
+      } finally { this.targetReleases.delete(t.id); }
+    })();
+    this.targetReleases.set(t.id, release);
+    return release;
+  }
+
+  legacyStopPending(t) {
+    t.targetStopPending = true; t.lease = true; t.intent = null;
+    t.savedOutcome = stoppedResult('旧版远端写任务需要核实停写。', '这轮执行早于目标写租约协议。', '目标机恢复连接后，再次接手或续跑以核对原轮次。');
+  }
+
+  async confirmLegacyStop(t) {
+    if (!t.threadId) throw Error('缺少旧版远端执行的线程记录，无法核实停写。');
+    const rpc = new Codex(t.executionCwd || t.cwd, () => {}, () => {}, null, t.host);
+    try {
+      await rpc.init();
+      const { thread } = await rpc.request('thread/read', { threadId:t.threadId, includeTurns:true });
+      const turn = thread.turns?.find(turn => t.turnId ? turn.id === t.turnId : turn.items?.some(item =>
+        item.type === 'userMessage' && item.content?.some(part => part.text?.includes('[codex-relay:' + t.runKey + ']'))));
+      if (!turn || !['completed','failed','interrupted'].includes(turn.status))
+        throw Error('目标机尚未返回原写轮次的终止记录。');
+    } finally { await rpc.close(); }
+  }
+
+  async confirmStop(t) {
+    try {
+      if (t.targetEpoch) await stopTarget(t);
+      else await this.confirmLegacyStop(t);
+      t.targetActive = false; delete t.targetStopPending;
+      return true;
+    } catch (error) {
+      t.targetStopPending = true; t.lease = true; t.intent = null;
+      t.savedOutcome = stoppedResult('目标机停写待确认，仍保留目录写锁。', error.message, '恢复目标机连接后，再次接手、取消或续跑原任务。');
+      return false;
+    }
+  }
+
   schedule() {
     if (this.closing || this.runs.size >= this.store.maxConcurrent) return;
     const owners = this.store.writeOwners();
@@ -561,6 +631,7 @@ export class Supervisor {
       if (t.status !== 'queued' || t.awaitingDelegate || this.runs.has(t.id) || this.startRetries.get(t.id)?.timer) continue;
       if (!t.host && !t.worktree && t.mode === 'write' && [...this.repoAcceptances.keys()].some(
         root => inside(root, t.cwd) || inside(t.cwd, root))) continue;
+      if (t.targetRetryAt > Date.now()) { this.wakeTargetQueue(); continue; }
       if (this.store.pendingUpstreams(t).length || this.store.writeBlockers(t, owners).length) continue;
       const started = now();
       try {
@@ -641,12 +712,21 @@ export class Supervisor {
           t.savedOutcome = worktreeBlocked(error); return;
         }
       }
+      const sharedWrite = t.mode === 'write' && !t.worktree;
+      if (sharedWrite) {
+        if ((t.targetActive || t.targetStopPending || t.host && !t.targetEpoch && t.turnPending) && !await this.confirmStop(t)) return;
+        t.targetEpoch = (t.targetEpoch || 0) + 1; t.targetAttempt = randomUUID();
+        t.targetActive = true;
+        delete t.targetReleasePending; delete t.targetRetryAt; delete t.targetBlocker;
+        this.store.persist(t); // fence a delayed SSH launch, even if the worker dies before spawn()
+      }
       const rpc = new Codex(cwd, packet => this.message(t, run, packet), reason => end({ error: reason }),
-        () => { if (!t.intent) run.idleTimer?.refresh(); }, t.host);
+        () => { if (!t.intent) run.idleTimer?.refresh(); }, t.host, sharedWrite ? t : null);
       run.rpc = rpc;
       t.pid = rpc.child.pid || null; t.birth = t.pid ? birth(t.pid) : null;
       this.store.persist(t);
       await rpc.init();
+      if (sharedWrite && !t.targetId) { t.targetId = rpc.targetId; this.store.persist(t); }
       if (t.intent) return;
       if (t.host) cwd = t.executionCwd = rpc.cwd;
       const discussion = t.kind === 'discussion';
@@ -736,16 +816,31 @@ export class Supervisor {
     } finally {
       clearWatchdogs(run);
       if (run.rpc) await run.rpc.close();
-      await this.captureDelivery(t);
-      this.runs.delete(t.id);
       try {
-        this.settle(run.finished ? { ...t, turnPending:false } : t, false);
+        if (run.rpc?.targetId && !t.targetId) t.targetId = run.rpc.targetId;
+        if (run.rpc?.targetStatus === 'busy' && !t.intent) {
+          t.targetActive = false; t.lease = false; t.status = 'queued';
+          t.targetRetryAt = Date.now() + 1400; t.targetBlocker = run.rpc.targetOwner;
+          t.current = '等待目标机上其他任务释放目录写锁'; t.savedOutcome = null;
+          t.pid = null; t.birth = null; delete t.runStartedAt;
+          this.store.persist(t);
+          this.wakeTargetQueue();
+        } else {
+          if (run.rpc && t.targetActive) {
+            if (!t.intent && !t.turnPending && !t.threadId && run.rpc.targetStatus !== 'ready') {
+              // No turn was sent. Retry a possibly unacknowledged reservation release independently.
+              t.targetActive = false; t.lease = false; t.targetReleasePending = true;
+            } else await this.confirmStop(t);
+          }
+          await this.captureDelivery(t);
+          this.settle(run.finished ? { ...t, turnPending:false } : t, false);
+        }
       } catch (error) {
-        // The CLI has exited. A control waiter gets the write error; the durable
-        // stop intent can be settled by a retry or by recovery after restart.
         console.error('[codex-relay] 执行结束状态写入失败', t.id, error.message);
         closed(error);
         return;
+      } finally {
+        this.runs.delete(t.id);
       }
       closed();
       this.schedule();
@@ -932,6 +1027,7 @@ export class Supervisor {
   settle(task, afterCrash) {
     const { task:next, notice, message } = this.settlement(taskDraft(task), afterCrash);
     const live = this.store.persist(next, notice, message);
+    if (live.targetReleasePending) void this.releaseTarget(live);
     if (live.status === 'cancelled') this.cleanupFinishedWorktree(live);
   }
 
@@ -973,6 +1069,7 @@ export class Supervisor {
       t.status = 'blocked'; t.result = stoppedResult('执行意外停止。'); t.current = t.result.summary; notify = true;
     }
     t.savedOutcome = null; t.intent = null;
+    if (t.targetEpoch && !t.targetStopPending && !t.lease) t.targetReleasePending = true;
     return { task:t, notice:notify, message };
   }
 
@@ -1227,13 +1324,15 @@ export class Supervisor {
       const cascade = a.action === 'cancel' && a.cascade;
       const alreadyStopped = a.action === 'cancel' ? terminal.has(t.status) : t.status === 'host';
       const changes = cascade ? this.queuedCancellations(t) : [];
+      const needsStop = !run && !alreadyStopped && (t.targetStopPending || t.targetActive ||
+        t.host && t.mode === 'write' && !t.targetEpoch && t.turnPending);
       if (!alreadyStopped) {
         if (terminal.has(t.status) || (a.action === 'takeover' && !t.lease)) throw Error('任务尚未获得工作目录，或已结束。');
         if (t.status === 'stopping' && (run || t.intent?.kind !== a.action))
           throw Error('正在停止 Codex，请待此次接手调用完成。');
         if (discussion) { t.delegateOrigin = null; t.awaitingDelegate = false; }
         if (t.status !== 'stopping') t.intent = { kind:a.action, details:a.note || '' };
-        if (run) {
+        if (run || needsStop) {
           t.status = 'stopping'; t.current = '等待 Codex 停止写入';
           changes.unshift({ task:t });
         } else changes.unshift(this.settlement(t, false));
@@ -1246,7 +1345,16 @@ export class Supervisor {
         if (error) throw error;
         if (live.origin !== caller) throw Error('任务归属已变更，请重新检查任务。');
       }
-      for (const task of committed) if (task.status === 'cancelled') this.cleanupFinishedWorktree(task);
+      if (needsStop) {
+        const version = this.store.taskVersion(live.id);
+        const stopping = taskDraft(live);
+        await this.confirmStop(stopping);
+        if (this.store.taskVersion(live.id) === version) this.settle(stopping, false);
+      }
+      for (const task of committed) {
+        if (task.targetReleasePending) void this.releaseTarget(task);
+        if (task.status === 'cancelled') this.cleanupFinishedWorktree(task);
+      }
       if (alreadyStopped) {
         if (live.status === 'cancelled') this.cleanupFinishedWorktree(live);
         return this.store.view(live);
@@ -1325,16 +1433,18 @@ export class Supervisor {
       const accepted = { ...t, events: [...t.events] };
       if (discussion) { accepted.delegateOrigin = null; accepted.awaitingDelegate = false; }
       if (accepted.worktree) Object.assign(accepted, { mergeStatus:'skipped', mergeError:null, conflicts:[] });
+      if (accepted.targetEpoch) accepted.targetReleasePending = true;
       accepted.status = 'done'; accepted.current = clip(a.note); accepted.lease = false;
       this.store.log(accepted, 'accepted', accepted.current);
       this.store.persist(accepted, false, discussion ? { key:t.runKey+'/conclusion', speaker:'反重力', actor:'main', text:a.note } : null);
+      if (accepted.targetReleasePending) void this.releaseTarget(accepted);
       this.schedule();
     } else throw Error('未知操作。');
     return this.controlResult(live, true);
   }
 
   async stop() {
-    this.closing = true;
+    this.closing = true; clearTimeout(this.targetWake);
     await Promise.allSettled(this.acceptances.values());
     for (const retry of this.startRetries.values()) clearTimeout(retry.timer);
     this.startRetries.clear();
@@ -1345,5 +1455,6 @@ export class Supervisor {
       const error = await run.closed;
       if (error) throw error;
     }));
+    await Promise.all(this.targetReleases.values());
   }
 }
