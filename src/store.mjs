@@ -21,10 +21,11 @@ export const clip = (value, size = 2400) => String(value ?? '').slice(0, size);
 export const tail = (value, size = 2400) => String(value ?? '').slice(-size);
 export const now = () => new Date().toISOString();
 export const noticeRecipient = task => task.delegateOrigin || task.origin;
+export const noticeReplyRoute = task => task.delegateOrigin ? task.delegateReplyRoute ?? task.replyRoute : task.replyRoute;
 export const actionableNotice = task => task?.noticeId && (task.status === 'review' || task.status === 'blocked');
 const handoffFields = ['handoffState', 'handoffReminderAt', 'handoffStartedAt', 'handoffError',
   'handoffSentAt', 'handoffReminders', 'handoffContinued', 'handoffSession', 'handoffNoticeId',
-  'handoffProgressAt', 'handoffDeadlineAt', 'handoffQuotaUntil'];
+  'handoffProgressAt', 'handoffDeadlineAt', 'handoffQuotaUntil', 'noticeRouteWaiting'];
 export function clearHandoff(task) {
   for (const key of handoffFields) delete task[key];
 }
@@ -429,7 +430,7 @@ export class Store {
       historyOwners:JSON.parse(row.history_owners), workspace:row.workspace };
   }
 
-  adoptTasks(tasks, newOrigin, conversation = null) {
+  adoptTasks(tasks, newOrigin, conversation = null, replyRoute = undefined) {
     if (!tasks.length && !conversation) return [];
     if (tasks.some(task => task.worktreeAcceptance?.status === 'running' || task.worktreeAcceptance?.releasePending))
       throw Error('工作树验收正在进行，请在验收结束后重新接管。');
@@ -469,6 +470,7 @@ export class Store {
           origin: task.origin, originalOrigin: task.originalOrigin, adoptedAt: task.adoptedAt,
           requestKey: task.requestKey, originalRequestKey: task.originalRequestKey,
           delegateOrigin: task.delegateOrigin, awaitingDelegate: task.awaitingDelegate,
+          replyRoute: task.replyRoute, delegateReplyRoute: task.delegateReplyRoute,
           reviewedRunKey: task.reviewedRunKey, reviewedNoticeId: task.reviewedNoticeId,
           delivery: task.delivery, deliveryError: task.deliveryError,
           updated: task.updated, events: task.events,
@@ -478,6 +480,9 @@ export class Store {
         task.originalOrigin ??= fromOrigin;
         task.originalRequestKey ??= task.requestKey;
         task.origin = newOrigin;
+        // An authorized change of conversation also changes the Antigravity backend used for its results.
+        task.replyRoute = replyRoute;
+        delete task.delegateReplyRoute;
         task.adoptedAt = timestamp;
         task.updated = timestamp;
         if (usedKeys.has(task.requestKey)) {

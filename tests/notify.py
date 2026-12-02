@@ -30,5 +30,7 @@ elif command == "send-message":
     if (root / "offline").exists():
         sys.exit(2)
     record("deliveries.jsonl", sys.argv[1:])
+    if route := os.environ.get("CODEX_RELAY_REPLY_ROUTE"):
+        record("routed-deliveries.jsonl", [route, target, args[0]])
 else:
     sys.exit("不支持的 agentapi 命令")

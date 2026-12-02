@@ -1,10 +1,8 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { actionableNotice, clearHandoff, clip, noticeRecipient } from './store.mjs';
+import { actionableNotice, clearHandoff, clip, noticeRecipient, noticeReplyRoute } from './store.mjs';
 import { executionLocation } from './execution.mjs';
 import { checkContext } from './context.mjs';
+import { routeUnavailable, sendNotice } from './notice-transport.mjs';
 
-const exec = promisify(execFile);
 const current = (task, notice) => task?.noticeId === notice.id && task.status === notice.status;
 const maxConcurrent = 4;
 const maxPerConversation = 2;
@@ -15,6 +13,7 @@ const lastReminderGrace = 120000;
 const legacyWindow = 24 * 3600000;
 const quotaWindow = 90000;
 const quotaResetBuffer = 2000;
+const routeRetryMs = 30000;
 
 const positiveInteger = value => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : undefined;
 const timeText = ms => new Date(ms).toISOString();
@@ -46,8 +45,9 @@ function noticeText(task, notice) {
 }
 
 export class Notices {
-  constructor(store) {
+  constructor(store, { routeRequired = false } = {}) {
     this.store = store; this.closed = false;
+    this.routeRequired = routeRequired;
     this.inFlight = new Map();
     this.maxAttempts = positiveInteger(process.env.CODEX_RELAY_NOTICE_MAX_ATTEMPTS) ?? 12;
     this.reminderMs = positiveInteger(process.env.CODEX_RELAY_HANDOFF_REMINDER_MS);
@@ -74,9 +74,9 @@ export class Notices {
     this.queueFlush(1000);
   }
 
-  taskFor(notice, target) {
+  taskFor(notice, target, route) {
     const task = this.store.tasks.get(notice.task_id);
-    return current(task, notice) && noticeRecipient(task) === target ? task : null;
+    return current(task, notice) && noticeRecipient(task) === target && noticeReplyRoute(task) === route ? task : null;
   }
 
   delayReminder(count) {
@@ -107,10 +107,10 @@ export class Notices {
   flush() {
     if (this.closed) return;
     const activeByTarget = new Map();
-    for (const { target, notices, controller } of this.inFlight.values()) {
+    for (const { target, route, notices, controller } of this.inFlight.values()) {
       // Ownership or state changed while the helper was running. Current rows can be retried.
       if (notices.some(notice => {
-        const task = this.taskFor(notice, target);
+        const task = this.taskFor(notice, target, route);
         return !task || task.handoffState === 'waiting_user' || notice.delivered !== 0 &&
           (processing(task) || Date.parse(task.handoffReminderAt) > Date.now());
       })) controller.abort();
@@ -133,10 +133,11 @@ export class Notices {
       if (task.handoffState === 'waiting_user') continue;
       const reminder = notice.delivered !== 0;
       const target = noticeRecipient(task);
+      const route = noticeReplyRoute(task);
       if ((activeByTarget.get(target) ?? 0) >= maxPerConversation) continue;
       const key = JSON.stringify(task.notifyGroup
-        ? [target, task.originalOrigin ?? task.origin, task.notifyGroup]
-        : [target, notice.id]);
+        ? [route, target, task.originalOrigin ?? task.origin, task.notifyGroup]
+        : [route, target, notice.id]);
       if (this.inFlight.has(key)) continue;
       const batch = batches.get(key);
       if (batch?.notices.length >= maxNoticesPerMessage) continue;
@@ -159,7 +160,7 @@ export class Notices {
         continue;
       }
       if (batch) batch.notices.push(notice);
-      else batches.set(key, { key, target, notices: [notice] });
+      else batches.set(key, { key, target, route, notices: [notice] });
     }
     for (let slot = 0; slot < available; slot++) {
       let selected, fewest = maxPerConversation;
@@ -170,12 +171,12 @@ export class Notices {
         if (!active) break;
       }
       if (!selected) break;
-      const { key, target, notices } = selected;
+      const { key, target, route, notices } = selected;
       batches.delete(key);
       activeByTarget.set(target, fewest + 1);
       const controller = new AbortController();
-      this.inFlight.set(key, { target, notices, controller });
-      void this.deliver(notices, target, controller.signal).then(() => {
+      this.inFlight.set(key, { target, route, notices, controller });
+      void this.deliver(notices, target, controller.signal, route).then(() => {
         this.inFlight.delete(key);
         this.signal();
       }, error => {
@@ -187,7 +188,7 @@ export class Notices {
       this.queueFlush(Math.max(1, earliest - Date.now()));
   }
 
-  async deliver(notices, target, signal) {
+  async deliver(notices, target, signal, route) {
     const messages = notices.map(notice => (notice.delivered !== 0 ? '待处理结果提醒\n' : '') +
       noticeText(this.store.tasks.get(notice.task_id), notice));
     const text = messages.length === 1
@@ -195,18 +196,28 @@ export class Notices {
       : 'Codex 调度台 · ' + messages.length + ' 项任务有待处理结果。按任务 ID 和事件 ID 逐项核对。跳过过期或已处理项，继续处理其余任务。\n\n' +
         messages.map((message, index) => (index + 1) + '. ' + message).join('\n\n');
     let failure;
-    try {
-      const helper = process.env.CODEX_RELAY_AGENTAPI || 'agentapi';
-      await exec(helper, ['send-message', target, text], { signal, timeout: 60000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 });
-    } catch (error) { failure = error; }
+    try { await sendNotice(route, target, text, signal, this.routeRequired); }
+    catch (error) { failure = error; }
     if (this.closed || signal.aborted) return;
     for (const notice of notices) {
-      const task = this.taskFor(notice, target);
+      const task = this.taskFor(notice, target, route);
       if (!task || task.handoffState === 'waiting_user') continue;
+      if (failure?.code === routeUnavailable) {
+        this.waitForRoute(task, notice, failure.message);
+        continue;
+      }
       if (notice.delivered !== 0) {
         if (!processing(task) && !(Date.parse(task.handoffReminderAt) > Date.now())) this.recordReminder(task, failure);
       } else this.recordDelivery(task, notice, failure);
     }
+  }
+
+  waitForRoute(task, notice, reason) {
+    const retryAt = Date.now() + routeRetryMs;
+    const fields = notice.delivered === 0 ? { delivery:'retry', deliveryError:reason } :
+      { handoffState:'retry', handoffError:reason, handoffReminderAt:timeText(retryAt), noticeRouteWaiting:true };
+    // Waiting for the correct backend is distinct from a failed delivery attempt.
+    this.commit(task, fields, { retryAt });
   }
 
   recordDelivery(task, notice, failure) {
@@ -244,7 +255,8 @@ export class Notices {
     const retryAt = at + this.delayReminder(count);
     const fields = { handoffState:'retry', handoffReminders:count, handoffReminderAt:timeText(retryAt) };
     if (failure) fields.handoffError = '补发通知失败：' + clip(failure.stderr || failure.code || failure.message, 300);
-    else Object.assign(fields, { handoffSentAt:timeText(at), delivery:'sent', deliveryError:'' });
+    else Object.assign(fields, { handoffSentAt:timeText(at), delivery:'sent', deliveryError:'',
+      ...(task.noticeRouteWaiting ? { handoffError:'', noticeRouteWaiting:false } : {}) });
     this.commit(task, fields, { retryAt, ...(failure ? {} : { delivered:1 }) });
   }
 
@@ -258,7 +270,8 @@ export class Notices {
     if (!['quota', 'idle', 'error'].includes(args.kind)) throw Error('未知的反重力交接事件。');
     const timestamp = Date.now();
     const backlog = [...this.store.tasks.values()].filter(task => actionableNotice(task) &&
-      noticeRecipient(task) === args.origin && task.handoffState !== 'waiting_user');
+      noticeRecipient(task) === args.origin && (!noticeReplyRoute(task) || noticeReplyRoute(task) === args.replyRoute) &&
+      task.handoffState !== 'waiting_user');
     const { model, resetAt } = args.evidence ?? {};
     const label = typeof model === 'string' && /^[a-z0-9_.-]{1,80}$/i.test(model) ? ` (${model})` : '';
     const quotaUntil = args.kind === 'quota' && Number.isSafeInteger(resetAt) && resetAt > timestamp &&

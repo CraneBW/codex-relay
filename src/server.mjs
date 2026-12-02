@@ -10,6 +10,8 @@ import { builtinTemplateIds } from './templates.mjs';
 import { version } from './version.mjs';
 import { WorkerClient } from './worker-client.mjs';
 import { diagnoseRuntime, installedBuild, probeWorker, runningRuntime } from './runtime-health.mjs';
+import { checkContext, sign } from './context.mjs';
+import { currentReplyRoute } from './reply-route.mjs';
 
 // The entry point lives one directory below the plugin root for both src/server.mjs and dist/server.cjs.
 const serverDir = typeof __dirname === 'string' ? __dirname : dirname(realpathSync(process.argv[1]));
@@ -24,6 +26,7 @@ const context = {
   origin: z.string().optional().describe('由反重力钩子写入当前对话 ID。'),
   roots: z.array(z.string()).max(100).optional().describe('由反重力钩子写入挂载的目录。'),
   hostProof: z.string().optional().describe('由宿主钩子填写，调用方省略。'),
+  replyRoute: z.string().regex(/^[ds]-[a-f0-9]{8}$/).optional().describe('由宿主钩子填写回传后台，调用方省略。'),
 };
 const graph = {
   graphId: z.string().trim().min(1).max(140).optional().describe('同一反重力对话内的任务群标识。'),
@@ -63,12 +66,18 @@ const timeouts = {
 };
 
 const worker = new WorkerClient(resolveSocketPath, dirname(serverDir));
+const serverReplyRoute = currentReplyRoute();
+function addReplyRoute(args) {
+  // Some host sandbox versions hide process ancestry from hooks. The MCP server is started by the language server.
+  if (!serverReplyRoute || args.replyRoute || !checkContext(args)) return args;
+  return { ...args, replyRoute:serverReplyRoute, hostProof:sign(args.origin, args.roots, serverReplyRoute) };
+}
 const result = (data, text) => ({ content: [{ type: 'text', text: text || JSON.stringify(data) }], structuredContent: data });
 const failure = error => ({ isError: true, content: [{ type: 'text', text: error.message }],
   ...(error.details ? { structuredContent: error.details } : {}) });
 function register(name, description, shape, method) {
   server.registerTool(name, { description, inputSchema: shape, _meta: modelOnly }, async (a, extra) => {
-    try { return result(await worker.request(method, a, extra.signal)); } catch (e) { return failure(e); }
+    try { return result(await worker.request(method, addReplyRoute(a), extra.signal)); } catch (e) { return failure(e); }
   });
 }
 server.registerTool('relay_health', { description: '只读检查当前宿主 MCP、后台组件和磁盘安装的构建、协议与能力。', inputSchema: {},

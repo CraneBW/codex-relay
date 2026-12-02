@@ -4,7 +4,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { Codex, discussionInstructions, discussionSchema, instructions, outcome, resultSchema } from './codex.mjs';
 import { astra, codingProfile, sessionPermission, sol, terra } from './models.mjs';
-import { actionableNotice, active, clip, noticeRecipient, now, tail, taskLabel, terminal } from './store.mjs';
+import { actionableNotice, active, clip, noticeRecipient, noticeReplyRoute, now, tail, taskLabel, terminal } from './store.mjs';
 import { inside, realWorkspacePath } from './paths.mjs';
 import { checkAdoption, checkContext, checkConversationAdoption, normalizeSourceTitle } from './context.mjs';
 import { recordDiff, recordFileChanges } from './diffs.mjs';
@@ -303,6 +303,7 @@ export class Supervisor {
     }
     const dependencyAliases = dependencyKeys.filter(key => !this.store.tasks.has(key));
     const t = { id, origin, host, cwd, title, goal, requestKey: a.requestKey, graphId, graphTitle, nodeLabel, dependsOn,
+      ...(a.replyRoute ? { replyRoute:a.replyRoute } : {}),
       ...(dependencyAliases.length ? { dependencyKeys:[...new Set(dependencyAliases)].map(key => [key, requests.owned.get(key).id]) } : {}),
       ...(host && Array.isArray(a.roots) ? { originRoots:a.roots.filter(root => typeof root === 'string' && isAbsolute(root)) } : {}),
       ...(templated ? { template, acceptanceCriteria: a.acceptanceCriteria, initialDifficulty: difficulty } : {}),
@@ -352,7 +353,7 @@ export class Supervisor {
           throw Error('开始验收时请提供这笔任务的当前事件 ID。');
         const reviewPrompt = discussion ? readReviewPrompt() : null;
         const fields = discussion ? { reviewedRunKey:t.runKey } : { reviewedNoticeId:t.noticeId };
-        const reviewed = this.beginHandoff(t, caller, fields, a.waitForUser);
+        const reviewed = this.beginHandoff(t, caller, fields, a.waitForUser, a.replyRoute);
         const result = this.store.view(reviewed, true, a);
         return discussion ? { ...result, reviewPrompt } : result;
       }
@@ -360,7 +361,7 @@ export class Supervisor {
         if (!actionableNotice(t) || !a.expectedNotice) throw Error('开始处理时请提供这笔任务的当前事件 ID。');
         if (noticeRecipient(t) !== caller) throw Error('这条通知应由当前负责的对话处理。');
         if (t.status === 'review' && !t.delegateOrigin) throw Error('主对话请使用 review: true 开始审核或验收。');
-        return this.store.view(this.beginHandoff(t, caller), true, a);
+        return this.store.view(this.beginHandoff(t, caller, {}, undefined, a.replyRoute), true, a);
       }
       return this.store.view(t, true, a);
     }
@@ -371,7 +372,9 @@ export class Supervisor {
     return { total:all.length, offset, tasks:all.slice(offset,offset+40).map(t => this.store.view(t)) };
   }
 
-  beginHandoff(task, caller, fields = {}, waitForUser) {
+  beginHandoff(task, caller, fields = {}, waitForUser, replyRoute) {
+    if (replyRoute && !noticeReplyRoute(task))
+      fields = { ...fields, [task.delegateOrigin ? 'delegateReplyRoute' : 'replyRoute']:replyRoute };
     const next = { ...task, ...fields };
     let state = null;
     if (actionableNotice(task)) {
@@ -424,7 +427,7 @@ export class Supervisor {
     };
     if (conversation) {
       const workspace = JSON.stringify([...new Set(callerRoots)].sort());
-      return this.adoptConversation(caller, normalizeSourceTitle(a.sourceTitle), workspace, inWorkspace, inMountedWorkspace);
+      return this.adoptConversation(caller, normalizeSourceTitle(a.sourceTitle), workspace, inWorkspace, inMountedWorkspace, a.replyRoute);
     }
     if (!a.id) {
       const sessions = [];
@@ -468,7 +471,7 @@ export class Supervisor {
     if (fromOrigin === caller) return { adoptedCount: 0, fromOrigin, tasks: [] };
     if (task.host ? a.includeRemote === false : !inWorkspace(task))
       throw Error('被接管任务的工作目录必须位于当前反重力对话挂载的工作区，或明确接管该远端任务。');
-    this.store.adoptTasks([task], caller);
+    this.store.adoptTasks([task], caller, null, a.replyRoute);
     this.schedule();
     return {
       adoptedCount: 1,
@@ -495,7 +498,7 @@ export class Supervisor {
       history:history.map(adoptionTask), historyCount:history.length };
   }
 
-  async adoptConversation(caller, selectedTitle, workspace, inWorkspace, inMountedWorkspace) {
+  async adoptConversation(caller, selectedTitle, workspace, inWorkspace, inMountedWorkspace, replyRoute) {
     const visible = (task, binding) => {
       if (!task.host) return inWorkspace(task);
       if (task.originRoots?.length) return task.originRoots.some(inMountedWorkspace);
@@ -587,7 +590,7 @@ export class Supervisor {
     }
     const binding = { source:chosen.origin, title:selectedTitle || chosen.sourceTitle, workspace,
       taskIds:chosen.pending.map(task => task.id), historyIds:[...history.keys()], historyOwners:Object.fromEntries(history) };
-    this.store.adoptTasks(chosen.pending, caller, binding);
+    this.store.adoptTasks(chosen.pending, caller, binding, replyRoute);
     if (chosen.pending.length) this.schedule();
     return this.conversationAdoptionResult(caller, binding, chosen.pending.length, visible);
   }
@@ -1408,6 +1411,7 @@ export class Supervisor {
       if (t.delegateOrigin) throw Error('讨论已由另一位子代理认领。');
       if (t.status !== 'queued' || !t.awaitingDelegate) throw Error('讨论当前未等待子代理认领。');
       t.delegateOrigin = caller; t.awaitingDelegate = false;
+      t.delegateReplyRoute = a.replyRoute;
       const note = a.note?.trim();
       const nextTurn = t.resumePlan?.kind === 'followup' ? t.resumePlan : t;
       if (note) {

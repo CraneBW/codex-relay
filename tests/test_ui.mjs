@@ -777,7 +777,7 @@ test('overview distinguishes notice delivery, automatic reminders and actual rev
   const startedAt = '2026-01-01T00:04:00Z';
   const overview = (state, key = 'result-handoff') => overviewEntries({ ...task, ...state }, {}).find(([id]) => id === key);
   assert.equal(overview({}), undefined);
-  assert.match(renderEntry(overview({ handoffState:'awaiting' })).textContent, /验收进度通知已送达，等待负责对话处理/);
+  assert.match(renderEntry(overview({ handoffState:'awaiting' })).textContent, /验收进度后台已接收通知，等待负责对话处理/);
 
   const retry = renderEntry(overview({ handoffState:'retry', handoffReminderAt:reminderAt }));
   assert.match(retry.textContent, /尚未开始处理，已安排再次提醒/);
@@ -789,7 +789,7 @@ test('overview distinguishes notice delivery, automatic reminders and actual rev
   assert.match(warning.textContent, /负责对话仍未开始处理/);
   assert.match(warning.textContent, /回到负责这张单的主对话/);
   const diagnostics = renderEntry(diagnosticEntries({ ...task, ...delayed }, {}).find(([id]) => id === 'delivery'));
-  assert.match(diagnostics.textContent, /结果通知通知已送达/);
+  assert.match(diagnostics.textContent, /结果通知后台已接收通知/);
   assert.match(diagnostics.textContent, /反重力处理错误.*429 QUOTA_EXHAUSTED/);
   assert.doesNotMatch(diagnostics.textContent, /通知投递错误/);
 
@@ -813,7 +813,7 @@ test('blocked tasks and Astra discussions display the same handoff with the appr
   const context = { state:{}, onDiscussionWindow() {} };
   assert.match(findHandoff(discussionEntries(discussion, 'discussion', context)).textContent, /主对话审核进度/);
   const delegated = findHandoff(discussionEntries({ ...discussion, delegateOrigin:'child' }, 'discussion', context));
-  assert.match(delegated.textContent, /处理进度通知已送达/);
+  assert.match(delegated.textContent, /处理进度后台已接收通知/);
   assert.doesNotMatch(delegated.textContent, /主对话审核/);
 });
 

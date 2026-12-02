@@ -16,9 +16,9 @@ const eventLabels = {
 };
 const timeoutLabels = new Map(['rpc_idle', 'command_idle', 'turn_timeout'].map(reason => [reason, eventLabels[reason]]));
 const mergeLabels = { changed:'交付已更新', merged:'已合入', skipped:'已跳过', conflict:'合并冲突', blocked:'合并受阻', failed:'合并失败' };
-const deliveryLabels = { pending:'等待投递通知', sent:'通知已送达', retry:'正在重试投递通知', failed:'通知投递失败' };
+const deliveryLabels = { pending:'等待投递通知', sent:'后台已接收通知', retry:'正在重试投递通知', failed:'通知投递失败' };
 const handoffLabels = {
-  awaiting:'通知已送达，等待负责对话处理', retry:'尚未开始处理，已安排再次提醒',
+  awaiting:'后台已接收通知，等待负责对话处理', retry:'尚未开始处理，已安排再次提醒',
   unacknowledged:'多次提醒后，负责对话仍未开始处理', started:'负责对话已开始处理', waiting_user:'等待用户亲自验收',
 };
 const failedCommand = new Set(['failed', 'declined', 'interrupted']);

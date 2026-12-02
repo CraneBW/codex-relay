@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { normalizeSourceTitle, sign, signAdoption, signConversationAdoption } from '../src/context.mjs';
+import { currentReplyRoute } from '../src/reply-route.mjs';
 
 const taskId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const courtesy = '(?:(?:请|麻烦|我想) *)?(?:帮我 *)?';
@@ -78,10 +79,11 @@ function handle(event) {
   try { call = relayCall(event.toolCall); }
   catch (error) { return { decision:'deny', reason:error.message }; }
   if (!call) return { decision:'allow' };
-  const overwrite = { origin:event.conversationId, roots:event.workspacePaths || [] };
+  const replyRoute = currentReplyRoute();
+  const overwrite = { origin:event.conversationId, roots:event.workspacePaths || [], ...(replyRoute ? { replyRoute } : {}) };
   if (!overwrite.origin) return { decision:'deny', reason:'反重力没有提供派单对话 ID。' };
   try {
-    overwrite.hostProof = sign(overwrite.origin, overwrite.roots);
+    overwrite.hostProof = sign(overwrite.origin, overwrite.roots, replyRoute);
     const result = call.operation === 'adopt' ? adoptionDecision(call.args, normalizeSourceTitle(event.lastUserInput), overwrite)
       : { decision:'allow', overwrite };
     if (result.overwrite && call.wrap) result.overwrite = call.wrap(result.overwrite);

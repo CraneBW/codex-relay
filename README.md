@@ -97,6 +97,8 @@ node scripts/install.mjs
 
 SQLite 的 `tasks.sqlite` 位于 Antigravity 分配给该后台组件的持久化数据目录，通常为 `~/.gemini/antigravity/sidecar_data/codex-relay/events/data/`。数据库存放任务、原对话 ID、Codex 会话 ID、队列、当前状态、近期活动和待投递事件。项目文件保存在派单工作目录。Codex 本身管理其会话历史。[Google 后台组件数据目录](https://antigravity.google/docs/sidecars) · [Codex App Server](https://developers.openai.com/codex/app-server)
 
+Linux 上的反重力桌面和 SSH 后台可以共用一份任务队列。派单时记录负责对话和它所在后台，后台身份按应用数据目录与连接方式识别。通知只由该后台的发送端投递，离线时留在队列，后台恢复后重试。显式接管同时转移收件对话和后台。旧任务缺少后台记录时，在负责的原会话打开本轮结果可以补齐。
+
 任务转入“等待反重力”或“等待验收”时，状态和通知一起提交到 SQLite。省略 `notifyGroup` 或传 `null` 的任务通过 `agentapi send-message` 独立异步回传，按到达的事件逐项验收。同一对话中填相同 `notifyGroup` 的任务合并回传短窗口内已就绪的结果，晚完成的任务随后送达。后台组件最多同时投递 4 条通知，每个对话最多可同时收到 2 条。失败后退避重试，主对话默认最多尝试 12 次，可通过环境变量 `CODEX_RELAY_NOTICE_MAX_ATTEMPTS` 设置。达到上限后任务的 `delivery` 为 `failed`，详情保留错误及活动记录。已失效的通知记录会被清理。极端情况下，宿主已收件但插件尚未来得及记录回执，重开会重送同一个事件 ID。接收方按事件 ID 和任务当前状态核对。外部命令的副作用由续跑时的现场检查确认。
 
 待验收、阻塞和 Astra 子代理回报按同一事件 ID 提醒。负责对话打开结果后有 15 分钟处理时间，可用 `CODEX_RELAY_HANDOFF_LEASE_MS` 调整。再次用 `review: true` 或 `acknowledge: true` 核对该事件会续期。对话报错、空闲或处理期限届满时，Relay 再次提示继续核对。配额错误附有重置时间时，提醒排在重置之后。重启沿用已保存的期限。用户指定亲自验收时，在审核调用中传入 `waitForUser: true` 和当前 `expectedNotice` 暂停催办；用户确认后可沿用原事件验收，或用 `waitForUser: false` 恢复核对。

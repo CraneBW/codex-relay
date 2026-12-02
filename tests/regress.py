@@ -2188,6 +2188,115 @@ def check_conversation_adopt():
     print('PASS lazy and direct adoption preserve notices, disambiguate titles and enforce project scope')
 
 
+def check_reply_routes():
+    directory = TEMP / 'routed'
+    directory.mkdir()
+    desktop, ssh = 'd-33333333', 's-44444444'
+    desktop_origin, ssh_origin, successor, legacy_origin = (str(uuid.uuid4()) for _ in range(4))
+    settings = dict(CODEX_RELAY_DATA=str(directory/'state'), CODEX_RELAY_SOCKET_DIR=str(directory/'ipc'),
+                    CODEX_RELAY_TARGET_DATA=str(directory/'leases'), RELAY_FIXTURE=str(directory),
+                    CODEX_RELAY_HANDOFF_REMINDER_MS='120000', CODEX_RELAY_TURN_IDLE_MS='0')
+    previous = {key:ENV.get(key) for key in (*settings, 'CODEX_RELAY_REPLY_ROUTE')}
+    ENV.pop('CODEX_RELAY_REPLY_ROUTE', None)
+    ENV.update(settings)
+    children = []
+    m = None
+
+    def start(route, primary=False):
+        p = subprocess.Popen(['node', 'worker.mjs'], cwd=ROOT/'sidecars/events',
+                             env={**ENV, 'CODEX_RELAY_REPLY_ROUTE':route}, stderr=subprocess.PIPE, text=True)
+        children.append(p)
+        def ready():
+            if p.poll() is not None:
+                raise RuntimeError(p.stderr.read())
+            ipc = directory/'ipc'
+            return (ipc/('events.sock' if primary else f'n-{route}.sock')).exists()
+        until(ready)
+        return p
+
+    def routed(name, args, origin, route, **options):
+        if route:
+            ENV['CODEX_RELAY_REPLY_ROUTE'] = route
+        try:
+            return m.scoped(name, args, origin, **options)
+        finally:
+            ENV.pop('CODEX_RELAY_REPLY_ROUTE', None)
+
+    def dispatch(title, origin, route):
+        return routed('relay_dispatch', dict(requestKey=title, title=title, goal='QUICK',
+                      difficulty='simple', mode='read'), origin, route)['id']
+
+    def packets(task):
+        logfile = directory/'routed-deliveries.jsonl'
+        return [p for line in (logfile.read_text().splitlines() if logfile.exists() else [])
+                if len(p := json.loads(line)) == 3 and task in p[2]]
+
+    def record(task):
+        with sqlite3.connect(directory/'state/tasks.sqlite') as db:
+            return json.loads(db.execute('SELECT body FROM tasks WHERE id=?', (task,)).fetchone()[0])
+
+    def wait_record(task, field, value):
+        body = record(task)
+        return body if body.get(field) == value else None
+
+    try:
+        primary = start(desktop, primary=True)
+        m = MCP()
+        local_task = dispatch('task from desktop', desktop_origin, desktop)
+        remote_task = dispatch('task from an offline SSH backend', ssh_origin, ssh)
+        older = dispatch('older unbound task', legacy_origin, None)
+        local_payload = until(lambda: packets(local_task))[0]
+        assert local_payload[:2] == [desktop, desktop_origin]
+        waiting = until(lambda: wait_record(remote_task, 'delivery', 'retry'))
+        assert 'SSH 后台未连接' in waiting['deliveryError'] and not packets(remote_task)
+        until(lambda: wait_record(older, 'delivery', 'retry'))
+        assert '尚未记录派单后台' in record(older)['deliveryError'] and not packets(older)
+        with sqlite3.connect(directory/'state/tasks.sqlite') as db:
+            assert db.execute('SELECT delivered, attempts FROM notices WHERE task_id=?', (remote_task,)).fetchone() == (0, 0)
+
+        # A verified manual review is a safe way to attach an old record to its actual host.
+        routed('relay_inspect', dict(id=older, review=True, expectedNotice=record(older)['noticeId']),
+               legacy_origin, desktop)
+        assert record(older)['replyRoute'] == desktop
+        secondary = start(ssh)
+        ready_remote = dispatch('another task from the SSH backend', ssh_origin, ssh)
+        remote_payload = until(lambda: packets(ready_remote))[0]
+        assert remote_payload[:2] == [ssh, ssh_origin]
+        adopted = routed('relay_adopt', {'id':local_task}, successor, ssh, user_input='接管任务 '+local_task)
+        event = record(local_task)['noticeId']
+        assert adopted['adoptedCount'] == 1 and event in local_payload[2]
+        until(lambda: any(packet[:2] == [ssh, successor] and event in packet[2] for packet in packets(local_task)))
+        conflict = m.scoped_args('relay_inspect', {}, successor)
+        rejected(lambda: m.call('relay_inspect', {**conflict, 'replyRoute':desktop}), '宿主校验')
+
+        # The queued notice is delivered when its own backend returns, with the same event.
+        queued_payload = until(lambda: packets(remote_task), timeout=34)[0]
+        assert queued_payload[:2] == [ssh, ssh_origin] and waiting['noticeId'] in queued_payload[2]
+        primary.terminate()
+        assert primary.wait(timeout=12) == 0
+        until(lambda: (directory/'ipc/events.sock').exists())
+        m.close()
+        m = MCP()
+        later = dispatch('SSH can own the queue after desktop exits', ssh_origin, ssh)
+        assert until(lambda: packets(later))[0][:2] == [ssh, ssh_origin]
+        assert secondary.poll() is None
+        assert {packet[0] for packet in packets(remote_task)} == {ssh}
+    finally:
+        if m is not None:
+            m.close()
+        for child in reversed(children):
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=12)
+            child.stderr.close()
+        for key, value in previous.items():
+            if value is None:
+                ENV.pop(key, None)
+            else:
+                ENV[key] = value
+    print('PASS desktop/SSH replies use the signed backend, wait offline, survive takeover and follow explicit adoption', flush=True)
+
+
 def check():
     print("Regression workspace",TEMP,flush=True)
     check_sqlite_persist()
@@ -2381,5 +2490,6 @@ def check():
     check_notice_handoff()
     check_conversation_adopt()
     check_resume_reconciliation()
+    check_reply_routes()
 
 if __name__=="__main__":check()

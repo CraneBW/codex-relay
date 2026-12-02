@@ -3,6 +3,7 @@ import { chmodSync, lstatSync, mkdirSync, unlinkSync, writeFileSync } from 'node
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { dataDir, dataLockName, socketDir, socketPath, workerSocketDir } from '../../src/paths.mjs';
 import { Store } from '../../src/store.mjs';
@@ -11,6 +12,8 @@ import { Notices } from '../../src/notices.mjs';
 import { contextKey } from '../../src/context.mjs';
 import { listTemplates } from '../../src/templates.mjs';
 import { runningRuntime } from '../../src/runtime-health.mjs';
+import { currentReplyRoute } from '../../src/reply-route.mjs';
+import { startNoticeSender } from '../../src/notice-transport.mjs';
 
 const runtime = runningRuntime(fileURLToPath(new URL('../../', import.meta.url)), 'worker');
 process.umask(0o077);
@@ -19,22 +22,56 @@ mkdirSync(socketDir, { recursive: true, mode: 0o700 });
 const directory = lstatSync(socketDir);
 if (!directory.isDirectory() || directory.uid !== process.getuid()) throw Error('套接字目录的所有者不匹配。');
 chmodSync(socketDir, 0o700);
-function lockDirectory(dir, file, occupied) {
+function lockDirectory(dir, file) {
   const lock = new DatabaseSync(join(dir, file));
   try {
     lock.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE');
   } catch (error) {
     lock.close();
     const code = error.errcode & 0xff;
-    if (code === 5 || code === 6) throw Error(occupied + '：' + dir);
+    if (code === 5 || code === 6) return null;
     throw error;
   }
   return lock;
 }
-const lock = lockDirectory(socketDir, 'worker.lock.sqlite', '套接字目录已由另一 worker 占用');
-mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-// The same task database can be reached through different runtime directories.
-const dataLock = lockDirectory(dataDir, dataLockName, '数据目录已由另一 worker 占用');
+const replyRoute = currentReplyRoute();
+const startup = new AbortController();
+const stopStartup = () => startup.abort();
+process.on('SIGTERM', stopStartup);
+process.on('SIGINT', stopStartup);
+let closeSender, senderLock;
+async function acquireWorker() {
+  mkdirSync(dataDir, { recursive:true, mode:0o700 });
+  for (;;) {
+    startup.signal.throwIfAborted();
+    const lock = lockDirectory(socketDir, 'worker.lock.sqlite');
+    if (lock) {
+      // The same task database can be reached through different runtime directories.
+      const dataLock = lockDirectory(dataDir, dataLockName);
+      if (dataLock) return { lock, dataLock };
+      lock.close();
+      if (!replyRoute) throw Error('数据目录已由另一 worker 占用：' + dataDir);
+    } else if (!replyRoute) throw Error('套接字目录已由另一 worker 占用：' + socketDir);
+    await delay(1000, undefined, { signal:startup.signal });
+  }
+}
+async function stopSender() {
+  try { await closeSender?.(); }
+  finally { senderLock?.close(); }
+}
+let lock, dataLock;
+try {
+  if (replyRoute) {
+    senderLock = lockDirectory(socketDir, 'n-' + replyRoute + '.sqlite');
+    if (!senderLock) throw Error('此反重力后台已有通知发送端。');
+    closeSender = await startNoticeSender(replyRoute);
+  }
+  ({ lock, dataLock } = await acquireWorker());
+} catch (error) {
+  await stopSender();
+  if (startup.signal.aborted) process.exit(0);
+  throw error;
+}
 writeFileSync(contextKey, randomBytes(32), { mode: 0o600 });
 try { unlinkSync(socketPath); } catch (e) { if (e.code !== 'ENOENT') throw e; }
 const store = new Store(dataDir);
@@ -43,7 +80,8 @@ store.changes.on('storage', status => {
   else console.error('[codex-relay] SQLite 写入已恢复');
 });
 const supervisor = new Supervisor(store);
-const notices = new Notices(store);
+const notices = new Notices(store, { routeRequired:!!replyRoute ||
+  process.platform === 'linux' && !!process.env.ANTIGRAVITY_LS_ADDRESS });
 const sockets = new Set();
 const server = net.createServer(socket => {
   sockets.add(socket); socket.setEncoding('utf8');
@@ -55,7 +93,7 @@ const server = net.createServer(socket => {
     for (const controller of active.values()) controller?.abort();
   });
   async function respond({ id, method: wireMethod, args = {} }, legacy) {
-    const method = typeof wireMethod === 'string' ? wireMethod.replace(/^v[23456]\//, '') : wireMethod;
+    const method = typeof wireMethod === 'string' ? wireMethod.replace(/^v[234567]\//, '') : wireMethod;
     const controller = method === 'board' && args?.revision ? new AbortController() : null;
     active.set(id, controller);
     let response;
@@ -141,11 +179,14 @@ async function quit() {
   try { unlinkSync(socketPath); } catch {}
   store.close();
   dataLock.close();
+  await stopSender();
   lock.close();
   process.exit(exitCode);
 }
 process.on('SIGTERM', () => void quit());
 process.on('SIGINT', () => void quit());
+process.off('SIGTERM', stopStartup);
+process.off('SIGINT', stopStartup);
 await supervisor.recover();
 notices.recover();
 prune();
