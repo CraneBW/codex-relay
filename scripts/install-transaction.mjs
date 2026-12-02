@@ -1,6 +1,7 @@
+import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync,
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync,
   rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { fingerprint } from './dist-status.mjs';
@@ -79,6 +80,28 @@ export async function workerInfo(socketDir) {
       }
     });
   });
+}
+
+// Legacy MCPs lazily resolve board.html through the mutable plugin path and
+// never negotiate a build ID. Their published launcher execs node with exactly
+// one absolute script argument. Use only processes owned by this user.
+export function assertLegacyMcpStopped(destination) {
+  const root = realpathSync.native(destination);
+  const list = spawnSync('/bin/ps', ['-ww', '-U', String(process.getuid()), '-o', 'pid=', '-o', 'args='],
+    { encoding:'utf8', maxBuffer:16 * 1024 * 1024 });
+  if (list.status !== 0) throw Error('无法检查旧版 MCP 会话，请核对 /bin/ps 和当前用户的进程读取权限。');
+  for (const line of list.stdout.split('\n')) {
+    const match = /^\s*(\d+)\s+(?:node|\/.*?\/node) +(\/.*)\/dist\/server\.cjs$/.exec(line);
+    if (!match) continue;
+    let instance;
+    try { instance = realpathSync.native(match[2]); } catch { continue; }
+    if (instance !== root) continue;
+    // ps flattens argv on macOS. Confirm the executable independently so an
+    // editor or a shell displaying this command cannot be mistaken for Relay.
+    const command = spawnSync('/bin/ps', ['-ww', '-p', match[1], '-o', 'comm='], { encoding:'utf8' });
+    if (command.status === 0 && basename(command.stdout.trim()) === 'node')
+      throw Error('此安装的旧版 MCP 仍在运行（PID ' + match[1] + '）。请退出对应的 Antigravity 会话，再重试安装。');
+  }
 }
 
 export async function withWorkerStopped(runtime, run) {

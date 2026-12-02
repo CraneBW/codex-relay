@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { checkHostEntries, fingerprint, verifiedPayload } from './dist-status.mjs';
-import { applySettings, atomicWrite, unknownFiles, InstallTransaction, metadataName, object, readText, receiptName,
+import { applySettings, assertLegacyMcpStopped, atomicWrite, unknownFiles, InstallTransaction, metadataName, object, readText, receiptName,
   runtimePaths, stat, withWorkerStopped, workerInfo } from './install-transaction.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -179,11 +179,15 @@ try {
   const oldMeta = destInfo ? metadataAt(tx.destination) : null;
   if (inPlace && oldMeta?.buildId === buildId && metadata.commit === null) metadata.commit = oldMeta.commit;
   const identityChanged = oldMeta?.buildId !== buildId || oldMeta?.commit !== metadata.commit;
+  const checkLegacySession = () => {
+    if (oldMeta && !oldMeta.buildId) assertLegacyMcpStopped(tx.destination);
+  };
   const launcherPath = join(tx.destination, launcher);
   const launcherMode = stat(join(release.source, launcher))?.mode;
   const modeChanged = launcherMode !== undefined && (stat(launcherPath)?.mode & 0o111) !== (launcherMode & 0o111);
   if (ownCheckout && (before.changed || identityChanged)) {
     await withWorkerStopped(runtime, () => {
+      checkLegacySession();
       if (fingerprint(join(root, manifest)) !== release.files[manifest])
         atomicWrite(join(root, manifest), release.manifestText, 0o644);
       verifyFiles(root, release.files);
@@ -198,10 +202,12 @@ try {
       if (launcherMode !== undefined) chmodSync(join(tx.stage, launcher), launcherMode & 0o777);
       await withWorkerStopped(runtime, () => {
         try {
+          checkLegacySession();
           const latest = inspectInstalled(tx.destination, release.files);
           if (JSON.stringify(latest.oldFiles) !== JSON.stringify(before.oldFiles)) throw localChange(tx.destination);
           const rollbackUnavailable = destInfo && rollbackIssue(tx.destination, before.oldFiles, before.previous, oldMeta);
           tx.switch({ ...oldMeta, files:before.oldFiles, rollbackUnavailable }, settings, runtime, metadata, old => {
+            checkLegacySession();
             if (unknownFiles(old, managed) !== locals) throw localChange(tx.destination);
             const saved = inspectInstalled(old, release.files);
             if (JSON.stringify(saved.oldFiles) !== JSON.stringify(before.oldFiles) ||

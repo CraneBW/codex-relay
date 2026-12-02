@@ -297,6 +297,30 @@ test('published v0.2.0 installs with its original receipt, upgrades, and rolls b
     check();
   });
 
+test('a running published v0.2 MCP blocks only its own installation until it closes',
+  { skip: !process.env.CODEX_RELAY_PREVIOUS_ARCHIVE }, async t => {
+    const target = fixture(t), other = fixture(t);
+    const old = extract(process.env.CODEX_RELAY_PREVIOUS_ARCHIVE, join(target.dir, 'published'));
+    success(target.install(old));
+    success(other.install(old));
+    const before = json(join(target.installed, receipt));
+    const oldBoard = readFileSync(join(old, 'dist/board.html'), 'utf8');
+    await withMcp(other.installed, other.env, async otherMcp => {
+      await withMcp(target.installed, target.env, async targetMcp => {
+        const blocked = target.install();
+        assert.equal(blocked.status, 1);
+        assert.match(blocked.stderr, /此安装的旧版 MCP 仍在运行（PID \d+）/);
+        assert.deepEqual(json(join(target.installed, receipt)), before);
+        const board = await targetMcp('resources/read', { uri: 'ui://codex-relay/board.html' });
+        assert.equal(board.contents[0].text, oldBoard);
+      });
+      success(target.install());
+      checkReceipt(target.installed, target.source);
+      const board = await otherMcp('resources/read', { uri: 'ui://codex-relay/board.html' });
+      assert.equal(board.contents[0].text, oldBoard);
+    });
+  });
+
 test('rollback rejects a legacy archive whose receipt omitted its declared Stop hook',
   { skip: !process.env.CODEX_RELAY_PREVIOUS_ARCHIVE }, t => {
     const f = fixture(t);
