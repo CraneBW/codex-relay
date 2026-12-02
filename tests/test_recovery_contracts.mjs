@@ -91,6 +91,9 @@ test('all retained accepted worktrees keep late writes, staged-only data and imm
   const last=archiveCheckout(task,data,'notice-2');
   try { writeSync(handle,' local save'); } finally { closeSync(handle); }
   writeFileSync(join(last,'local.bin'),Buffer.from([0,123,255]));
+  // The service stopped after detaching the archive, before pruning its task branch.
+  const remainingHead = git(repo,'rev-parse','HEAD');
+  git(repo,'update-ref','refs/heads/'+task.worktreeBranch,remainingHead);
   Object.assign(task,{status:'done',mergeStatus:'merged',worktreeCleanedAt:new Date().toISOString(),worktreeArchive:last,lease:false});
   let db=new Store(data);db.persist(task);db.close();
   let source=data;
@@ -111,6 +114,7 @@ test('all retained accepted worktrees keep late writes, staged-only data and imm
     assert.equal(readFileSync(join(row.worktreeArchive,'f'),'utf8'),'round two local save');
     assert.deepEqual(readFileSync(join(row.worktreeArchive,'local.bin')),Buffer.from([0,123,255]));
     assert.equal(git(row.repoRoot,'show',first+':f'),'round one');
+    assert.equal(git(row.repoRoot,'rev-parse','refs/heads/'+task.worktreeBranch),remainingHead);
     source=dst;
   }
 });

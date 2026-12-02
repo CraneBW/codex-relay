@@ -442,7 +442,7 @@ function restoreCheckout(task, record, from, repo, checkout, finalTree, archived
   git(repo, ['reset', '--hard', task.baseCommit]);
   checkPrivateCwd(repo, task.worktreeSubdir);
   restoreEvidence(repo, task, record.evidence, record.objectFormat);
-  if (!archived && record.branchHead) git(repo, ['update-ref', 'refs/heads/' + task.worktreeBranch, record.branchHead]);
+  if (record.branchHead) git(repo, ['update-ref', 'refs/heads/' + task.worktreeBranch, record.branchHead]);
   if (record.state === 'captured') {
     const detached = archived || record.detached;
     // Git 2.48+ stores both worktree pointers relative to each other. Older Git needs an absolute back-link.
