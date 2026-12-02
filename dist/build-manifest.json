@@ -37,7 +37,7 @@
   "src/server.mjs": "decf01bb20447281646f817be0b8400ec350372f0d3f6066e5ed544d9282570f",
   "src/store.mjs": "2fae9143b08795986f5cad3817bc264115f39b240ed484fceeeeca94f8a12d38",
   "src/supervisor.mjs": "294de1e2839dfbe30549fcd03b8a68fe157d1bb5b1c84338540b737c7ea02b46",
-  "src/target-runner.cjs": "f386a57cdc1f559e30b83b2459d1fab1da96e552077be59cbfb18143dc0ee37b",
+  "src/target-runner.cjs": "20fb31743df9112799b7cf857ac0af4f357e4205ad3743351b43dec4acbc91c4",
   "src/templates.mjs": "d9aa88762f48a224f7fd2b8f960f5863f86fde1bbf2d8b7c2f672b37649755fd",
   "src/version.mjs": "9c844d20f7c7770557407e7fe52f4c3b0e2e9ffb770d4c3783eda336e71bc5d1",
   "src/worker-client.mjs": "43522f08cbab3678d3c1248477239ba98704ae9a8502510b988c8e8855af03d0",

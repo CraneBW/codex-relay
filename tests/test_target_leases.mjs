@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { releaseTarget, reserveTarget, targetCommand, targetPrefix } from '../src/execution.mjs';
@@ -53,6 +54,19 @@ test('different senders, host aliases, symlinks and renamed paths share target l
   await reserveTarget(renamed,'merge/branch',2);
   await assert.rejects(releaseTarget(renamed,'merge/branch',1),/旧操作/);
   assert.equal((await ask('arch-b',renamed,'other',1,'reserve')).status,'busy');
+});
+
+test('a guarded writer receives the initialize request on its stdin', async t => {
+  const {tmp, project} = fixture(t);
+  const {file, args} = targetCommand(null, project, 'rpc-stdin', 1, 'run');
+  const runner = execute(file, args, { timeout:10000, env:{ ...process.env, RELAY_FIXTURE:tmp,
+    CODEX_RELAY_CODEX:fileURLToPath(new URL('./fake_codex.py', import.meta.url)) } });
+  runner.child.stdin.end(JSON.stringify({ id:1, method:'initialize' }) + '\n');
+  const {stdout} = await runner;
+  const [ready, reply] = stdout.trim().split('\n');
+  assert.equal(JSON.parse(ready.slice(targetPrefix.length)).status, 'ready');
+  assert.ok(reply, 'Codex exited before answering the initialize request');
+  assert.deepEqual(JSON.parse(reply), { id:1, result:{ userAgent:'fixture', platformOs:'linux' } });
 });
 
 test('a crashed target helper leaves an identifiable group that a reconnect can stop and release', async t => {

@@ -123,10 +123,13 @@ async function run() {
     // The shell cannot exec Codex until this transaction commits the child identity.
     // If the parent dies first, its pipe closes and this child exits without launching.
     const nonce = randomUUID();
+    // Reuse the gate descriptor for the RPC input before starting a background
+    // command. Dash redirects its fd 0 to /dev/null before applying redirections.
     const guard = `IFS= read -r gate <&3 && [ "$gate" = go ] || exit 75
-exec 3<&-
+exec 3<&0
 trap ':' TERM INT HUP
-"$@" <&0 & cli=$!
+"$@" <&3 3<&- & cli=$!
+exec 3<&-
 while :; do
   wait "$cli"; status=$?
   kill -0 "$cli" 2>/dev/null || break
