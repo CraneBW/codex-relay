@@ -20,10 +20,8 @@ elif command == "send-message":
     record("delivery-attempts.jsonl", sys.argv[1:])
     tasks = re.findall(r"^任务 ([0-9a-f-]{36})$", args[0], re.MULTILINE)
     held = [root / f"hold-delivery-{key}" for key in (target, *tasks)]
-    deadline = time.monotonic() + 15
+    # Release is signalled by test teardown or the marker owner. Notices owns the transport timeout.
     while any(marker.exists() for marker in held):
-        if time.monotonic() >= deadline:
-            sys.exit("测试投递等待超时")
         time.sleep(.02)
     if (root / f"dead-{target}").exists():
         sys.exit("目标子代理已退出")
