@@ -291,9 +291,10 @@ export class Supervisor {
         throw Error('这个 requestKey 的首次超时配置不同。变更派单超时需要新的 requestKey。');
       if ((known.initialNotifyGroup ?? null) !== notifyGroup)
         throw Error('这个 requestKey 的首次回传组不同。变更派单需要新的 requestKey。');
+      const dispatchCwd = known.recoveryWorktree?.originalCwd ?? known.cwd;
       if ((known.kind ?? 'execution') !== kind || (known.template ?? null) !== template ||
           (templated && (known.title !== title || known.initialDifficulty !== difficulty)) ||
-          (known.host ?? null) !== host || known.cwd !== cwd || known.goal !== goal || known.mode !== mode || (known.initialModel ?? known.model) !== model ||
+          (known.host ?? null) !== host || dispatchCwd !== cwd || known.goal !== goal || known.mode !== mode || (known.initialModel ?? known.model) !== model ||
           (known.initialEffort ?? known.effort) !== effort || (known.graphId ?? null) !== graphId ||
           (known.graphTitle ?? null) !== graphTitle || (known.nodeLabel ?? null) !== nodeLabel ||
           originalParents.length !== dependsOn.length || dependsOn.some(parent => !originalParents.includes(parent)))
@@ -418,7 +419,7 @@ export class Supervisor {
     };
     const inWorkspace = task => {
       if (task.host) return false;
-      const path = task.repoRoot || task.cwd;
+      const path = task.recoveryWorktree?.originalRepoRoot || task.repoRoot || task.cwd;
       return !!path && inMountedWorkspace(path);
     };
     if (conversation) {
@@ -781,6 +782,8 @@ export class Supervisor {
       run.startingThread = false;
       if (t.threadId && t.threadId !== data.thread.id) throw Error('Codex 返回了不同的会话。原任务已保留。');
       t.threadId = data.thread.id;
+      if (t.recoveryWorktree && canonicalPath(data.thread.cwd) !== cwd)
+        throw Error('Codex 返回的会话目录与恢复副本不符。预期 ' + cwd + '，实际 ' + (data.thread.cwd || '未知'));
       t.executionCwd = data.thread.cwd || cwd;
       this.store.log(t, 'permission', `${permission} · ${sandbox} · ${approvalPolicy}`);
       this.store.persist(t);

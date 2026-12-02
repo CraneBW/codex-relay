@@ -2,13 +2,18 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { SUPPORTED_PROTOCOL_VERSIONS } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { resolveSocketPath } from './paths.mjs';
 import { approvalPolicies, codingModels, difficulties, efforts, permissions, sandboxModes } from './models.mjs';
 import { builtinTemplateIds } from './templates.mjs';
 import { version } from './version.mjs';
 import { WorkerClient } from './worker-client.mjs';
+import { diagnoseRuntime, installedBuild, probeWorker, runningRuntime } from './runtime-health.mjs';
 
+// The entry point lives one directory below the plugin root for both src/server.mjs and dist/server.cjs.
+const root = dirname(dirname(process.argv[1]));
+const mcpRuntime = { ...runningRuntime(root, 'mcp'), mcpProtocolVersions: SUPPORTED_PROTOCOL_VERSIONS };
 const server = new McpServer({ name: 'codex-relay', version });
 const uri = 'ui://codex-relay/board.html';
 const panelPath = join(dirname(process.argv[1]), 'board.html');
@@ -64,6 +69,12 @@ function register(name, description, shape, method) {
     try { return result(await worker.request(method, a, extra.signal)); } catch (e) { return failure(e); }
   });
 }
+server.registerTool('relay_health', { description: '只读检查当前宿主 MCP、后台组件和磁盘安装的构建、协议与能力。', inputSchema: {},
+  annotations: { readOnlyHint: true }, _meta: modelOnly }, async (_, extra) => {
+  const installed = installedBuild(root);
+  const worker = diagnoseRuntime('worker', installed, await probeWorker(socketPath, extra.signal));
+  return result({ observedAt: new Date().toISOString(), installed, mcp: diagnoseRuntime('mcp', installed, { runtime: mcpRuntime }), worker });
+});
 register('relay_dispatch', '将实现、修复或测试交给 Codex。常见任务直接传 template（' + builtinTemplateIds + '），可用 relay_templates 查询全部预设。' + codingRoutes + ' 可独立覆盖 model 和 effort，省略的参数按难度取默认值。会话权限省略时使用 default。' + permissionPresets + ' 立即返回任务 ID，完成或阻塞会唤醒原对话。收到回执后结束本轮，不调用状态工具等待。', {
   requestKey: z.string().trim().min(1).max(140).describe('本对话内唯一且可重试的任务标识；重试用原值。'),
   template: z.string().trim().min(1).max(160).optional().describe('预设 ID、名称或别名。提供时可省略 title 和 goal。'),

@@ -38,6 +38,7 @@ function fixture(t) {
     const task = plan();
     createWorktree(task); task.worktreePhase = 'used';
     writeFileSync(join(task.worktreePath, filename), content);
+    store.persist(task);
     await sup.captureDelivery(task); sup.settle(task, false);
     assert.equal(task.status, 'review');
     return task;

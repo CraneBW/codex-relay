@@ -198,11 +198,9 @@ test('a concurrent host config update is preserved and retry merges it', t => {
 test('doctor reads the worker database and confirms its lock survives garbage collection', async t => {
   const f = fixture(t);
   f.put(f.source, 'package.json', '{"version":"0.1.1","engines":{"node":">=22.13.0"}}');
-  for (const name of ['scripts/doctor.mjs', 'src/paths.mjs', 'src/store.mjs', 'src/models.mjs', 'src/templates.mjs',
-    'src/worktrees.mjs', 'src/diffs.mjs', 'src/board-order.mjs']) {
-    const dest = join(f.source, name);
-    cpSync(fileURLToPath(new URL('../' + name, import.meta.url)), dest);
-  }
+  // Run both processes from the same release so the build fingerprints and all runtime imports match.
+  for (const name of ['scripts/doctor.mjs', 'scripts/doctor-runtime.mjs', 'sidecars/events/worker.mjs', 'src'])
+    cpSync(fileURLToPath(new URL('../' + name, import.meta.url)), join(f.source, name), { recursive: true });
   writeDistManifest(f.source, buildInputHashes(f.source));
   const runtime = join(f.dir, 'runtime');
   const env = { ...process.env, CODEX_RELAY_DATA:runtime, CODEX_RELAY_SOCKET_DIR:runtime,
@@ -220,7 +218,7 @@ test('doctor reads the worker database and confirms its lock survives garbage co
     timer.unref();
   `);
   const worker = spawn(process.execPath, ['--expose-gc', '--disable-warning=ExperimentalWarning',
-    '--import', preload, fileURLToPath(new URL('../sidecars/events/worker.mjs', import.meta.url))],
+    '--import', preload, join(f.source, 'sidecars/events/worker.mjs')],
     { env, stdio: ['ignore', 'ignore', 'pipe'] });
   const exited = once(worker, 'exit');
   let stderr = '';

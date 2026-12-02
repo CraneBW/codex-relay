@@ -2,6 +2,7 @@ import net from 'node:net';
 import { chmodSync, lstatSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { dataDir, dataLockName, socketDir, socketPath, workerSocketDir } from '../../src/paths.mjs';
 import { Store } from '../../src/store.mjs';
@@ -9,7 +10,9 @@ import { Supervisor } from '../../src/supervisor.mjs';
 import { Notices } from '../../src/notices.mjs';
 import { contextKey } from '../../src/context.mjs';
 import { listTemplates } from '../../src/templates.mjs';
+import { runningRuntime } from '../../src/runtime-health.mjs';
 
+const runtime = runningRuntime(fileURLToPath(new URL('../../', import.meta.url)), 'worker');
 process.umask(0o077);
 if (socketDir !== workerSocketDir) throw Error('套接字目录已由旧 worker 占用：' + socketDir + '。退出旧 worker 后重启会使用 ' + workerSocketDir);
 mkdirSync(socketDir, { recursive: true, mode: 0o700 });
@@ -59,7 +62,8 @@ const server = net.createServer(socket => {
     try {
       let result;
       if (supervisor.closing) throw Error('反重力正在关闭，进度已保存。');
-      if (method === 'dispatch') result = await supervisor.dispatch(args);
+      if (method === 'health') result = runtime;
+      else if (method === 'dispatch') result = await supervisor.dispatch(args);
       else if (method === 'discuss') result = await supervisor.dispatch(args, true);
       else if (method === 'control') result = await supervisor.control(args);
       else if (method === 'adopt') result = await supervisor.adopt(args);

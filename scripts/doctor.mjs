@@ -2,15 +2,23 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import net from 'node:net';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { dataDir, dataLockName, socketDir, socketPath } from '../src/paths.mjs';
+import { inspectDatabase } from '../src/database-diagnostics.mjs';
 import { distStatus } from './dist-status.mjs';
+import { checkRuntime } from './doctor-runtime.mjs';
 
-const { values: options } = parseArgs({ options: { fix: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } } });
+const { values: options } = parseArgs({ options: {
+  fix: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+  'mcp-health': { type: 'string' }, 'plugin-root': { type: 'string' },
+} });
 if (options.help) {
-  console.log(`用法：npm run doctor [-- --fix]
+  console.log(`用法：npm run doctor -- [--fix] [--mcp-health FILE] [--plugin-root DIR]
+
+  --mcp-health FILE  当前宿主的 relay_health JSON 结果；旧 MCP 使用完整的 tools/list 响应
+  --plugin-root DIR  只读对照该安装目录的运行构建清单和回执（默认使用本脚本所在插件）
 
   --fix  修复可安全处理的问题：
          · 构建清单不符且本地有开发依赖时重新构建 dist
@@ -104,16 +112,12 @@ function checkDatabase(DatabaseSync, path, days) {
   let db;
   try {
     db = new DatabaseSync(path, { readOnly: true });
-    db.exec('PRAGMA busy_timeout=1000; BEGIN');
-    const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name").all();
-    const counts = tables.map(({ name }) => {
-      const identifier = '"' + name.replaceAll('"', '""') + '"';
-      return name + '=' + db.prepare('SELECT count(*) AS total FROM ' + identifier).get().total;
-    });
-    const prunable = days > 0 && tables.some(t => t.name === 'tasks')
-      ? db.prepare(prunableSql).get(new Date(Date.now() - days * 86400000).toISOString()).total : 0;
+    db.exec('PRAGMA busy_timeout=1000; PRAGMA trusted_schema=OFF; BEGIN');
+    const { userVersion, schema, counts } = inspectDatabase(db);
+    const totals = Object.entries(counts).map(([name, total]) => name + '=' + total);
+    const prunable = days > 0 ? db.prepare(prunableSql).get(new Date(Date.now() - days * 86400000).toISOString()).total : 0;
     db.exec('COMMIT');
-    report('OK', 'SQLite', `${path} · ${megabytes(fileSize(path))} · ${tables.length} 张表${counts.length ? ' · ' + counts.join('，') : ''}`);
+    report('OK', 'SQLite', `${path} · ${megabytes(fileSize(path))} · ${totals.length} 张表 · ${totals.join('，')} · schema=${schema} · user_version=${userVersion}`);
     return prunable;
   } catch (error) {
     report('FAIL', 'SQLite', path + ' · ' + error.message);
@@ -173,6 +177,7 @@ try {
 
 const [socketLevel, socketDetail] = await checkSocket();
 report(socketLevel, '套接字', socketPath + ' · ' + socketDetail);
+await checkRuntime(resolve(options['plugin-root'] ?? root), socketPath, options['mcp-health'], report);
 if (nodeSupported) {
   const { DatabaseSync } = await import('node:sqlite');
   const { retentionDays } = await import('../src/store.mjs');

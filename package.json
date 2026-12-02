@@ -12,6 +12,8 @@
     "check:dist": "node scripts/check-dist.mjs",
     "package": "node scripts/package.mjs",
     "doctor": "/bin/sh scripts/run-node.sh --disable-warning=ExperimentalWarning scripts/doctor.mjs",
+    "backup": "/bin/sh scripts/run-node.sh --disable-warning=ExperimentalWarning scripts/recovery.mjs backup",
+    "restore": "/bin/sh scripts/run-node.sh --disable-warning=ExperimentalWarning scripts/recovery.mjs restore",
     "test:unit": "node --test tests/test_*.mjs",
     "test": "npm run test:unit && python3 -B tests/regress.py"
   },
