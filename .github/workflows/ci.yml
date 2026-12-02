@@ -5,26 +5,88 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    outputs:
+      artifact_id:
+        value: ${{ jobs.package.outputs.artifact_id }}
+      archive:
+        value: ${{ jobs.package.outputs.archive }}
+      sha256:
+        value: ${{ jobs.package.outputs.sha256 }}
+      commit:
+        value: ${{ jobs.package.outputs.commit }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      archive: ${{ steps.build.outputs.archive }}
+      sha256: ${{ steps.build.outputs.sha256 }}
+      commit: ${{ steps.build.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Package the event commit
+        id: build
+        shell: bash
+        run: |
+          commit=$(git rev-parse HEAD)
+          test "$commit" = "$(git rev-parse --verify "$GITHUB_SHA^{commit}")"
+          version=$(node -p "require('./package.json').version")
+          archive="codex-relay-v${version}.tar.gz"
+          tag="v$version"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
+          npm run check:dist
+          npm run package -- --tag "$tag" --out "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/release"
+          sha256sum -c "$archive.sha256"
+          tar -xOzf "$archive" codex-relay/release-provenance.json |
+            node -e 'const p = JSON.parse(require("node:fs").readFileSync(0));
+              require("node:assert/strict").equal(p.commit, process.argv[1]);
+              require("node:assert/strict").equal(p.version, process.argv[2]);' "$commit" "$version"
+          {
+            echo "archive=$archive"
+            echo "sha256=$(sha256sum "$archive" | cut -d' ' -f1)"
+            echo "commit=$commit"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: relay-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          compression-level: 0
+
   test:
+    needs: package
     name: ${{ matrix.os }} · Node ${{ matrix.node }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        node: ['22.13', '24']
+        node: ['22.13.0', '24']
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.package.outputs.commit }}
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
@@ -32,14 +94,35 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: npm ci
+      - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always --no-audit
       - name: Committed dist matches sources
         run: npm run check:dist
-      - name: Rebuild is reproducible
+      - name: Rebuild matches committed dist
         run: |
           npm run build
           git diff --exit-code -- dist
-      - name: Unit tests and simulated regressions
+          test -z "$(git ls-files --others --exclude-standard -- dist)"
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/release
+      - name: Verify candidate and published v0.2.0 archives
+        env:
+          ARCHIVE: ${{ needs.package.outputs.archive }}
+          SHA256: ${{ needs.package.outputs.sha256 }}
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/release"
+          shasum -a 256 -c "$ARCHIVE.sha256"
+          printf '%s  %s\n' "$SHA256" "$ARCHIVE" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/previous"
+          cd "$RUNNER_TEMP/previous"
+          file=codex-relay-v0.2.0.tar.gz
+          curl -fsSL --retry 3 --max-time 90 -o "$file" "https://github.com/CraneBW/codex-relay/releases/download/v0.2.0/$file"
+          printf '%s  %s\n' 47086458b0e3517bb946c17c8906547f816e6653a8175e537261f63bf2fd3385 "$file" | shasum -a 256 -c -
+      - name: Run tests, packaged install, upgrade, rollback and host handoff regressions
+        env:
+          CODEX_RELAY_CANDIDATE_ARCHIVE: ${{ runner.temp }}/release/${{ needs.package.outputs.archive }}
+          CODEX_RELAY_PREVIOUS_ARCHIVE: ${{ runner.temp }}/previous/codex-relay-v0.2.0.tar.gz
         run: npm test
-      - name: Release archive can be produced
-        run: npm run package -- --out "$RUNNER_TEMP/release"

@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { sign } from '../src/context.mjs';
 import { socketPath } from '../src/paths.mjs';
 import { WorkerClient } from '../src/worker-client.mjs';
@@ -40,7 +41,7 @@ async function handle(event) {
   const roots = Array.isArray(event.workspacePaths) ? event.workspacePaths.filter(path => typeof path === 'string') : [];
   const args = { origin, roots, hostProof: sign(origin, roots),
     ...(evidence ? { kind: 'quota', evidence } : { kind: error ? 'error' : 'idle' }) };
-  const client = new WorkerClient(socketPath);
+  const client = new WorkerClient(socketPath, fileURLToPath(new URL('..', import.meta.url)));
   try {
     const result = await client.request('handoffStop', args, AbortSignal.timeout(timeoutMs));
     if (idle && typeof result?.reason === 'string' && result.reason.trim())

@@ -1,0 +1,23 @@
+name: Dependency audit
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Audit the full dependency lockfile
+        # Advisory severity covers every platform. GHSA-ghv9-86vm-4v8m affected
+        # Windows batch spawning. The Linux/macOS release locks the fixed 7.x line.
+        run: npm audit --package-lock-only --include=dev --audit-level=high --registry=https://registry.npmjs.org

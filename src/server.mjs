@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -12,11 +12,13 @@ import { WorkerClient } from './worker-client.mjs';
 import { diagnoseRuntime, installedBuild, probeWorker, runningRuntime } from './runtime-health.mjs';
 
 // The entry point lives one directory below the plugin root for both src/server.mjs and dist/server.cjs.
+const serverDir = typeof __dirname === 'string' ? __dirname : dirname(realpathSync(process.argv[1]));
 const root = dirname(dirname(process.argv[1]));
-const mcpRuntime = { ...runningRuntime(root, 'mcp'), mcpProtocolVersions: SUPPORTED_PROTOCOL_VERSIONS };
+const mcpRuntime = { ...runningRuntime(dirname(serverDir), 'mcp'), mcpProtocolVersions: SUPPORTED_PROTOCOL_VERSIONS };
 const server = new McpServer({ name: 'codex-relay', version });
 const uri = 'ui://codex-relay/board.html';
-const panelPath = join(dirname(process.argv[1]), 'board.html');
+// Pin lazy resource reads to the generation that started this MCP process.
+const panelPath = join(serverDir, 'board.html');
 let panelHtml;
 const context = {
   origin: z.string().optional().describe('由反重力钩子写入当前对话 ID。'),
@@ -60,7 +62,7 @@ const timeouts = {
   timeoutMs: z.number().int().min(1).optional().describe('单轮总执行时长上限，单位毫秒。续跑省略时沿用上轮，首次派单省略时不限。'),
 };
 
-const worker = new WorkerClient(resolveSocketPath);
+const worker = new WorkerClient(resolveSocketPath, dirname(serverDir));
 const result = (data, text) => ({ content: [{ type: 'text', text: text || JSON.stringify(data) }], structuredContent: data });
 const failure = error => ({ isError: true, content: [{ type: 'text', text: error.message }],
   ...(error.details ? { structuredContent: error.details } : {}) });
@@ -72,7 +74,7 @@ function register(name, description, shape, method) {
 server.registerTool('relay_health', { description: '只读检查当前宿主 MCP、后台组件和磁盘安装的构建、协议与能力。', inputSchema: {},
   annotations: { readOnlyHint: true }, _meta: modelOnly }, async (_, extra) => {
   const installed = installedBuild(root);
-  const worker = diagnoseRuntime('worker', installed, await probeWorker(socketPath, extra.signal));
+  const worker = diagnoseRuntime('worker', installed, await probeWorker(resolveSocketPath(), extra.signal));
   return result({ observedAt: new Date().toISOString(), installed, mcp: diagnoseRuntime('mcp', installed, { runtime: mcpRuntime }), worker });
 });
 register('relay_dispatch', '将实现、修复或测试交给 Codex。常见任务直接传 template（' + builtinTemplateIds + '），可用 relay_templates 查询全部预设。' + codingRoutes + ' 可独立覆盖 model 和 effort，省略的参数按难度取默认值。会话权限省略时使用 default。' + permissionPresets + ' 立即返回任务 ID，完成或阻塞会唤醒原对话。收到回执后结束本轮，不调用状态工具等待。', {

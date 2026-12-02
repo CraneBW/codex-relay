@@ -344,7 +344,7 @@ export class Store {
     const live = this.tasks.get(proposed.id) ?? proposed;
     const previous = this.#persisted.get(live);
     const task = { ...proposed, updated: now() };
-    if (!previous && !task.host) task.cwd = localWorkspace(task.cwd);
+    if (!previous && !task.host && task.cwd) task.cwd = localWorkspace(task.cwd);
     const invalidatedNotice = !!previous?.noticeId && (task.status !== previous.status || task.noticeId !== previous.noticeId);
     const resetHandoff = notice || !streaming && !actionableNotice(task) && (task.handoffState || task.handoffContinued);
     const cold = this.#coldDiffs.get(task.id);

@@ -1,4 +1,6 @@
+import { readFileSync } from 'node:fs';
 import net from 'node:net';
+import { join } from 'node:path';
 
 const disconnected = () => Error('任务进程连接已断开。');
 const frame = packet => JSON.stringify(packet) + '\n';
@@ -33,7 +35,15 @@ export class WorkerClient {
   #index = 0;
   #closed = false;
 
-  constructor(path) { this.path = path; }
+  constructor(path, pluginRoot) {
+    this.path = path;
+    if (!pluginRoot) return;
+    try {
+      const metadata = JSON.parse(readFileSync(join(pluginRoot, '.codex-relay-release.json'), 'utf8'));
+      if (!/^[0-9a-f]{64}$/.test(metadata.buildId)) throw Error('插件安装回执中的 buildId 无效。');
+      this.buildId = metadata.buildId;
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
 
   #path() { return typeof this.path === 'function' ? this.path() : this.path; }
 
@@ -110,11 +120,15 @@ export class WorkerClient {
     const path = this.#path();
     const socket = net.createConnection(path);
     const connection = { socket, ready: false, pending: new Map() };
-    // Negotiate with a cheap read before sending any application call. Old workers reply without an ID and close.
-    socket.once('connect', () => socket.write(frame({ id: 0, method: 'board', args: { summaryOnly: true } })));
+    // Managed clients must match the running generation before sending any calls.
+    // Standalone and legacy clients keep their existing protocol negotiation.
+    const hello = this.buildId ? { method: 'releaseInfo' } : { method: 'board', args: { summaryOnly: true } };
+    socket.once('connect', () => socket.write(frame({ id: 0, ...hello })));
     readFrames(socket, response => {
       if (connection.ready) {
         connection.pending.get(response.id)?.receive(response);
+      } else if (this.buildId && (response.id !== 0 || response.result?.buildId !== this.buildId)) {
+        socket.destroy(Error('后台组件与当前插件 buildId 不一致，请重新打开 Antigravity 以加载同一版本。'));
       } else if (response.id === 0) {
         connection.ready = true;
         for (const entry of connection.pending.values()) this.#send(entry);

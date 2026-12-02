@@ -1,6 +1,6 @@
 {
   "name": "codex-relay",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -16,6 +16,9 @@
     "restore": "/bin/sh scripts/run-node.sh --disable-warning=ExperimentalWarning scripts/recovery.mjs restore",
     "test:unit": "node --test tests/test_*.mjs",
     "test": "npm run test:unit && python3 -B tests/regress.py"
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.0"
   },
   "devDependencies": {
     "@modelcontextprotocol/ext-apps": "2.0.4",

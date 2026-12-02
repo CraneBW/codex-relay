@@ -1,0 +1,307 @@
+import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync,
+  rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
+import { fingerprint } from './dist-status.mjs';
+import { homedir } from 'node:os';
+import { basename, dirname, join, relative, resolve } from 'node:path';
+
+export const receiptName = '.codex-relay-installed.json';
+export const metadataName = '.codex-relay-release.json';
+export const stat = path => lstatSync(path, { throwIfNoEntry:false });
+export const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+export const readText = path => stat(path) ? readFileSync(path, 'utf8') : null;
+
+export function atomicWrite(path, value, mode = 0o600) {
+  const tmp = join(dirname(path), '.codex-relay-' + randomUUID() + '.tmp');
+  try {
+    writeFileSync(tmp, value, { mode, flag:'wx' });
+    renameSync(tmp, path);
+  } finally { rmSync(tmp, { force:true }); }
+}
+
+function fileIdentity(path) {
+  const info = lstatSync(path, { throwIfNoEntry:false, bigint:true });
+  return info ? info.dev + '/' + info.ino : null;
+}
+
+function lock(path, message) {
+  mkdirSync(dirname(path), { recursive:true, mode:0o700 });
+  const existing = stat(path);
+  if (existing && !existing.isFile()) throw Error('后台锁路径类型异常 ' + path);
+  const db = new DatabaseSync(path);
+  try {
+    db.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE');
+    return db;
+  } catch (error) {
+    db.close();
+    if ([5, 6].includes(error.errcode & 0xff)) throw Error(message + ' · ' + path);
+    throw error;
+  }
+}
+
+export async function runtimePaths(customConfig) {
+  const explicitData = process.env.CODEX_RELAY_DATA || process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const explicitSocket = process.env.CODEX_RELAY_SOCKET_DIR;
+  if (customConfig) return {
+    data:explicitData ? [resolve(explicitData)] : [], socket:explicitSocket ? resolve(explicitSocket) : null,
+  };
+  const { dataDir, socketDir } = await import('../src/paths.mjs');
+  const hostData = join(homedir(), '.gemini', 'antigravity', 'sidecar_data', 'codex-relay', 'events', 'data');
+  return { data:[...new Set(explicitData ? [resolve(dataDir)] : [hostData, resolve(dataDir)])], socket:resolve(socketDir) };
+}
+
+export async function workerInfo(socketDir) {
+  if (!socketDir) return { connected:false };
+  return new Promise((done, fail) => {
+    const socket = net.createConnection(join(socketDir, 'events.sock'));
+    let connected = false, input = '';
+    function finish(info) { socket.destroy(); done({ connected, info }); }
+    socket.setEncoding('utf8');
+    socket.setTimeout(1000, () => finish());
+    socket.once('connect', () => {
+      connected = true;
+      socket.write(JSON.stringify({ method:'releaseInfo' }) + '\n');
+    });
+    socket.once('error', error => {
+      if (!connected && !['ENOENT', 'ECONNREFUSED'].includes(error.code)) { socket.destroy(); fail(error); }
+      else finish();
+    });
+    socket.once('end', () => finish());
+    socket.on('data', part => {
+      input += part;
+      if (input.length > 16384) return finish();
+      const newline = input.indexOf('\n');
+      if (newline >= 0) {
+        try { finish(JSON.parse(input.slice(0, newline)).result); }
+        catch { finish(); }
+      }
+    });
+  });
+}
+
+export async function withWorkerStopped(runtime, run) {
+  const locks = [];
+  const busy = '后台组件正在运行。请退出 Antigravity，等待 worker 停止后重新运行安装命令';
+  try {
+    if (runtime.socket) {
+      mkdirSync(runtime.socket, { recursive:true, mode:0o700 });
+      const directory = stat(runtime.socket);
+      if (!directory.isDirectory() || directory.uid !== process.getuid()) throw Error('套接字目录的所有者不匹配 ' + runtime.socket);
+      locks.push(lock(join(runtime.socket, 'worker.lock.sqlite'), busy));
+    }
+    for (const data of runtime.data) locks.push(lock(join(data, 'data.lock.sqlite'), busy));
+    if ((await workerInfo(runtime.socket)).connected) throw Error(busy);
+    return run();
+  } finally { for (const db of locks.reverse()) db.close(); }
+}
+
+function snapshotData(directories, backup) {
+  const databases = [];
+  for (const dir of directories) {
+    const source = join(dir, 'tasks.sqlite');
+    if (!existsSync(source)) continue;
+    const name = databases.length === 0 ? 'tasks.sqlite' : 'tasks-' + (databases.length + 1) + '.sqlite';
+    const snapshot = join(backup, name);
+    const db = new DatabaseSync(source, { readOnly:true });
+    try { db.prepare('VACUUM INTO ?').run(snapshot); } finally { db.close(); }
+    chmodSync(snapshot, 0o600);
+    const check = new DatabaseSync(snapshot, { readOnly:true });
+    try {
+      const rows = check.prepare('PRAGMA integrity_check').all();
+      if (rows.length !== 1 || rows[0].integrity_check !== 'ok') throw Error('任务索引备份未通过完整性检查 ' + snapshot);
+    } finally { check.close(); }
+    databases.push({ source, file:name, sha256:fingerprint(snapshot) });
+  }
+  return databases;
+}
+
+export class InstallTransaction {
+  constructor(config) {
+    this.configFile = join(config, 'config.json');
+    const plugins = join(config, 'plugins');
+    this.destination = join(plugins, 'codex-relay');
+    this.state = join(plugins, '.codex-relay-install');
+    this.work = join(this.state, 'pending');
+    this.stage = join(this.work, 'stage');
+    this.history = join(this.state, 'backups');
+    this.generations = join(this.state, 'generations');
+    this.pointer = join(this.state, 'last-install');
+    this.journal = join(this.work, 'journal.json');
+    this.lock = lock(join(this.state, 'install.lock.sqlite'), '另一个安装进程正在工作，请稍后重试');
+  }
+
+  backup(id) {
+    if (!/^[a-f0-9-]{36}$/.test(id)) throw Error('安装记录编号无效');
+    return join(this.history, id);
+  }
+
+  lastBackup() {
+    const id = readText(this.pointer);
+    const path = id && this.backup(id);
+    if (!path || !stat(join(path, 'plugin'))) throw Error('没有可回滚的旧插件备份。');
+    return path;
+  }
+
+  activeGeneration() {
+    const info = stat(this.destination);
+    if (!info || info.isDirectory()) return null;
+    if (info.isSymbolicLink()) {
+      const value = readlinkSync(this.destination);
+      if (/^\.codex-relay-install\/generations\/[a-f0-9-]{36}$/.test(value)) {
+        const path = join(dirname(this.destination), value);
+        if (stat(path)?.isDirectory()) return path;
+      }
+    }
+    throw Error('检测到本地修改，请先保存 ' + this.destination);
+  }
+
+  pointTo(generation, name) {
+    const link = join(this.work, name);
+    rmSync(link, { force:true });
+    symlinkSync(relative(dirname(this.destination), generation), link);
+    renameSync(link, this.destination);
+  }
+
+  requiresRecovery() {
+    const text = readText(this.journal);
+    return text !== null && JSON.parse(text).id !== readText(this.pointer);
+  }
+
+  recover() {
+    const text = readText(this.journal);
+    if (text !== null) {
+      const { id, hadPlugin, previousId, legacyTarget, settings } = JSON.parse(text);
+      if (previousId && !/^[a-f0-9-]{36}$/.test(previousId)) throw Error('旧版安装记录编号无效');
+      const previousGeneration = previousId && join(this.generations, previousId);
+      if (readText(this.pointer) !== id) {
+        const backup = this.backup(id), old = join(backup, 'plugin');
+        const generation = join(this.generations, id);
+        const releaseActivePath = () => {
+          if (stat(this.destination)?.isDirectory()) {
+            mkdirSync(this.generations, { recursive:true, mode:0o700 });
+            renameSync(this.destination, generation);
+          } else if (stat(this.destination)) rmSync(this.destination);
+        };
+        if (previousGeneration) {
+          if (legacyTarget && stat(join(this.work, 'replaced-pointer'))) {
+            if (stat(this.destination)?.isDirectory()) releaseActivePath();
+            if (!stat(this.destination)) this.pointTo(previousGeneration, 'revert');
+          } else if (this.activeGeneration() === generation) this.pointTo(previousGeneration, 'revert');
+        } else if (stat(old)) {
+          // A legacy directory is moved only while both worker locks are held.
+          releaseActivePath();
+          renameSync(old, this.destination);
+        } else if (!hadPlugin && (this.activeGeneration() === generation || (legacyTarget && !stat(this.stage)))) {
+          releaseActivePath();
+        }
+        const configInode = readText(join(this.work, 'config-inode'));
+        if (settings && configInode && fileIdentity(this.configFile) === configInode && readText(this.configFile) === settings.next) {
+          if (settings.original === null) rmSync(this.configFile);
+          else atomicWrite(this.configFile, settings.original, settings.mode);
+        }
+        // A process may have resolved this physical generation just before a crash.
+        // Preserve its lazy imports, any later user files and its pre-switch DB snapshot.
+        if (stat(generation)) {
+          console.log('恢复时保留的插件目录 ' + generation);
+          if (stat(backup)) console.log('恢复时保留的升级前备份 ' + backup);
+        } else rmSync(backup, { recursive:true, force:true });
+      }
+    }
+    rmSync(this.work, { recursive:true, force:true });
+  }
+
+  begin() { mkdirSync(this.stage, { recursive:true, mode:0o700 }); }
+
+  switch(build, settings, runtime, identity, verifyLocal) {
+    const hadPlugin = Boolean(stat(this.destination)), id = randomUUID(), backup = this.backup(id);
+    const originalConfig = readText(this.configFile);
+    const previousGeneration = this.activeGeneration();
+    const legacyTarget = !identity.buildId;
+    const previousId = previousGeneration && basename(previousGeneration);
+    atomicWrite(this.journal, JSON.stringify({ id, hadPlugin, previousId, legacyTarget, settings }));
+    if (!legacyTarget) {
+      const previous = hadPlugin ? { version:build.version, buildId:build.buildId, commit:build.commit,
+        backup:relative(dirname(this.destination), backup) } : null;
+      writeFileSync(join(this.stage, metadataName), JSON.stringify({ ...identity, migrationVersion:1, previous }, null, 2) + '\n', { mode:0o600 });
+    }
+    if (hadPlugin) {
+      mkdirSync(backup, { recursive:true, mode:0o700 });
+      const databases = snapshotData(runtime.data, backup);
+      if (originalConfig !== null) writeFileSync(join(backup, 'config.json'), originalConfig, { mode:0o600 });
+      writeFileSync(join(backup, 'backup.json'), JSON.stringify({ ...build, databases }, null, 2), { mode:0o600 });
+    }
+    if (previousGeneration) symlinkSync(relative(backup, previousGeneration), join(backup, 'plugin'));
+    else if (hadPlugin) renameSync(this.destination, join(backup, 'plugin'));
+    if (legacyTarget) {
+      if (previousGeneration) renameSync(this.destination, join(this.work, 'replaced-pointer'));
+      renameSync(this.stage, this.destination);
+    } else {
+      mkdirSync(this.generations, { recursive:true, mode:0o700 });
+      const generation = join(this.generations, id);
+      renameSync(this.stage, generation);
+      this.pointTo(generation, 'candidate');
+    }
+    if (hadPlugin) verifyLocal(join(backup, 'plugin'));
+    applySettings(this.configFile, settings, inode => atomicWrite(join(this.work, 'config-inode'), inode));
+    atomicWrite(this.pointer, id);
+    if (hadPlugin) console.log('升级前备份 ' + backup);
+    if (build.rollbackUnavailable) console.log('旧版备份仅供手动恢复 · ' + build.rollbackUnavailable);
+  }
+}
+
+export function applySettings(path, settings, recordInode) {
+  if (!settings) return;
+  const { original, next, mode } = settings;
+  const tmp = join(dirname(path), '.codex-relay-' + randomUUID() + '.tmp');
+  const check = () => {
+    if (readText(path) !== original) throw Error('反重力刚更新了配置，请重新运行安装命令以合并最新设置。');
+  };
+  try {
+    writeFileSync(tmp, next, { mode, flag:'wx' });
+    check();
+    if (original !== null) {
+      const backup = join(dirname(path), 'config.before-codex-relay-' + randomUUID() + '.json');
+      writeFileSync(backup, original, { mode:0o600, flag:'wx' });
+      console.log('配置备份 ' + backup);
+    }
+    check();
+    recordInode?.(fileIdentity(tmp));
+    renameSync(tmp, path);
+  } finally { rmSync(tmp, { force:true }); }
+}
+
+// Record user files and directories while copying them. Re-read the old tree after
+// switching the pointer to catch an edit that raced staging, including a new unknown file.
+export function unknownFiles(source, managed, stage) {
+  const directories = new Set();
+  for (const file of managed) {
+    for (let parent = dirname(file); parent !== '.'; parent = dirname(parent)) directories.add(parent);
+  }
+  const snapshot = Object.create(null);
+  function visit(name) {
+    if (managed.has(name) || name === receiptName || name === metadataName) return;
+    const path = join(source, name), dest = stage && join(stage, name);
+    const info = stat(path);
+    if (!name || info.isDirectory()) {
+      const userDirectory = name && !directories.has(name);
+      if (userDirectory && dest) mkdirSync(dest, { recursive:true });
+      for (const child of readdirSync(path).sort()) visit(join(name, child));
+      if (userDirectory) {
+        snapshot[name] = ['directory', info.mode & 0o7777];
+        if (dest) chmodSync(dest, info.mode & 0o7777);
+      }
+    } else {
+      if (info.isFile()) snapshot[name] = ['file', info.mode & 0o7777, fingerprint(path)];
+      else if (info.isSymbolicLink()) snapshot[name] = ['link', readlinkSync(path)];
+      else throw Error('插件目录中有无法安全复制的本地文件 ' + path);
+      if (dest) {
+        mkdirSync(dirname(dest), { recursive:true });
+        cpSync(path, dest, { errorOnExist:true, force:false, preserveTimestamps:true, verbatimSymlinks:true });
+      }
+    }
+  }
+  visit('');
+  return JSON.stringify(snapshot);
+}

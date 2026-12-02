@@ -5,27 +5,39 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
   release:
+    needs: verify
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
         with:
-          node-version: '22.13'
-          cache: npm
-      - uses: actions/setup-python@v5
+          ref: ${{ needs.verify.outputs.commit }}
+      - uses: actions/download-artifact@v4
         with:
-          python-version: '3.12'
-      - run: npm ci
-      - run: npm run check:dist
-      - run: npm test
-      - name: Build release archive
-        run: npm run package -- --tag "$GITHUB_REF_NAME" --out release
-      - name: Publish GitHub release
+          artifact-ids: ${{ needs.verify.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/release
+      - name: Publish the archive that passed the matrix
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" release/* --title "Codex Relay $GITHUB_REF_NAME" --generate-notes --verify-tag
+          ARCHIVE: ${{ needs.verify.outputs.archive }}
+          SHA256: ${{ needs.verify.outputs.sha256 }}
+          VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          git fetch --depth=1 origin "refs/tags/$GITHUB_REF_NAME"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$VERIFIED_COMMIT"
+          test "$ARCHIVE" = "codex-relay-$GITHUB_REF_NAME.tar.gz"
+          cd "$RUNNER_TEMP/release"
+          sha256sum -c "$ARCHIVE.sha256"
+          printf '%s  %s\n' "$SHA256" "$ARCHIVE" | sha256sum -c -
+          gh release create "$GITHUB_REF_NAME" "$ARCHIVE" "$ARCHIVE.sha256" --repo "$GITHUB_REPOSITORY" \
+            --title "Codex Relay $GITHUB_REF_NAME" --generate-notes --verify-tag

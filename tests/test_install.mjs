@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
-import { buildInputHashes, distStatus, writeDistManifest } from '../scripts/dist-status.mjs';
+import { distStatus, fingerprint } from '../scripts/dist-status.mjs';
+import { copyRelease, environment, put, seal } from './release-fixture.mjs';
 
 const receiptName = '.codex-relay-installed.json';
 const launcher = 'scripts/run-node.sh';
@@ -17,29 +17,22 @@ function fixture(t) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const source = join(dir, 'release'), config = join(dir, 'config');
   const installed = join(config, 'plugins', 'codex-relay'), configFile = join(config, 'config.json');
-  const put = (root, name, value) => {
-    const file = join(root, name);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, value);
-    return file;
-  };
-  const payload = ['plugin.json', 'mcp_config.json', 'hooks.json', 'rules/AGENTS.md', 'skills/example/SKILL.md',
+  copyRelease(source);
+  const env = environment(dir);
+  const payload = ['plugin.json', 'mcp_config.json', 'hooks.json', 'rules/AGENTS.md', 'skills/codex-playbook/SKILL.md',
     'sidecars/events/worker.mjs', 'src/example.mjs', 'dist/server.cjs', 'dist/board.html',
     'dist/THIRD-PARTY-NOTICES.txt', 'package.json', 'package-lock.json', 'README.md', 'docs/demo/01-cover.png', 'tests/regress.py'];
-  for (const name of payload) put(source, name, name);
-  for (const name of ['build.mjs', 'install.mjs', 'dist-status.mjs'])
-    cpSync(fileURLToPath(new URL('../scripts/' + name, import.meta.url)), put(source, 'scripts/' + name, ''));
-  cpSync(fileURLToPath(new URL('../' + launcher, import.meta.url)), join(source, launcher));
-  chmodSync(join(source, launcher), 0o755);
+  put(source, 'src/example.mjs', 'export const example = 1;');
+  put(source, 'tests/regress.py', 'test file');
   const sourceTime = new Date('2025-01-01T00:00:00Z'), distTime = new Date('2025-01-02T00:00:00Z');
   for (const name of payload) {
     const stamp = name.startsWith('dist/') ? distTime : sourceTime;
     utimesSync(join(source, name), stamp, stamp);
   }
-  writeDistManifest(source, buildInputHashes(source));
-  const run = ({ flags = [], preload = [], env = {} } = {}) => spawnSync(process.execPath,
+  seal(source);
+  const run = ({ flags = [], preload = [], env: overrides = {} } = {}) => spawnSync(process.execPath,
     [...preload, join(source, 'scripts', 'install.mjs'), '--config-dir', config, ...flags],
-    { cwd: dir, encoding: 'utf8', timeout: 5000, env: { ...process.env, ...env } });
+    { cwd: dir, encoding: 'utf8', timeout: 5000, env: { ...env, ...overrides } });
   const install = options => {
     const result = run(options);
     assert.equal(result.status, 0, result.error?.message || result.stderr);
@@ -53,7 +46,7 @@ function fixture(t) {
     previous[name] = createHash('sha256').update(name).digest('hex');
     put(installed, receiptName, JSON.stringify(previous));
   };
-  return { dir, source, config, configFile, installed, put, run, install, contents, receipt, payload, addLegacy };
+  return { dir, env, source, config, configFile, installed, put, run, install, contents, receipt, payload, addLegacy };
 }
 
 test('first install includes runtime and documentation, and reinstall preserves existing config and files', t => {
@@ -61,14 +54,15 @@ test('first install includes runtime and documentation, and reinstall preserves 
   f.install();
   assert.deepEqual(JSON.parse(f.contents(f.configFile)), { sidecars: { 'codex-relay/events': { enabled: true } } });
   for (const name of f.payload.filter(name => !name.startsWith('tests/'))) {
-    assert.equal(f.contents(join(f.installed, name)), name);
-    assert.equal(f.receipt()[name], createHash('sha256').update(name).digest('hex'));
+    const sourceHash = fingerprint(join(f.source, name));
+    assert.equal(fingerprint(join(f.installed, name)), sourceHash);
+    assert.equal(f.receipt()[name], sourceHash);
   }
   assert.equal(existsSync(join(f.installed, 'tests')), false);
   assert.deepEqual(distStatus(f.installed), { missing: [], changed: [] });
   const installedLauncher = join(f.installed, launcher);
   assert.equal(statSync(installedLauncher).mode & 0o111, 0o111);
-  const launch = spawnSync(installedLauncher, ['--version'], { encoding: 'utf8', timeout: 5000 });
+  const launch = spawnSync(installedLauncher, ['--version'], { encoding: 'utf8', timeout: 5000, env: f.env });
   assert.equal(launch.status, 0, launch.error?.message || launch.stderr);
   assert.equal(launch.stdout.trim(), process.version);
   const watched = [f.configFile, join(f.installed, 'dist/server.cjs'), join(f.installed, 'README.md'), installedLauncher];
@@ -90,6 +84,7 @@ test('upgrade removes unchanged files tracked by older releases and prunes empty
   rmSync(join(f.installed, 'rules/interrupted/nested/missing.md'));
   f.put(f.installed, 'rules/shared/user.md', 'user');
   f.put(f.source, 'README.md', 'upgraded');
+  seal(f.source);
   const installedLauncher = join(f.installed, launcher);
   chmodSync(installedLauncher, 0o644);
   f.install();
@@ -99,6 +94,10 @@ test('upgrade removes unchanged files tracked by older releases and prunes empty
   assert.equal(f.contents(join(f.installed, 'README.md')), 'upgraded');
   assert.equal(statSync(installedLauncher).mode & 0o111, 0o111);
   assert.equal(Object.hasOwn(f.receipt(), 'tests/regress.py'), false);
+  const incomplete = f.run({ flags: ['--rollback'] });
+  assert.equal(incomplete.status, 1);
+  assert.match(incomplete.stderr, /旧版备份不完整.*rules\/interrupted\/nested\/missing\.md/);
+  assert.equal(f.contents(join(f.installed, 'README.md')), 'upgraded');
   f.install();
 });
 
@@ -107,19 +106,21 @@ test('local edits to retained and removed files both stop the upgrade before wri
   f.install();
   f.addLegacy('tests/keep.py');
   const receipt = f.receipt();
+  const oldReadme = f.contents(join(f.installed, 'README.md'));
   f.put(f.source, 'README.md', 'upgraded');
-  f.put(f.installed, 'rules/AGENTS.md', 'local rules');
+  seal(f.source);
   f.put(f.installed, 'tests/keep.py', 'local test');
   let result = f.run();
   assert.equal(result.status, 1);
   assert.match(result.stderr, /本地修改.*tests\/keep\.py/);
   assert.equal(f.contents(join(f.installed, 'tests/keep.py')), 'local test');
   f.put(f.installed, 'tests/keep.py', 'tests/keep.py');
+  f.put(f.installed, 'rules/AGENTS.md', 'local rules');
   result = f.run();
   assert.equal(result.status, 1);
   assert.match(result.stderr, /本地修改.*rules\/AGENTS\.md/);
   assert.equal(f.contents(join(f.installed, 'rules/AGENTS.md')), 'local rules');
-  assert.equal(f.contents(join(f.installed, 'README.md')), 'README.md');
+  assert.equal(f.contents(join(f.installed, 'README.md')), oldReadme);
   assert.equal(f.contents(join(f.installed, 'tests/keep.py')), 'tests/keep.py');
   assert.deepEqual(f.receipt(), receipt);
 });
@@ -145,7 +146,8 @@ test('edited build inputs or outputs require an explicit bypass and missing outp
   f.put(f.source, 'dist/board.html', 'changed output');
   const denied = f.run();
   assert.equal(denied.status, 1);
-  assert.match(denied.stderr, /构建清单.*src\/example\.mjs.*dist\/board\.html.*npm run build/);
+  assert.match(denied.stderr, /构建清单/);
+  for (const name of ['src/example.mjs', 'dist/board.html', 'npm run build']) assert.ok(denied.stderr.includes(name), name);
   assert.equal(existsSync(f.config), false);
   f.install({ flags: ['--allow-stale-dist'] });
   rmSync(join(f.source, 'dist/server.cjs'));
@@ -197,13 +199,8 @@ test('a concurrent host config update is preserved and retry merges it', t => {
 
 test('doctor reads the worker database and confirms its lock survives garbage collection', async t => {
   const f = fixture(t);
-  f.put(f.source, 'package.json', '{"version":"0.1.1","engines":{"node":">=22.13.0"}}');
-  // Run both processes from the same release so the build fingerprints and all runtime imports match.
-  for (const name of ['scripts/doctor.mjs', 'scripts/doctor-runtime.mjs', 'sidecars/events/worker.mjs', 'src'])
-    cpSync(fileURLToPath(new URL('../' + name, import.meta.url)), join(f.source, name), { recursive: true });
-  writeDistManifest(f.source, buildInputHashes(f.source));
   const runtime = join(f.dir, 'runtime');
-  const env = { ...process.env, CODEX_RELAY_DATA:runtime, CODEX_RELAY_SOCKET_DIR:runtime,
+  const env = { ...f.env, CODEX_RELAY_DATA:runtime, CODEX_RELAY_SOCKET_DIR:runtime,
     CODEX_RELAY_CODEX:process.execPath, CODEX_RELAY_AGENTAPI:process.execPath };
   const preload = f.put(f.dir, 'gc.mjs', `
     import { existsSync, writeFileSync } from 'node:fs';

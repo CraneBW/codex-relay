@@ -63,6 +63,7 @@ const server = net.createServer(socket => {
       let result;
       if (supervisor.closing) throw Error('反重力正在关闭，进度已保存。');
       if (method === 'health') result = runtime;
+      else if (method === 'releaseInfo') result = { buildId: runtime.buildId, version: runtime.version };
       else if (method === 'dispatch') result = await supervisor.dispatch(args);
       else if (method === 'discuss') result = await supervisor.dispatch(args, true);
       else if (method === 'control') result = await supervisor.control(args);
