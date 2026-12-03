@@ -12,10 +12,11 @@ import { Notices } from '../../src/notices.mjs';
 import { contextKey } from '../../src/context.mjs';
 import { listTemplates } from '../../src/templates.mjs';
 import { runningRuntime } from '../../src/runtime-health.mjs';
-import { currentReplyRoute } from '../../src/reply-route.mjs';
+import { currentReplyRoute, installedLegacyReplyRoutes } from '../../src/reply-route.mjs';
 import { startNoticeSender } from '../../src/notice-transport.mjs';
 
-const runtime = runningRuntime(fileURLToPath(new URL('../../', import.meta.url)), 'worker');
+const pluginRoot = fileURLToPath(new URL('../../', import.meta.url));
+const runtime = runningRuntime(pluginRoot, 'worker');
 process.umask(0o077);
 if (socketDir !== workerSocketDir) throw Error('套接字目录已由旧 worker 占用：' + socketDir + '。退出旧 worker 后重启会使用 ' + workerSocketDir);
 mkdirSync(socketDir, { recursive: true, mode: 0o700 });
@@ -75,6 +76,10 @@ try {
 writeFileSync(contextKey, randomBytes(32), { mode: 0o600 });
 try { unlinkSync(socketPath); } catch (e) { if (e.code !== 'ENOENT') throw e; }
 const store = new Store(dataDir);
+if (replyRoute) {
+  const repaired = store.repairReplyRoutes(installedLegacyReplyRoutes(pluginRoot));
+  if (repaired) console.error(`[codex-relay] 已修复 ${repaired} 项历史任务的回传地址`);
+}
 store.changes.on('storage', status => {
   if (status.degraded) console.error(`[codex-relay] SQLite 预览写入失败，存储降级（任务 ${status.taskId}）：${status.message}`);
   else console.error('[codex-relay] SQLite 写入已恢复');

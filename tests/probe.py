@@ -22,13 +22,13 @@ ENV = dict(os.environ, CODEX_RELAY_TARGET_DATA=str(TEMP / "target-leases"), CODE
 (TEMP / "info").write_text(str(ORIGIN))
 
 
-def start_worker():
-    p = subprocess.Popen(["node", "worker.mjs"], cwd=ROOT / "sidecars/events", env=ENV,
+def start_worker(root=ROOT):
+    p = subprocess.Popen(["node", "worker.mjs"], cwd=root / "sidecars/events", env=ENV,
                          stdout=(TEMP / "worker.out").open("a"), stderr=(TEMP / "worker.err").open("a"))
     for _ in range(150):
         if p.poll() is not None:
             raise RuntimeError((TEMP / "worker.err").read_text()[-1500:])
-        if (TEMP / "socket/events.sock").exists():
+        if (Path(ENV["CODEX_RELAY_SOCKET_DIR"]) / "events.sock").exists():
             return p
         time.sleep(.04)
     raise TimeoutError("sidecar startup")

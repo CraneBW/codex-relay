@@ -11,6 +11,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 CASES = {
     "ssh-backend-route": ("check_reply_routes", (), ("test_reply_route", "test_socket_paths")),
+    "legacy-reply-route-upgrade": ("check_legacy_reply_route_upgrade", (), ()),
     "async-acceptance": (None, ("check_outbox", "check_grouped_outbox"), ()),
     "handoff-recovery": ("check_notice_handoff", (), ("test_handoff_hook",)),
     "account-adoption": ("check_conversation_adopt", ("check_adopt",), ("test_adoption_context",)),

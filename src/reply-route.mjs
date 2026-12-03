@@ -1,10 +1,50 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, readlinkSync } from 'node:fs';
+import { readFileSync, readlinkSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 export const validReplyRoute = value => typeof value === 'string' && /^[ds]-[a-f0-9]{8}$/.test(value);
 export const replyRouteLabel = route => route?.startsWith('s-') ? '反重力 SSH 后台' : '反重力桌面后台';
+const profileRoot = join(homedir(), '.gemini');
+const profileDigest = profile => createHash('sha256').update(profile).digest('hex');
+const route = (kind, profile) => kind + '-' + profileDigest(profile).slice(0, 8);
+
+// The first routed release hashed relative profiles against the caller's cwd.
+// Match the recorded release, or identical routing source in a local build.
+const legacyRouteCommit = '3ceaf9ab7ff0613b74b59a3f3b62e754867b17ad';
+const legacyRouteSource = 'facdddab5581ed0a51f367549411b29c3d2f181908c682a87cf2e5247cb23156';
+function hasLegacyRoute(generation) {
+  try {
+    const receipt = JSON.parse(readFileSync(join(generation, '.codex-relay-release.json'), 'utf8'));
+    return receipt.commit === legacyRouteCommit ||
+      profileDigest(readFileSync(join(generation, 'src/reply-route.mjs'))) === legacyRouteSource;
+  } catch { return false; }
+}
+
+// Derive old addresses only from known installations. The route kind is part
+// of the address, so this migration can never move a task between desktop and SSH.
+export function installedLegacyReplyRoutes(root) {
+  const generations = dirname(realpathSync(root));
+  const aliases = new Map();
+  if (basename(generations) !== 'generations' || basename(dirname(generations)) !== '.codex-relay-install')
+    return aliases;
+  const profiles = new Set(['antigravity']);
+  const configured = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  if (configured && dirname(configured) === profileRoot) profiles.add(basename(configured));
+  for (const entry of readdirSync(generations, { withFileTypes:true })) {
+    if (!entry.isDirectory()) continue;
+    const generation = join(generations, entry.name);
+    if (!hasLegacyRoute(generation)) continue;
+    for (const profile of profiles) {
+      for (const kind of ['d', 's']) {
+        const canonical = route(kind, join(profileRoot, profile));
+        for (const cwd of [generation, join(generation, 'sidecars', 'events')])
+          aliases.set(route(kind, join(cwd, profile)), canonical);
+      }
+    }
+  }
+  return aliases;
+}
 
 function flag(args, name) {
   const index = args.findIndex(arg => arg === name || arg.startsWith(name + '='));
@@ -17,8 +57,8 @@ export function replyRouteFromServer(executable, args) {
     args.some(arg => arg === '--persistent_mode' || arg === '--persistent_mode=true');
   // Hub passes a profile name (for example "antigravity"). Its child processes
   // run from different plugin directories, but the profile is under ~/.gemini.
-  const profile = resolve(homedir(), '.gemini', flag(args, '--app_data_dir') || 'antigravity');
-  return (ssh ? 's-' : 'd-') + createHash('sha256').update(profile).digest('hex').slice(0, 8);
+  const profile = resolve(profileRoot, flag(args, '--app_data_dir') || 'antigravity');
+  return route(ssh ? 's' : 'd', profile);
 }
 
 export function currentReplyRoute() {

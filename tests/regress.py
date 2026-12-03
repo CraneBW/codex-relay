@@ -1,4 +1,4 @@
-import json, shutil, socket, sqlite3, subprocess, sys, threading, uuid
+import hashlib, json, shutil, socket, sqlite3, subprocess, sys, threading, uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from probe import ENV, MCP, NOTICES, ORIGIN, PROJECT, ROOT, TEMP, messages, notice, start_worker, until
@@ -2311,6 +2311,101 @@ def check_reply_routes():
     print('PASS desktop/SSH replies use the signed backend, wait offline, survive takeover and follow explicit adoption', flush=True)
 
 
+def check_legacy_reply_route_upgrade():
+    directory = TEMP / 'legacy-reply'
+    generations = directory / '.codex-relay-install/generations'
+    old = generations / 'previous'
+    installed = generations / 'current'
+    old.mkdir(parents=True)
+    (old / '.codex-relay-release.json').write_text(json.dumps({
+        'commit': '3ceaf9ab7ff0613b74b59a3f3b62e754867b17ad',
+    }))
+    for name in ('src', 'dist', 'sidecars'):
+        shutil.copytree(ROOT / name, installed / name)
+    shutil.copyfile(ROOT / 'package.json', installed / 'package.json')
+
+    def ssh_route(profile):
+        return 's-' + hashlib.sha256(str(profile).encode()).hexdigest()[:8]
+
+    current = ssh_route(Path.home() / '.gemini/antigravity')
+    legacy = ssh_route(old / 'antigravity')
+    unknown = 's-77777777'
+    settings = dict(CODEX_RELAY_DATA=str(directory/'state'), CODEX_RELAY_SOCKET_DIR=str(directory/'ipc'),
+                    CODEX_RELAY_REPLY_ROUTE=current, CODEX_RELAY_HANDOFF_REMINDER_MS='120000')
+    previous = {key: ENV.get(key) for key in settings}
+    ENV.update(settings)
+    worker = m = None
+
+    def record(id):
+        with sqlite3.connect(directory / 'state/tasks.sqlite') as db:
+            return json.loads(db.execute('SELECT body FROM tasks WHERE id=?', (id,)).fetchone()[0])
+
+    def dispatch(key, route, goal='QUICK', parents=()):
+        ENV['CODEX_RELAY_REPLY_ROUTE'] = route
+        try:
+            return m.scoped('relay_dispatch', dict(requestKey=key, title=key, goal=goal,
+                            mode='read', dependsOn=list(parents)))['id']
+        finally:
+            ENV['CODEX_RELAY_REPLY_ROUTE'] = current
+
+    try:
+        # A worker outside the install directory cannot derive legacy aliases.
+        worker = start_worker()
+        m = MCP()
+        review = dispatch('legacy pending review', legacy)
+        blocked = dispatch('legacy pending blocker', legacy, 'BLOCK needs input')
+        unrelated = dispatch('unknown SSH route', unknown)
+        queued = dispatch('legacy future result', legacy, parents=(review,))
+        accepted = dispatch('legacy accepted before upgrade', legacy)
+        for task in (review, blocked, unrelated, accepted):
+            until(lambda: m.inspect(task)['delivery'] == 'retry')
+        # Start review using the original, legacy address to reproduce an old terminal record.
+        ENV['CODEX_RELAY_REPLY_ROUTE'] = legacy
+        try:
+            m.accept(accepted)
+        finally:
+            ENV['CODEX_RELAY_REPLY_ROUTE'] = current
+        before = record(accepted)
+        events = {task: record(task)['noticeId'] for task in (review, blocked)}
+        assert record(queued)['status'] == 'queued'
+        assert not any(task in packet[2] for packet in messages() for task in events)
+        worker.terminate()
+        assert worker.wait(timeout=12) == 0
+
+        # The upgraded worker repairs both pending results and jobs that haven't produced one.
+        worker = start_worker(installed)
+        for task, event in events.items():
+            assert event in notice(task, timeout=8)[2]
+            until(lambda: record(task)['delivery'] == 'sent')
+            assert record(task)['replyRoute'] == current and record(task)['noticeId'] == event
+        assert record(queued)['replyRoute'] == current
+        assert record(unrelated)['replyRoute'] == unknown and record(unrelated)['delivery'] == 'retry'
+        assert not any(unrelated in packet[2] for packet in messages())
+        after = record(accepted)
+        assert after['replyRoute'] == current
+        assert all(after[key] == before[key] for key in ('updated', 'status', 'threadId', 'noticeId'))
+        m.control(accepted, 'resume', 'QUICK confirm follow-up')
+        assert before['noticeId'] not in notice(accepted, timeout=8)[2]
+        assert record(accepted)['threadId'] == before['threadId']
+        rejected(lambda: m.scoped('relay_control', dict(id=review, action='accept', expectedNotice=events[review],
+                        note='still needs review')), '核对这笔任务的当前结果')
+        m.accept(review)
+        notice(queued, timeout=8)
+        assert record(queued)['replyRoute'] == current
+    finally:
+        if m is not None:
+            m.close()
+        if worker is not None:
+            worker.terminate()
+            worker.wait(timeout=12)
+        for key, value in previous.items():
+            if value is None:
+                ENV.pop(key, None)
+            else:
+                ENV[key] = value
+    print('PASS upgrade repairs proven legacy routes before delivery and preserves original recipients and review events')
+
+
 def check():
     print("Regression workspace",TEMP,flush=True)
     check_sqlite_persist()
@@ -2505,5 +2600,6 @@ def check():
     check_conversation_adopt()
     check_resume_reconciliation()
     check_reply_routes()
+    check_legacy_reply_route_upgrade()
 
 if __name__=="__main__":check()

@@ -310,6 +310,24 @@ export class Store {
     return this.#commitTasks(changes, false);
   }
 
+  repairReplyRoutes(aliases) {
+    if (!aliases.size) return 0;
+    const changes = [];
+    for (const task of this.tasks.values()) {
+      if (task.status === 'cancelled') continue;
+      const replyRoute = aliases.get(task.replyRoute) ?? task.replyRoute;
+      const delegateReplyRoute = aliases.get(task.delegateReplyRoute) ?? task.delegateReplyRoute;
+      if (replyRoute === task.replyRoute && delegateReplyRoute === task.delegateReplyRoute) continue;
+      const next = { ...task, replyRoute, delegateReplyRoute };
+      const retry = actionableNotice(task) && task.handoffState !== 'waiting_user' &&
+        noticeReplyRoute(task) !== noticeReplyRoute(next) && ['pending', 'retry'].includes(task.delivery);
+      if (retry) Object.assign(next, { delivery:'pending', deliveryError:'' });
+      changes.push({ task:next, preserveUpdated:true,
+        noticeState:retry ? { retryAt:Date.parse(task.handoffQuotaUntil) || 0 } : null });
+    }
+    return this.persistAll(changes).length;
+  }
+
   #commitTasks(changes, streaming) {
     if (!changes.length) return [];
     this.#sync(streaming ? 'NORMAL' : 'FULL');
@@ -344,10 +362,10 @@ export class Store {
     return committed;
   }
 
-  #writeTask({ task: proposed, notice, message, noticeState }, streaming) {
+  #writeTask({ task: proposed, notice, message, noticeState, preserveUpdated }, streaming) {
     const live = this.tasks.get(proposed.id) ?? proposed;
     const previous = this.#persisted.get(live);
-    const task = { ...proposed, updated: now() };
+    const task = { ...proposed, updated: preserveUpdated ? proposed.updated : now() };
     if (!previous && !task.host && task.cwd) task.cwd = localWorkspace(task.cwd);
     const invalidatedNotice = !!previous?.noticeId && (task.status !== previous.status || task.noticeId !== previous.noticeId);
     const resetHandoff = notice || !streaming && !actionableNotice(task) && (task.handoffState || task.handoffContinued);

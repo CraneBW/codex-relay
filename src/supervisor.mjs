@@ -1493,6 +1493,10 @@ export class Supervisor {
         throw Error('继续任务需要原任务和具体的新线索或用户答复。');
       if (a.resumeIntent === 'recover' && ['done', 'review'].includes(t.status) && !needsReconciliation(t))
         return this.store.view(t, true);
+      if (a.replyRoute) {
+        if (main) t.replyRoute ??= a.replyRoute;
+        else t.delegateReplyRoute ??= a.replyRoute;
+      }
       const reconciling = needsReconciliation(t) || a.resumeIntent === 'recover';
       if (reconciling && !t.threadId) throw Error('原任务还没有可核对的 Codex 会话。');
       const prompt = discussion ? `反重力${main ? '主对话' : '子代理'}对上一轮的追问或新证据：\n` + a.note
