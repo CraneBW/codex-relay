@@ -49,6 +49,7 @@ Markdown 首次调用还要生成缓存副本。同文本再次调用复用解�
 
 - 环境为 Linux x64、Intel Core Ultra 7 270K Plus、Node v24.13.0 和 Firefox 160.0.1。固定夹具包含 200 个任务、131,072 B Diff、100 条讨论消息和 14 个活跃日。
 - 运行 `npm run build` 后执行 `npm run bench`。Firefox 默认从 PATH 查找，也可用 `BENCH_FIREFOX` 指定可执行文件。脚本在工作区创建独立 SQLite 数据库与 Firefox profile，运行结束清理。
+- 历史派单故障使用 `npm run bench -- --incidents`，也可以按场景名运行单项。该模式使用隔离的假执行端和通知接收端，记录每组是否通过及耗时。[历史故障场景](relay-incidents.md)
 - 比较已有基线检出时，在当前工作区执行 `npm run bench -- <已构建的基线检出目录>`，使用同一 Benchmark 脚本及同一数据库文件系统。表中横线表示早期基线脚本未单列该指标。
 - 每项分位数使用 151 个样本。首屏流程覆盖入口计数、面板拉取和首选详情的查询与 UTF-8 JSON 序列化。前端使用 Firefox 真 DOM，热路径按每组 24 次调用计算均摊耗时。看板查询和前端耗时是各自的离线测量。
 - 验收通过 `npm run build`、`npm run check:dist`、`npm test`（74 项单测及 37 组 Python 回归）与 `npm run bench`。全量回归使用 `TMPDIR="$PWD" GIT_CEILING_DIRECTORIES="$PWD"`，让测试夹具留在工作区并保持独立 Git 仓库边界。

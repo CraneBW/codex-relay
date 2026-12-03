@@ -353,7 +353,7 @@ export class Supervisor {
           throw Error('开始验收时请提供这笔任务的当前事件 ID。');
         const reviewPrompt = discussion ? readReviewPrompt() : null;
         const fields = discussion ? { reviewedRunKey:t.runKey } : { reviewedNoticeId:t.noticeId };
-        const reviewed = this.beginHandoff(t, caller, fields, a.waitForUser, a.replyRoute);
+        const reviewed = this.beginHandoff(t, caller, a, fields);
         const result = this.store.view(reviewed, true, a);
         return discussion ? { ...result, reviewPrompt } : result;
       }
@@ -361,7 +361,7 @@ export class Supervisor {
         if (!actionableNotice(t) || !a.expectedNotice) throw Error('开始处理时请提供这笔任务的当前事件 ID。');
         if (noticeRecipient(t) !== caller) throw Error('这条通知应由当前负责的对话处理。');
         if (t.status === 'review' && !t.delegateOrigin) throw Error('主对话请使用 review: true 开始审核或验收。');
-        return this.store.view(this.beginHandoff(t, caller, {}, undefined, a.replyRoute), true, a);
+        return this.store.view(this.beginHandoff(t, caller, a), true, a);
       }
       return this.store.view(t, true, a);
     }
@@ -372,8 +372,12 @@ export class Supervisor {
     return { total:all.length, offset, tasks:all.slice(offset,offset+40).map(t => this.store.view(t)) };
   }
 
-  beginHandoff(task, caller, fields = {}, waitForUser, replyRoute) {
-    if (replyRoute && !noticeReplyRoute(task))
+  beginHandoff(task, caller, { waitForUser, replyRoute, expectedNotice }, fields = {}) {
+    const recordedRoute = noticeReplyRoute(task);
+    // Only the authenticated recipient handling the current event can repair a queued route.
+    const routeChanged = replyRoute && replyRoute !== recordedRoute && (!recordedRoute ||
+      expectedNotice && expectedNotice === task.noticeId && task.delivery === 'retry' && recordedRoute[0] === replyRoute[0]);
+    if (routeChanged)
       fields = { ...fields, [task.delegateOrigin ? 'delegateReplyRoute' : 'replyRoute']:replyRoute };
     const next = { ...task, ...fields };
     let state = null;
@@ -397,6 +401,7 @@ export class Supervisor {
       // An early manual review still allows the pending first delivery to finish.
       if (waiting || task.handoffState === 'waiting_user' || task.delivery === 'sent' || task.delivery === 'failed')
         state = { retryAt:!waiting && ['sent', 'failed'].includes(task.delivery) ? deadline : 0 };
+      else if (routeChanged) state = { retryAt:0 };
     }
     return this.store.persist(next, false, null, state);
   }

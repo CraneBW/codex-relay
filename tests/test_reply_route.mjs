@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { replyRouteFromServer, validReplyRoute } from '../src/reply-route.mjs';
 
@@ -17,4 +19,15 @@ test('reply routes distinguish desktop and SSH while surviving restart and upgra
   assert.notEqual(desktop, first);
   assert.notEqual(otherProfile, first);
   assert.equal(validReplyRoute('../private.sock'), false);
+});
+
+test('SSH Hub relative profile names identify the same route as their absolute app data directory', () => {
+  const hub = '/home/user/.antigravity-hub-server/bin/2.37.0-x64/language_server';
+  const config = join(homedir(), '.gemini');
+  const absolute = replyRouteFromServer(hub, ['--app_data_dir', join(config, 'antigravity')]);
+  assert.equal(replyRouteFromServer(hub, ['--app_data_dir', 'antigravity']), absolute);
+  assert.equal(replyRouteFromServer(hub, []), absolute);
+  const custom = replyRouteFromServer(hub, ['--app_data_dir=' + join(config, 'custom')]);
+  assert.equal(replyRouteFromServer(hub, ['--app_data_dir=custom']), custom);
+  assert.notEqual(custom, absolute);
 });

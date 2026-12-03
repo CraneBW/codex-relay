@@ -2191,7 +2191,7 @@ def check_conversation_adopt():
 def check_reply_routes():
     directory = TEMP / 'routed'
     directory.mkdir()
-    desktop, ssh = 'd-33333333', 's-44444444'
+    desktop, ssh, incorrect_ssh = 'd-33333333', 's-44444444', 's-55555555'
     desktop_origin, ssh_origin, successor, legacy_origin = (str(uuid.uuid4()) for _ in range(4))
     settings = dict(CODEX_RELAY_DATA=str(directory/'state'), CODEX_RELAY_SOCKET_DIR=str(directory/'ipc'),
                     CODEX_RELAY_TARGET_DATA=str(directory/'leases'), RELAY_FIXTURE=str(directory),
@@ -2222,8 +2222,8 @@ def check_reply_routes():
         finally:
             ENV.pop('CODEX_RELAY_REPLY_ROUTE', None)
 
-    def dispatch(title, origin, route):
-        return routed('relay_dispatch', dict(requestKey=title, title=title, goal='QUICK',
+    def dispatch(title, origin, route, goal='QUICK'):
+        return routed('relay_dispatch', dict(requestKey=title, title=title, goal=goal,
                       difficulty='simple', mode='read'), origin, route)['id']
 
     def packets(task):
@@ -2245,6 +2245,8 @@ def check_reply_routes():
         local_task = dispatch('task from desktop', desktop_origin, desktop)
         remote_task = dispatch('task from an offline SSH backend', ssh_origin, ssh)
         older = dispatch('older unbound task', legacy_origin, None)
+        misrouted = dispatch('task with a legacy SSH route', ssh_origin, incorrect_ssh)
+        blocked = dispatch('blocked task with a legacy SSH route', ssh_origin, incorrect_ssh, goal='BLOCK waiting')
         local_payload = until(lambda: packets(local_task))[0]
         assert local_payload[:2] == [desktop, desktop_origin]
         waiting = until(lambda: wait_record(remote_task, 'delivery', 'retry'))
@@ -2259,6 +2261,18 @@ def check_reply_routes():
                legacy_origin, desktop)
         assert record(older)['replyRoute'] == desktop
         secondary = start(ssh)
+        for task, status, action in ((misrouted, 'review', 'review'), (blocked, 'blocked', 'acknowledge')):
+            before = until(lambda: wait_record(task, 'delivery', 'retry'))
+            assert before['status'] == status and not packets(task)
+            event = before['noticeId']
+            args = dict(id=task, expectedNotice=event, **{action: True})
+            rejected(lambda: routed('relay_inspect', args, successor, ssh), '没有这项派单')
+            routed('relay_inspect', args, ssh_origin, desktop)
+            assert record(task)['replyRoute'] == incorrect_ssh
+            routed('relay_inspect', args, ssh_origin, ssh)
+            repaired = until(lambda: packets(task))[0]
+            assert repaired[:2] == [ssh, ssh_origin] and event in repaired[2]
+            assert record(task)['replyRoute'] == ssh
         ready_remote = dispatch('another task from the SSH backend', ssh_origin, ssh)
         remote_payload = until(lambda: packets(ready_remote))[0]
         assert remote_payload[:2] == [ssh, ssh_origin]

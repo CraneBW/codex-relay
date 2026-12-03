@@ -15,6 +15,8 @@ description: 为编码派单、换号接管、阻塞接手、实验设计、结�
 
 首次派单可用 `model`（完整模型 ID）和 `effort` 独立覆盖，省略的参数按难度取默认值。需要更强能力时，可在 `relay_dispatch` 或编码 `resume` 显式指定 `model: 'gpt-6.2-astra'`，并配合 `effort: 'max'`。Terra 可用 `ultra`，Luna、Sol 和 Astra 最高 `max`。任务面板的列表、依赖图和详情随任务更新显示当前模型和思考等级。
 
+反重力先写清工作范围、相关文件或证据、需要保留的行为和验收方式，再按剩余判断量选档。原本因描述粗略可能需要 Sol / `high` 的任务，在执行路径明确后可传 `model: 'gpt-6.2-sol'` 和 `effort: 'low'` 或 `medium`。复杂排障或高代价变更仍按实际难度选档。
+
 会话默认用 `permission: default`，按任务 `mode` 使用 `read-only` 或 `workspace-write`，并采用 `on-request` 按需审批。用户已授权免审批且操作可在所选沙盒完成时，用 `auto`（同一沙盒 + `never`）。只有用户明确要求完全开放，或已授权需要跨工作区、联网等操作且明确涵盖解除沙盒与免审批时，才用 `full`（完全开放权限，`danger-full-access` + `never`）。选择足以完成已授权操作的最小权限。
 
 可分别用 `sandbox` 选择只读、工作区写入或解除 Codex 沙盒，用 `approvalPolicy` 选择 `on-request` 按需审批、`untrusted` 对非可信命令请求审批，或 `never` 免审批。`mode: read` 只能用 `read-only`，禁止 `full`。面板列表、依赖图和任务头部显示当前权限，详细信息可查看完整的沙盒模式和审批策略。

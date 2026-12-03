@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -9,6 +9,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 
 const checkout = fileURLToPath(new URL('..', import.meta.url));
+if (process.argv[2] === '--incidents') {
+  const run = spawnSync('python3', ['-B', join(checkout, 'tests/benchmark_incidents.py'), ...process.argv.slice(3)],
+    { cwd:checkout, stdio:'inherit' });
+  if (run.error) throw run.error;
+  process.exit(run.status ?? 1);
+}
 const root = resolve(process.argv[2] ?? checkout);
 const iterations = 151;
 const tasks = 200;

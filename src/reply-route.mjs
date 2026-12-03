@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, readlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 
 export const validReplyRoute = value => typeof value === 'string' && /^[ds]-[a-f0-9]{8}$/.test(value);
 export const replyRouteLabel = route => route?.startsWith('s-') ? '反重力 SSH 后台' : '反重力桌面后台';
@@ -15,7 +15,9 @@ function flag(args, name) {
 export function replyRouteFromServer(executable, args) {
   const ssh = executable.includes('/.antigravity-hub-server/') ||
     args.some(arg => arg === '--persistent_mode' || arg === '--persistent_mode=true');
-  const profile = resolve(flag(args, '--app_data_dir') || join(homedir(), '.gemini', 'antigravity'));
+  // Hub passes a profile name (for example "antigravity"). Its child processes
+  // run from different plugin directories, but the profile is under ~/.gemini.
+  const profile = resolve(homedir(), '.gemini', flag(args, '--app_data_dir') || 'antigravity');
   return (ssh ? 's-' : 'd-') + createHash('sha256').update(profile).digest('hex').slice(0, 8);
 }
 

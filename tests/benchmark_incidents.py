@@ -1,0 +1,82 @@
+"""Replay Relay incidents through the existing isolated regression fixtures."""
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CASES = {
+    "ssh-backend-route": ("check_reply_routes", (), ("test_reply_route", "test_socket_paths")),
+    "async-acceptance": (None, ("check_outbox", "check_grouped_outbox"), ()),
+    "handoff-recovery": ("check_notice_handoff", (), ("test_handoff_hook",)),
+    "account-adoption": ("check_conversation_adopt", ("check_adopt",), ("test_adoption_context",)),
+    "ssh-dispatch-resume": (None, ("check_remote",), ()),
+    "ssh-writer-reconnect": (None, ("check_target_coordination",), ()),
+    "restart-reconciliation": ("check_resume_reconciliation", (), ()),
+    "stale-runtime": ("check_stale_worker", (), ("test_runtime_health", "test_doctor")),
+    "discussion-review": (None, ("check_review_prompt",), ()),
+}
+
+
+def run_case(name):
+    import regress
+
+    isolated_check, mcp_checks, node_tests = CASES[name]
+    if node_tests:
+        subprocess.run(["node", "--test", *(f"tests/{test}.mjs" for test in node_tests)],
+                       cwd=ROOT, check=True)
+    if isolated_check:
+        getattr(regress, isolated_check)()
+    if not mcp_checks:
+        return
+
+    if name == "async-acceptance":
+        regress.ENV.update(CODEX_RELAY_MAX_CONCURRENT="2", CODEX_RELAY_NOTICE_MAX_ATTEMPTS="2")
+    if name == "discussion-review":
+        regress.REVIEW_READS.touch()
+    worker = regress.start_worker()
+    client = None
+    try:
+        client = regress.MCP()
+        for check in mcp_checks:
+            getattr(regress, check)(client)
+    finally:
+        if client is not None:
+            client.close()
+        worker.terminate()
+        worker.wait(timeout=12)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cases", nargs="*", metavar="CASE", help=" ".join(CASES))
+    parser.add_argument("--run-case", choices=CASES, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.run_case:
+        run_case(args.run_case)
+        return 0
+    for name in args.cases:
+        if name not in CASES:
+            parser.error("unknown case " + name)
+
+    results = {}
+    for name in dict.fromkeys(args.cases or CASES):
+        started = time.monotonic()
+        result = subprocess.run([sys.executable, "-B", __file__, "--run-case", name],
+                                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        elapsed = round((time.monotonic() - started) * 1000)
+        passed = result.returncode == 0
+        results[name] = {"passed": passed, "elapsedMs": elapsed}
+        print(f"{'PASS' if passed else 'FAIL'} {name} ({elapsed} ms)", flush=True)
+        if not passed:
+            print(result.stdout, end="", flush=True)
+    print(json.dumps(results, indent=2), flush=True)
+    return 0 if all(result["passed"] for result in results.values()) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
