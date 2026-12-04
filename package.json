@@ -1,6 +1,6 @@
 {
   "name": "codex-relay",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -28,6 +28,26 @@
     "highlight.js": "^11.12.0",
     "marked": "^18.3.0",
     "temml": "^0.14.0",
+    "ws": "8.23.1",
     "zod": "4.6.7"
+  },
+  "description": "Codex Relay dispatch tools and task dashboard",
+  "exports": {
+    ".": "./dist/dsh.mjs",
+    "./client": "./dist/dsh-client.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
   }
 }

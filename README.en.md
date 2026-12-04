@@ -29,11 +29,40 @@ The installer verifies every runtime entry point, stages the complete build and 
 
 Open an Antigravity project and say something like "fix the login tests and tell me when they pass". Open the panel from **+ → Plugins → Codex tasks** in the side pane, or ask "open the Codex task panel". If the app was already running before installation and has not discovered the new sidecar, restart the desktop app; it starts and stops the sidecar. [Plugin docs](https://antigravity.google/docs/build-plugins/) · [Sidecar docs](https://antigravity.google/docs/sidecars)
 
+## ChatGPT Community for Linux
+
+Extract the release to a persistent directory. Install the local plugin with the Codex executable bundled by the desktop application. The installer uses the current `CODEX_HOME` and runs a separate user systemd worker for that profile.
+
+```sh
+node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/codex --panel --community
+```
+
+Review and enable the Relay hooks in the desktop Codex settings or through the CLI's `/hooks` command. In a local Codex project conversation, ask to dispatch work to Codex CLI. Use a configured SSH alias and an absolute target path for remote jobs. Resume with the original task ID. Ask to open the task panel to call `relay_board` on desktop versions with MCP Apps support.
+
+Launch Community from the application menu. Relay connects to the same App Server as the desktop over a user-private Unix socket. Completion and blockers enter the original conversation as tool output, starting a turn if idle or joining its current turn if busy. Notifications wait while the desktop is closed and resume when it reopens.
+
 ## Local and SSH dispatch
 
 Omit `host` to run locally in the current project. For SSH, give `relay_dispatch` a `host` alias from the dispatcher's SSH config and an absolute `cwd` on the destination. Configure each direction separately. The destination needs a signed-in Codex CLI and a noninteractive SSH connection. Results return to the dispatching Antigravity conversation and identify the host and artifact path.
 
 New tasks appear in the destination's native Codex list as `反重力派出_MM_DD_HH_topic`, using the dispatcher's local time and the task title. `resume` uses the original task ID to append work to the same host and Codex thread, including after acceptance. For both local and SSH interruptions, use `resumeIntent: 'recover'` to reconcile the original turn. To run an additional instruction on the same thread, use `resumeIntent: 'followup'` with the instruction in `note`. Shared writes acquire a lease on the execution machine for its Unix user and canonical directory, including overlapping subdirectories. Local and SSH dispatches through multiple aliases coordinate there. The write target requires Node.js 22.13 or later. Drain shared writes dispatched by older workers before upgrading both ends.
+
+## DeepSeek Harness (DSH)
+
+In DSH Web, ask to dispatch a task to Codex from the current project. Relay returns a task ID immediately and wakes the original DSH conversation on completion or a blocker. A busy conversation receives the notice at its next model step. Use `relay_inspect` to review the result and `relay_control` to accept, cancel, or resume it. New tasks appear in the target Codex CLI with a title beginning with `DSH派出_`. Follow-ups keep the original Codex session.
+
+Extract the Relay release on the target machine and install it into the DSH Web profile. Replace the example with the path to the extracted `codex-relay` directory.
+
+```sh
+dsh plugin --profile web add link:/absolute/path/to/codex-relay
+dsh web
+```
+
+Click **Codex 任务** at the bottom of the sidebar or in a project conversation header to open the same read-only dashboard used in Antigravity. It shows task progress, deliverables, diffs, dependency graphs, and statistics. The plugin injects its usage guidance into DSH automatically. Dispatch, resume, and review from the originating conversation. DSH needs a logged-in Codex CLI. Tasks default to the conversation working directory. For SSH, provide a configured alias and an absolute target path. If you previously loaded Relay by absolute module path, remove the old `codex-relay` insertion from the Web profile's `cordis.patch.yml` after installing the package.
+
+To continue in another conversation, ask it to show previously dispatched tasks. If Relay finds multiple sources, select the named source. You can also explicitly take over specific tasks. Pending results and future notices follow the new owning conversation.
+
+The DSH queue lives under `$DSH_HOME/codex-relay` by default. Set the plugin's `config.stateDir` to distinct absolute directories for DSH processes that need independent queues. Exiting the DSH process saves progress. The next startup recovers the queue and resumes delivery when the original conversation is loaded.
 
 ## How tasks flow
 

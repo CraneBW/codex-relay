@@ -4,13 +4,12 @@ import { chmodSync, unlinkSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { socketDir } from './paths.mjs';
 import { replyRouteLabel, validReplyRoute } from './reply-route.mjs';
 
 const exec = promisify(execFile);
 const timeout = 60000;
 const maxFrame = 96 * 1024;
-const routePath = route => join(socketDir, 'n-' + route + '.sock');
+const routePath = (route, directory) => join(directory, 'n-' + route + '.sock');
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
 export const routeUnavailable = 'RELAY_REPLY_ROUTE_UNAVAILABLE';
@@ -54,8 +53,8 @@ function firstFrame(socket, signal) {
 }
 
 // The caller holds this route's lock. Only this process uses the host credentials it inherited.
-export async function startNoticeSender(route) {
-  const path = routePath(route);
+export async function startNoticeSender(route, { directory, deliver = agentNotice }) {
+  const path = routePath(route, directory);
   try { unlinkSync(path); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   const connections = new Set();
   const server = net.createServer(socket => {
@@ -69,10 +68,16 @@ export async function startNoticeSender(route) {
         const { target, message } = await firstFrame(socket, controller.signal);
         if (typeof target !== 'string' || !uuid.test(target) || typeof message !== 'string' || !message)
           throw Error('无效的通知请求。');
-        await agentNotice(target, message, controller.signal);
+        await deliver(target, message, controller.signal);
         if (!socket.destroyed) socket.end('{"ok":true}\n');
       } catch (error) {
-        if (!socket.destroyed) socket.end(JSON.stringify({ error:String(error.stderr || error.code || error.message).slice(0, 450) }) + '\n');
+        if (!socket.destroyed) {
+          const waiting = error.code === routeUnavailable;
+          socket.end(JSON.stringify({
+            error:String(error.stderr || (waiting ? error.message : error.code || error.message)).slice(0, 450),
+            ...(waiting ? { code:routeUnavailable } : {}),
+          }) + '\n');
+        }
       }
     })();
   });
@@ -93,13 +98,16 @@ export async function sendNotice(route, target, message, signal, routeRequired =
   const deadline = AbortSignal.timeout(timeout + 3000);
   const operation = signal ? AbortSignal.any([signal, deadline]) : deadline;
   operation.throwIfAborted();
-  const socket = net.createConnection(routePath(route));
+  const { socketDir } = await import('./paths.mjs');
+  operation.throwIfAborted();
+  const socket = net.createConnection(routePath(route, socketDir));
   socket.on('error', () => {});
   try {
     const reply = firstFrame(socket, operation);
     socket.once('connect', () => socket.write(JSON.stringify({ target, message }) + '\n'));
     const result = await reply;
-    if (result?.ok !== true) throw Error(result?.error || '通知后台响应无效。');
+    if (result?.ok !== true) throw Object.assign(Error(result?.error || '通知后台响应无效。'),
+      result?.code === routeUnavailable ? { code:routeUnavailable } : {});
   } catch (error) {
     if (['ENOENT', 'ECONNREFUSED', 'ECONNRESET', 'EPIPE'].includes(error.code)) throw unavailable(route);
     throw error;

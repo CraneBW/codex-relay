@@ -1,5 +1,5 @@
 import {
-  button, copyButton, el, formatCount, formatDuration, interrupted, modeLabel, openReader, patch, plainPreview, queueLabels, running,
+  button, copyButton, el, formatCount, formatDuration, hostLabel, interrupted, modeLabel, openReader, patch, plainPreview, queueLabels, running,
   setText, stateBadge, taskLinks, time, withKeys,
 } from './ui.mjs';
 import { prose } from './markdown.mjs';
@@ -7,7 +7,7 @@ import { changeSummary, hasDiff } from './diff.mjs';
 import { stackedBar, taskOverview, usageFields, usageModels } from './stats.mjs';
 
 const eventLabels = {
-  model:'模型', permission:'会话权限', command:'命令', file:'文件', tool:'工具', host:'反重力', accepted:'验收',
+  model:'模型', permission:'会话权限', command:'命令', file:'文件', tool:'工具', host:hostLabel, accepted:'验收',
   blocked:'阻塞', review:'交付', retry:'重试', message:'消息', user:'用户', cancelled:'取消',
   delegate:'讨论委托', handover:'控制权交接', delivery:'通知投递',
   handoff_started:'开始处理结果', handoff_unacknowledged:'结果尚待处理', handoff_wait:'等待人工验收', handoff_resumed:'继续处理结果',
@@ -222,7 +222,7 @@ export function deliveryDiagnostic(error, label = '通知投递错误') {
 
 function interruption(task, warnings = timeoutEntry(task)) {
   const focus = {
-    blocked:'阻塞原因', waiting_user:'待回答的问题', host:'反重力正在排障',
+    blocked:'阻塞原因', waiting_user:'待回答的问题', host:`${hostLabel}正在排障`,
   }[task.status];
   const { current, result, deliveryError, status } = task;
   if (!hasText(current) && !result && !deliveryError) return [];
@@ -295,7 +295,7 @@ function deliveryResult(task) {
     field(root, 'Codex 报告的验证结果', result?.evidence);
     field(root, '下一步', result?.next);
     field(root, '分歧与限制', result?.disagreement);
-    if (acceptance) field(root, '反重力验收记录', acceptance.text);
+    if (acceptance) field(root, `${hostLabel}验收记录`, acceptance.text);
     return root;
   }]];
 }
@@ -322,7 +322,7 @@ export function handoffEntry(task) {
       started.append(time(data.handoffStartedAt, 'date'));
       root.append(started);
     }
-    if (data.handoffError) root.append(deliveryDiagnostic(data.handoffError, '反重力处理错误'));
+    if (data.handoffError) root.append(deliveryDiagnostic(data.handoffError, `${hostLabel}处理错误`));
     if (data.needsAttention) root.append(el('p', '回到负责这张单的主对话，请它继续处理本轮结果。', 'handoff-detail'));
     return root;
   }]];
@@ -371,8 +371,8 @@ function worktreeAlert(task) {
       root.append(path);
     }
     if (mergeIssue) root.append(el('p', data.conflicts?.length
-      ? '请反重力检查冲突文件及任务 Worktree，处理后重新验收。'
-      : '请反重力检查合并错误，处理后重新验收。'));
+      ? `请${hostLabel}检查冲突文件及任务 Worktree，处理后重新验收。`
+      : `请${hostLabel}检查合并错误，处理后重新验收。`));
     if (data.worktreeCleanupError) root.append(el('p', data.worktreeCleanupError, 'raw-inline'));
     return root;
   }]];
@@ -507,7 +507,7 @@ export function diagnosticEntries(task, { onSelect }) {
       patchFields(list, fields);
       if (list.childElementCount) root.append(list);
       if (transportError) root.append(deliveryDiagnostic(transportError));
-      if (processingError) root.append(deliveryDiagnostic(processingError, '反重力处理错误'));
+      if (processingError) root.append(deliveryDiagnostic(processingError, `${hostLabel}处理错误`));
       return root;
     }]);
   }

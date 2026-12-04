@@ -1,0 +1,32 @@
+{
+  "community-idle-auto-acceptance": {
+    "date": "2026-12-04",
+    "host": "Arch Linux",
+    "origin": "ChatGPT Community",
+    "originalConversation": "community-conversation-1",
+    "awakenedConversation": "community-conversation-1",
+    "humanMessagesByTurn": [1, 0],
+    "dispatch": {"turn": 1, "tool": "relay_dispatch", "task": "community-task-1", "ms": 11141},
+    "idleMs": 12635,
+    "wakeMs": 50583,
+    "review": {"turn": 2, "tool": "relay_inspect", "review": true, "task": "community-task-1", "notice": "community-notice-1", "ms": 56123},
+    "accept": {"turn": 2, "tool": "relay_control", "action": "accept", "task": "community-task-1", "notice": "community-notice-1", "ms": 60277},
+    "task": {"id": "community-task-1", "notice": "community-notice-1", "reviewedNotice": "community-notice-1", "delivery": "sent", "status": "done", "doneMs": 60343},
+    "execution": {"codexModel": "gpt-6.2-sol", "delaySeconds": 28, "verified": ["os", "cwd", "marker"]}
+  },
+  "dsh-idle-auto-acceptance": {
+    "date": "2026-12-04",
+    "host": "Arch Linux",
+    "origin": "DSH Web 0.2.2-rc.1",
+    "originalConversation": "dsh-conversation-1",
+    "awakenedConversation": "dsh-conversation-1",
+    "humanMessagesByTurn": [1, 0],
+    "dispatch": {"turn": 1, "tool": "relay_dispatch", "task": "dsh-task-1", "ms": 19823},
+    "idleMs": 23616,
+    "wakeMs": 64683,
+    "review": {"turn": 2, "tool": "relay_inspect", "review": true, "task": "dsh-task-1", "notice": "dsh-notice-1", "ms": 68407},
+    "accept": {"turn": 2, "tool": "relay_control", "action": "accept", "task": "dsh-task-1", "notice": "dsh-notice-1", "ms": 82647},
+    "task": {"id": "dsh-task-1", "notice": "dsh-notice-1", "reviewedNotice": "dsh-notice-1", "delivery": "sent", "status": "done", "doneMs": 82702},
+    "execution": {"codexModel": "gpt-6.2-sol", "delaySeconds": 30, "verified": ["os", "cwd", "marker"]}
+  }
+}

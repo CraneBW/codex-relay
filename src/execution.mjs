@@ -20,11 +20,11 @@ export function remoteCwd(host, value) {
   return value;
 }
 
-export function sessionTitle(title, date) {
+export function sessionTitle(title, date, dispatcher = '反重力') {
   const stamp = [date.getMonth() + 1, date.getDate(), date.getHours()].map(n => String(n).padStart(2, '0')).join('_');
   const topic = title.replace(/[\p{Cc}\s]+/gu, ' ').trim().replace(/^[-–—]+\s*/, '');
   const name = [...topic].slice(0, 30).join('').trimEnd() || '任务';
-  return `反重力派出_${stamp}_${name}`;
+  return `${dispatcher}派出_${stamp}_${name}`;
 }
 
 export { executionLocation } from './execution-location.mjs';

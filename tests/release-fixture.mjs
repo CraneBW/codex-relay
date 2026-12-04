@@ -38,7 +38,7 @@ export function success(result) {
 
 export function copyRelease(root) {
   for (const name of ['scripts', 'src', 'dist', 'sidecars', 'rules', 'skills', 'docs',
-    'plugin.json', 'mcp_config.json', 'hooks.json', 'package.json', 'package-lock.json', 'README.md', 'README.en.md']) {
+    'plugin.json', 'cordis.patch.yml', 'mcp_config.json', 'hooks.json', 'package.json', 'package-lock.json', 'README.md', 'README.en.md']) {
     cpSync(join(repo, name), join(root, name), { recursive: true });
   }
 }

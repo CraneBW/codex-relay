@@ -1,9 +1,9 @@
-import { button, el, interrupted, patch, plainPreview, queueText, stateBadge, statusLabel, time, withKeys } from './ui.mjs';
+import { button, el, hostLabel, interrupted, patch, plainPreview, queueText, stateBadge, statusLabel, time, withKeys } from './ui.mjs';
 import { field, handoffEntry, hasText, interruption, section, taskOverviewEntry } from './content.mjs';
 import { prose } from './markdown.mjs';
 import { acceptedDiscussionConclusion } from '../discussion.mjs';
 
-const speakers = { main:'反重力 · 主对话', subagent:'反重力 · 子代理', astra:'Astra Max' };
+const speakers = { main:`${hostLabel} · 主对话`, subagent:`${hostLabel} · 子代理`, astra:'Astra Max' };
 const actorOf = message => Object.hasOwn(speakers, message.actor) ? message.actor : message.speaker === 'Astra Max' ? 'astra' : 'main';
 const speakerBadge = actor => el('span', speakers[actor], `model-badge model-${actor}`);
 const letters = new Intl.NumberFormat('zh-CN');

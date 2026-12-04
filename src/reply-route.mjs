@@ -3,8 +3,13 @@ import { readFileSync, readlinkSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
-export const validReplyRoute = value => typeof value === 'string' && /^[ds]-[a-f0-9]{8}$/.test(value);
-export const replyRouteLabel = route => route?.startsWith('s-') ? '反重力 SSH 后台' : '反重力桌面后台';
+export const replyRoutePattern = /^[dshc]-[a-f0-9]{8}$/;
+export const validReplyRoute = value => typeof value === 'string' && replyRoutePattern.test(value);
+export const isDshReplyRoute = value => value?.startsWith('h-');
+export const isDesktopReplyRoute = value => value?.startsWith('c-');
+export const replyRouteLabel = value => isDshReplyRoute(value) ? 'DSH 后台'
+  : isDesktopReplyRoute(value) ? 'Codex 桌面后台'
+  : value?.startsWith('s-') ? '反重力 SSH 后台' : '反重力桌面后台';
 const profileRoot = join(homedir(), '.gemini');
 const profileDigest = profile => createHash('sha256').update(profile).digest('hex');
 const route = (kind, profile) => kind + '-' + profileDigest(profile).slice(0, 8);

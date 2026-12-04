@@ -1,10 +1,8 @@
 import net from 'node:net';
-import { chmodSync, lstatSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { DatabaseSync } from 'node:sqlite';
 import { dataDir, dataLockName, socketDir, socketPath, workerSocketDir } from '../../src/paths.mjs';
 import { Store } from '../../src/store.mjs';
 import { Supervisor } from '../../src/supervisor.mjs';
@@ -12,30 +10,18 @@ import { Notices } from '../../src/notices.mjs';
 import { contextKey } from '../../src/context.mjs';
 import { listTemplates } from '../../src/templates.mjs';
 import { runningRuntime } from '../../src/runtime-health.mjs';
-import { currentReplyRoute, installedLegacyReplyRoutes } from '../../src/reply-route.mjs';
+import { currentReplyRoute, installedLegacyReplyRoutes, isDesktopReplyRoute, isDshReplyRoute } from '../../src/reply-route.mjs';
 import { startNoticeSender } from '../../src/notice-transport.mjs';
+import { lockDirectory, prepareSocketDirectory } from '../../src/ipc.mjs';
 
 const pluginRoot = fileURLToPath(new URL('../../', import.meta.url));
 const runtime = runningRuntime(pluginRoot, 'worker');
 process.umask(0o077);
 if (socketDir !== workerSocketDir) throw Error('套接字目录已由旧 worker 占用：' + socketDir + '。退出旧 worker 后重启会使用 ' + workerSocketDir);
-mkdirSync(socketDir, { recursive: true, mode: 0o700 });
-const directory = lstatSync(socketDir);
-if (!directory.isDirectory() || directory.uid !== process.getuid()) throw Error('套接字目录的所有者不匹配。');
-chmodSync(socketDir, 0o700);
-function lockDirectory(dir, file) {
-  const lock = new DatabaseSync(join(dir, file));
-  try {
-    lock.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE');
-  } catch (error) {
-    lock.close();
-    const code = error.errcode & 0xff;
-    if (code === 5 || code === 6) return null;
-    throw error;
-  }
-  return lock;
-}
+prepareSocketDirectory(socketDir);
 const replyRoute = currentReplyRoute();
+const desktopRoute = isDesktopReplyRoute(replyRoute);
+const antigravityRoute = replyRoute && !desktopRoute && !isDshReplyRoute(replyRoute);
 const startup = new AbortController();
 const stopStartup = () => startup.abort();
 process.on('SIGTERM', stopStartup);
@@ -62,10 +48,10 @@ async function stopSender() {
 }
 let lock, dataLock;
 try {
-  if (replyRoute) {
+  if (antigravityRoute) {
     senderLock = lockDirectory(socketDir, 'n-' + replyRoute + '.sqlite');
     if (!senderLock) throw Error('此反重力后台已有通知发送端。');
-    closeSender = await startNoticeSender(replyRoute);
+    closeSender = await startNoticeSender(replyRoute, { directory:socketDir });
   }
   ({ lock, dataLock } = await acquireWorker());
 } catch (error) {
@@ -76,7 +62,7 @@ try {
 writeFileSync(contextKey, randomBytes(32), { mode: 0o600 });
 try { unlinkSync(socketPath); } catch (e) { if (e.code !== 'ENOENT') throw e; }
 const store = new Store(dataDir);
-if (replyRoute) {
+if (antigravityRoute) {
   const repaired = store.repairReplyRoutes(installedLegacyReplyRoutes(pluginRoot));
   if (repaired) console.error(`[codex-relay] 已修复 ${repaired} 项历史任务的回传地址`);
 }
@@ -85,7 +71,10 @@ store.changes.on('storage', status => {
   else console.error('[codex-relay] SQLite 写入已恢复');
 });
 const supervisor = new Supervisor(store);
-const notices = new Notices(store, { routeRequired:!!replyRoute ||
+const desktopTransport = desktopRoute
+  ? (await import(new URL('../../dist/desktop-notice.cjs', import.meta.url).href)).default.createDesktopNoticeSender(process.env.CODEX_RELAY_DESKTOP_SOCKET)
+  : undefined;
+const notices = new Notices(store, { transport:desktopTransport, routeRequired:!!replyRoute ||
   process.platform === 'linux' && !!process.env.ANTIGRAVITY_LS_ADDRESS });
 const sockets = new Set();
 const server = net.createServer(socket => {
@@ -99,7 +88,7 @@ const server = net.createServer(socket => {
   });
   async function respond({ id, method: wireMethod, args = {} }, legacy) {
     const method = typeof wireMethod === 'string' ? wireMethod.replace(/^v[234567]\//, '') : wireMethod;
-    const controller = method === 'board' && args?.revision ? new AbortController() : null;
+    const controller = (method === 'board' && args?.revision || method === 'desktopWait') ? new AbortController() : null;
     active.set(id, controller);
     let response;
     try {
@@ -112,7 +101,17 @@ const server = net.createServer(socket => {
       else if (method === 'control') result = await supervisor.control(args);
       else if (method === 'adopt') result = await supervisor.adopt(args);
       else if (method === 'inspect') result = supervisor.inspect(args);
-      else if (method === 'handoffStop') result = notices.onStop(args);
+      else if (method === 'handoffStop' && !desktopRoute) result = notices.onStop(args);
+      else if (method === 'desktopWait' && desktopRoute) {
+        const deadline = AbortSignal.timeout(18000);
+        const signal = AbortSignal.any([controller.signal, deadline]);
+        for (;;) {
+          const revision = store.revision;
+          result = supervisor.inspect(args);
+          if (signal.aborted || !['queued','starting','running','stopping'].includes(result.status)) break;
+          await store.wait(revision, signal);
+        }
+      }
       else if (method === 'templates') result = { templates: listTemplates() };
       else if (method === 'board') {
         if (controller) await store.wait(args.revision, controller.signal);

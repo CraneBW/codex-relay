@@ -29,6 +29,35 @@ node scripts/install.mjs
 
 打开反重力项目，直接说“修复登录测试，跑通后告诉我”。在侧面板的 **＋ → 插件 → Codex 任务** 打开面板，也可以在对话中说“打开 Codex 任务面板”。如果安装前应用已经打开且尚未发现新组件，重新打开桌面应用。Google 的桌面应用负责启动和停止该后台组件。[插件开发文档](https://antigravity.google/docs/build-plugins/) · [后台组件文档](https://antigravity.google/docs/sidecars)
 
+## DeepSeek Harness（DSH）
+
+在 DSH Web 中也可以直接说「把当前项目的登录测试派给 Codex，核对通过后告诉我」。DSH 使用自己的 Relay 任务库。派单回执带任务 ID，完成或阻塞会唤醒原 DSH 对话。对话正在运行时，通知进入该轮的下一个模型步骤。用 `relay_inspect` 核对结果，再用 `relay_control` 验收、取消或续跑。新单在目标机的 Codex 原生列表中显示为 `DSH派出_MM_DD_HH_主题`，续跑沿用原生会话和标题。
+
+在目标机解压 Relay 发行包，用以下命令安装到 DSH 的 Web profile。将路径换成解压所得的 `codex-relay` 目录。
+
+```sh
+dsh plugin --profile web add link:/absolute/path/to/codex-relay
+dsh web
+```
+
+在左侧栏底部或项目对话顶部点击 **Codex 任务**，可打开与反重力共用的只读调度台，查看任务、进度、交付、Diff、依赖图和统计。插件会自动向 DSH 注入使用说明。派单、续跑与验收在发起任务的对话中进行。DSH 需要能找到已登录的 Codex CLI。默认在当前对话的项目目录执行。派到 SSH 主机时，给出已配置的别名和目标机上的绝对目录。此前通过绝对路径临时加载 Relay 的用户，安装后从 Web profile 的 `cordis.patch.yml` 移除旧的 `codex-relay` 插入条目。
+
+换会话后，在新对话说「查看之前派出去的任务」即可接管同一项目里原对话的未结束任务。如果有多个候选，按提示点名。也可以明确接管指定任务。接管后，查询、验收、续跑和待投递通知由新对话接手。
+
+任务数据默认存放在 `$DSH_HOME/codex-relay`（通常是 `~/.dsh/codex-relay`）。多个 DSH 宿主进程分别使用任务库时，可在插件行的 `config.stateDir` 指定各自的绝对目录。退出 DSH 进程会保存运行进度。下次启动恢复同一任务库，待投递事件会在原对话重新打开后继续投递。
+
+## ChatGPT Community（Linux）
+
+在 Arch 解压发行包到固定目录，用桌面版附带的 Codex 安装本地插件。安装器使用当前 `CODEX_HOME`，并为该配置启动独立的 user systemd 后台。
+
+```sh
+node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/codex --panel --community
+```
+
+在 ChatGPT Community 的 **Codex** 本地项目对话里启用 Codex Relay 插件钩子，然后说「派给 Codex CLI，只读检查当前项目」。任务绑定发起对话，按 `Codex桌面派出_MM_DD_HH_主题` 命名。指定 SSH 别名和目标机绝对目录即可跨机派单。追问时用原任务 ID 续跑。说「打开 Codex 任务面板」调用 `relay_board`，桌面版本需支持 MCP Apps。
+
+使用应用菜单启动 Community，Relay 后台会通过仅当前用户可用的 Unix 套接字连接桌面的 App Server。交付和阻塞直接进入原对话模型。空闲时自动开始一轮，忙时进入正在运行的那一轮。关闭应用期间通知保留，重开后沿原对话投递。CLI 的钩子信任入口为 `/hooks`，桌面端可在设置里的钩子页面审核。
+
 ## 本机与 SSH 派单
 
 在本机反重力说「把当前项目的登录测试派给本机 Codex」。插件可从当前项目推断目录。本机 `host` 可省略，也可写 `local`。

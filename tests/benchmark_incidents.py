@@ -9,6 +9,10 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
+IDLE_ACCEPTANCE_CASES = {
+    "community-idle-auto-acceptance": "test_codex_desktop",
+    "dsh-idle-auto-acceptance": "test_dsh",
+}
 CASES = {
     "ssh-backend-route": ("check_reply_routes", (), ("test_reply_route", "test_socket_paths")),
     "legacy-reply-route-upgrade": ("check_legacy_reply_route_upgrade", (), ()),
@@ -20,7 +24,28 @@ CASES = {
     "restart-reconciliation": ("check_resume_reconciliation", (), ()),
     "stale-runtime": ("check_stale_worker", (), ("test_runtime_health", "test_doctor")),
     "discussion-review": (None, ("check_review_prompt",), ()),
+    **{name: (None, (), (test,)) for name, test in IDLE_ACCEPTANCE_CASES.items()},
 }
+
+
+def check_live_idle_acceptance(name):
+    """Check the recorded end-to-end trace for this host without starting a model."""
+    trace = json.loads((ROOT / "tests/fixtures/idle-auto-acceptance.json").read_text(encoding="utf-8"))[name]
+    dispatch = trace["dispatch"]
+    review = trace["review"]
+    accept = trace["accept"]
+    task = trace["task"]
+    assert dispatch["tool"] == "relay_dispatch" and dispatch["turn"] == 1
+    assert trace["humanMessagesByTurn"] == [1, 0], "review must start without a second user prompt"
+    assert trace["originalConversation"] == trace["awakenedConversation"]
+    assert review["tool"] == "relay_inspect" and review["review"] is True and review["turn"] == 2
+    assert accept["tool"] == "relay_control" and accept["action"] == "accept" and accept["turn"] == 2
+    assert dispatch["task"] == review["task"] == accept["task"] == task["id"]
+    assert review["notice"] == accept["notice"] == task["notice"] == task["reviewedNotice"]
+    assert task["delivery"] == "sent" and task["status"] == "done"
+    assert trace["execution"]["verified"] == ["os", "cwd", "marker"]
+    assert (dispatch["ms"] <= trace["idleMs"] < trace["wakeMs"]
+            <= review["ms"] <= accept["ms"] <= task["doneMs"])
 
 
 def run_case(name):
@@ -30,6 +55,8 @@ def run_case(name):
     if node_tests:
         subprocess.run(["node", "--test", *(f"tests/{test}.mjs" for test in node_tests)],
                        cwd=ROOT, check=True)
+    if name in IDLE_ACCEPTANCE_CASES:
+        check_live_idle_acceptance(name)
     if isolated_check:
         getattr(regress, isolated_check)()
     if not mcp_checks:

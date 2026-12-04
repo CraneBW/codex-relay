@@ -3,12 +3,12 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, normalize } from 'node:path';
 
-const outputs = ['dist/server.cjs', 'dist/board.html', 'dist/THIRD-PARTY-NOTICES.txt'];
+const outputs = ['dist/server.cjs', 'dist/dsh.mjs', 'dist/dsh-client.js', 'dist/desktop-notice.cjs', 'dist/board.html', 'dist/THIRD-PARTY-NOTICES.txt'];
 const buildManifest = 'dist/build-manifest.json';
 export const runtimeManifest = 'dist/runtime-manifest.json';
 export const provenanceName = 'release-provenance.json';
 const trees = ['rules', 'skills', 'sidecars', 'src', 'scripts', 'docs/demo'];
-const topFiles = ['plugin.json', 'mcp_config.json', 'hooks.json', 'package.json', 'package-lock.json', 'README.md', 'docs/release.md'];
+const topFiles = ['plugin.json', 'cordis.patch.yml', 'mcp_config.json', 'hooks.json', 'package.json', 'package-lock.json', 'README.md', 'docs/release.md'];
 export const unbundledEntries = ['sidecars/events/worker.mjs', 'scripts/context.mjs', 'scripts/handoff.mjs',
   'scripts/doctor.mjs', 'scripts/recovery.mjs', 'scripts/install.mjs', 'scripts/check-dist.mjs', 'scripts/package.mjs'];
 const required = [...topFiles, ...outputs, ...unbundledEntries, buildManifest, 'rules/AGENTS.md',

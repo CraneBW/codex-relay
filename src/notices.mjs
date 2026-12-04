@@ -45,9 +45,10 @@ function noticeText(task, notice) {
 }
 
 export class Notices {
-  constructor(store, { routeRequired = false } = {}) {
+  constructor(store, { routeRequired = false, transport = sendNotice } = {}) {
     this.store = store; this.closed = false;
     this.routeRequired = routeRequired;
+    this.transport = transport;
     this.inFlight = new Map();
     this.maxAttempts = positiveInteger(process.env.CODEX_RELAY_NOTICE_MAX_ATTEMPTS) ?? 12;
     this.reminderMs = positiveInteger(process.env.CODEX_RELAY_HANDOFF_REMINDER_MS);
@@ -196,7 +197,7 @@ export class Notices {
       : 'Codex 调度台 · ' + messages.length + ' 项任务有待处理结果。按任务 ID 和事件 ID 逐项核对。跳过过期或已处理项，继续处理其余任务。\n\n' +
         messages.map((message, index) => (index + 1) + '. ' + message).join('\n\n');
     let failure;
-    try { await sendNotice(route, target, text, signal, this.routeRequired); }
+    try { await this.transport(route, target, text, signal, this.routeRequired); }
     catch (error) { failure = error; }
     if (this.closed || signal.aborted) return;
     for (const notice of notices) {

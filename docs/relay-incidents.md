@@ -14,6 +14,28 @@
 | `restart-reconciliation` | 服务重启前已有远端结果或原轮次仍在执行。回执丢失和分页历史均须先核对原任务，再恢复或执行明确的下一轮，避免重复启动。 |
 | `stale-runtime` | 磁盘已更新，活跃会话仍连接旧 MCP 或后台组件。诊断须识别构建和协议差异，涉及 SSH、接管和指定续跑意图的操作须显示旧后台错误。 |
 | `discussion-review` | 审核提示词若进入共享前缀，会在派单、讨论或续派提前读取和泄漏。只在主对话进入审核时读取，复核问题继续使用原 Astra 会话且排除专用提示词。 |
+| `community-idle-auto-acceptance` | ChatGPT Community 原对话空闲后，交付通过 App Server 开启该对话的新轮次。模型用当前事件 ID 开始核对并验收，任务变为 `done`。 |
+| `dsh-idle-auto-acceptance` | DSH 原对话空闲后，交付经 `agent.steer` 进入该对话的模型轮次。模型核对并验收同一交付事件，任务变为 `done`。 |
+
+## ChatGPT Community 与 DSH 空闲自动验收实测
+
+2026-12-04 在 Arch 分别用两端的原生派单工具向真实 Codex CLI 派了一张只读单。Codex 延时后报告操作系统、临时工作目录和标记文件内容。两端首轮各收到一条用户消息，派单后回到空闲。交付使同一个对话开启第二轮，期间没有新增用户消息。原对话模型调用 `relay_inspect(review: true)`，核对三项输出，再用同一任务 ID 和事件 ID 调用 `relay_control(action: "accept")`。以任务库记录的 `done` 为验收终点。
+
+| 宿主 | 原对话空闲至自动开轮 | 自动开轮至任务完成 | 新增用户消息 |
+| --- | ---: | ---: | ---: |
+| ChatGPT Community | 37.948 秒 | 9.760 秒 | 0 |
+| DSH Web 0.2.2-rc.1 | 41.067 秒 | 18.019 秒 | 0 |
+
+空闲区间包含刻意延时、Codex 执行和结果回传。Community 通过 App Server 回读两个轮次及工具调用，DSH 通过原生会话事件观察第二轮并确认模型实际读取了 Relay 通知。两端都用任务库交叉核对最终状态。
+
+用以下命令复验两个 benchmark 场景。它们用测试替身回归宿主投递与验收接口，并检查[脱敏实测记录](../tests/fixtures/idle-auto-acceptance.json)中的轮次、事件关联和最终状态。命令无需模型凭据。
+
+```sh
+npm run build
+npm run bench -- --incidents community-idle-auto-acceptance dsh-idle-auto-acceptance
+```
+
+实机重跑时，在待测宿主的临时项目中放一个标记文件，让真实 Codex CLI 延时约 30 秒后只读核查，派单对话先结束首轮。等待原对话自动开启第二轮，查看宿主工具记录中的 `relay_inspect` 和 `relay_control` 参数，再核对任务库或面板中的完成状态。
 
 ## 真实主机复验
 

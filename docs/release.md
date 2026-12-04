@@ -3,8 +3,8 @@
 发布包内含可直接运行的插件。先核对下载文件的 SHA-256，再从解压目录运行安装器。以下命令同样适用于 macOS 和 Linux。
 
 ```sh
-shasum -a 256 -c codex-relay-v0.3.0.tar.gz.sha256
-tar -xzf codex-relay-v0.3.0.tar.gz
+shasum -a 256 -c codex-relay-v0.4.0.tar.gz.sha256
+tar -xzf codex-relay-v0.4.0.tar.gz
 cd codex-relay
 node scripts/install.mjs
 ```
@@ -15,7 +15,7 @@ node scripts/install.mjs
 
 ## 回退文件和任务数据
 
-退出 Antigravity，在 0.3.0 的解压目录运行以下命令。自定义实例应传入安装时的同一配置目录及环境变量。
+退出 Antigravity，在 0.4.0 的解压目录运行以下命令。自定义实例应传入安装时的同一配置目录及环境变量。
 
 ```sh
 node scripts/install.mjs --rollback
@@ -35,7 +35,7 @@ node scripts/install.mjs --rollback
 npm ci
 npm run build
 npm run check:dist
-npm run package -- --tag v0.3.0
+npm run package -- --tag v0.4.0
 ```
 
 CI 在标签指向的提交上生成一次归档。Ubuntu 和 macOS 各用 Node.js 22.13.0 和 24 核对同一归档的 SHA-256，测试全新安装、从公开 0.2.0 升级与回退，并检查重建产物。四项检查通过后，发布作业复核标签提交及摘要，再使用这份归档。

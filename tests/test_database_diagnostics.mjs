@@ -140,7 +140,7 @@ test('SQLite integrity and foreign-key checks detect readable databases with inc
 test('doctor exits nonzero on wrong databases, missing columns and truncated backups; diagnosis is read-only', t => {
   const dir = temporary(t), root = join(dir, 'plugin'), data = join(dir, 'data');
   const repo = fileURLToPath(new URL('../', import.meta.url));
-  for (const name of ['src', 'scripts', 'dist', 'rules', 'skills', 'sidecars', 'plugin.json', 'hooks.json',
+  for (const name of ['src', 'scripts', 'dist', 'rules', 'skills', 'sidecars', 'plugin.json', 'cordis.patch.yml', 'hooks.json',
     'mcp_config.json', 'package.json', 'package-lock.json', 'README.md', 'docs'])
     cpSync(join(repo, name), join(root, name), { recursive: true });
   writeDistManifest(root, buildInputHashes(root));

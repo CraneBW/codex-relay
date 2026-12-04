@@ -15,6 +15,7 @@ import { assertMergeSource, createWorktree, legacyWorktreePlan, planWorktree, re
 import { executionHost, executionLocation, releaseTarget, remoteCwd, reserveTarget, sessionTitle, stopTarget } from './execution.mjs';
 import { readReviewPrompt, withoutReview } from './review.mjs';
 import { handoffDeadline } from './notices.mjs';
+import { isDesktopReplyRoute, isDshReplyRoute } from './reply-route.mjs';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const dependencyHeader = '\n\n已验收的上游产出。以下内容供本任务引用。\n';
@@ -127,7 +128,7 @@ function checkedCwd(value, roots) {
 function owner(a) {
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(a.origin || ''))
     throw Error('缺少反重力原对话 ID。请启用插件自带的 PreToolUse 钩子后重新派单。');
-  if (!checkContext(a)) throw Error('派单上下文未通过宿主校验。请通过反重力直接调用本插件的工具。');
+  if (!checkContext(a)) throw Error(isDesktopReplyRoute(a.replyRoute) ? '派单上下文未通过 Codex 桌面校验。' : '派单上下文未通过宿主校验。请通过反重力直接调用本插件的工具。');
   return a.origin;
 }
 
@@ -313,7 +314,7 @@ export class Supervisor {
       ...access, initialSandbox:access.sandbox, initialApprovalPolicy:access.approvalPolicy,
       timeouts, initialTimeouts: timeouts, modelUsage: {},
       status: 'queued', current: '等待执行', created: dispatched.toISOString(), updated: now(),
-      sessionName: sessionTitle(title, dispatched),
+      sessionName: sessionTitle(title, dispatched, isDshReplyRoute(a.replyRoute) ? 'DSH' : isDesktopReplyRoute(a.replyRoute) ? 'Codex桌面' : undefined),
       startedAt: null, finishedAt: null, turns: 0,
       lease: false, threadId: null, turnId: null, turnPending: false, turnIntent:'original',
       runKey: randomUUID(), prompt: goal, events: [], command: null, commands: [],
@@ -343,7 +344,9 @@ export class Supervisor {
     const visible = t => t && (t.origin === caller || t.delegateOrigin === caller);
     if (a.id) {
       const t = this.store.tasks.get(a.id);
-      if (!visible(t)) throw Error('当前反重力对话没有这项派单。');
+      if (!visible(t)) throw Error(isDshReplyRoute(a.replyRoute)
+        ? '当前 DSH 对话没有这项派单。要接手旧对话的任务，请明确要求查看之前派出的任务。'
+        : '当前反重力对话没有这项派单。');
       if (a.expectedNotice && a.expectedNotice !== t.noticeId) throw Error('这条通知已过期，请检查任务的最新状态。');
       if (a.review) {
         const discussion = t.kind === 'discussion';
@@ -523,7 +526,7 @@ export class Supervisor {
     if (repeated) return repeated;
     const initialSources = this.adoptionSources(caller);
     // Older SSH tasks lack their dispatch workspace. Ask the host about their original chats.
-    const legacy = [...initialSources].filter(([, tasks]) =>
+    const legacy = isDshReplyRoute(replyRoute) ? [] : [...initialSources].filter(([, tasks]) =>
       !tasks.some(inWorkspace) && tasks.some(task => task.host && !task.originRoots?.length));
     const legacyRoots = new Map(await Promise.all(legacy.slice(0, 12).map(async ([origin]) =>
       [origin, await conversationWorkspacePaths(origin)])));

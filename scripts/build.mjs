@@ -28,6 +28,15 @@ const zodLocales = {
 };
 const server = await build({ absWorkingDir: root, entryPoints: ['src/server.mjs'], bundle: true, platform: 'node', format: 'cjs',
   target: 'node22', outfile: 'dist/server.cjs', minify: true, legalComments: 'eof', metafile: true, plugins:[zodLocales] });
+const dsh = await build({ absWorkingDir: root, entryPoints:['src/dsh.mjs'], bundle:true, platform:'node', format:'esm',
+  target:'node22', outfile:'dist/dsh.mjs', minify:true, legalComments:'eof', metafile:true, plugins:[zodLocales] });
+await build({ absWorkingDir:root, entryPoints:['src/dsh-client.mjs'], platform:'browser', bundle:true, format:'cjs',
+  target:'es2022', outfile:'dist/dsh-client.js', external:['react', 'react-dom'],
+  banner:{ js:'window.__ModuleLoader__.load({ id:"codex-relay", factory(require) { const module = { exports:{} };' },
+  footer:{ js:'return module.exports; } });' } });
+const desktopNotice = await build({ absWorkingDir:root, entryPoints:['src/desktop-entry.mjs'], bundle:true, platform:'node',
+  format:'cjs', target:'node22', minify:true, outfile:'dist/desktop-notice.cjs', metafile:true,
+  external:['bufferutil','utf-8-validate'], legalComments:'eof' });
 const ui = await build({ absWorkingDir: root, entryPoints: ['src/board.mjs'], bundle: true, platform: 'browser',
   target: 'es2022', format: 'iife', outdir: 'dist', write: false, minify: true, legalComments: 'eof', metafile: true, plugins:[zodLocales],
   loader: { '.woff2': 'dataurl' } });
@@ -39,7 +48,7 @@ await writeFile('dist/board.html', html
   .replace('<!-- application -->', () => '<script>' + js.replace(/<\/script/gi, '<\\/script') + '</script>'));
 
 const bundled = new Set();
-for (const { metafile } of [server, ui]) {
+for (const { metafile } of [server, dsh, desktopNotice, ui]) {
   for (const f of Object.keys(metafile.inputs)) {
     const match = f.match(/^(.*node_modules\/)((?:@[^/]+\/)?[^/]+)/);
     if (match) bundled.add(match[0]);

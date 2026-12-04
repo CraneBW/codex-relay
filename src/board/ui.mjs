@@ -1,11 +1,13 @@
 import { astra, luna, modelName, sol, terra } from '../models.mjs';
 
+const relayHost = globalThis.document?.documentElement?.dataset?.relayHost;
+export const hostLabel = { dsh:'DSH', 'codex-desktop':'Codex 桌面' }[relayHost] ?? '反重力';
 export const $ = id => document.getElementById(id);
 export const running = new Set(['running', 'starting', 'stopping']);
 export const interrupted = new Set(['blocked', 'waiting_user', 'host']);
 export const labels = {
-  queued: '排队中', starting: '连接中', running: '执行中', stopping: '正在暂停', blocked: '等待反重力',
-  host: '反重力排障', waiting_user: '等待你回答', review: '等待验收', done: '已完成', cancelled: '已取消', missing: '记录缺失',
+  queued: '排队中', starting: '连接中', running: '执行中', stopping: '正在暂停', blocked: `等待${hostLabel}`,
+  host: `${hostLabel}排障`, waiting_user: '等待你回答', review: '等待验收', done: '已完成', cancelled: '已取消', missing: '记录缺失',
 };
 const discussionLabels = { running: '讨论中', done: '讨论已结束' };
 export const queueLabels = {

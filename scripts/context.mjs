@@ -1,18 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { normalizeSourceTitle, sign, signAdoption, signConversationAdoption } from '../src/context.mjs';
+import { conversationAdoptionRequested } from '../src/adoption-intent.mjs';
 import { currentReplyRoute } from '../src/reply-route.mjs';
 
 const taskId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
-const courtesy = '(?:(?:请|麻烦|我想) *)?(?:帮我 *)?';
-const previousChat = '(?:之前(?:的|那个)?|原来(?:的|那个)?|原|旧|上(?:一)?个)(?:会话|对话)';
-const previousDispatch = `(?:之前|先前|原来|上次|${previousChat})(?:里|中)? *(?:我|我们)? *` +
-  '(?:派出去|派出|派发|派过|派)的? *(?:(?:所有|未结束|未完成) *)?(?:任务单|任务|派单)';
-const conversationRequest = new RegExp(`^${courtesy}(?:(?:接手|接管) *${previousChat} *[，,、] *${courtesy})?` +
-  `(?:查看|查一下|看一下|看看|列出|接手|接管) *(?:我|我们)? *${previousDispatch}[。！.!？?]?$`, 'u');
-const titledRequest = new RegExp(`^${courtesy}(?:接手|接管) *(?:「(.+)」|『(.+)』|“(.+)”|《(.+)》|"(.+)")` +
-  ' *(?:(?:这|那)(?:条|个) *)?(?:会话|对话)?[。！.!？?]?$', 'u');
-const englishConversationRequest = /^(?:please +)?show the tasks i dispatched before[.!?]?$/iu;
-const englishTitledRequest = /^(?:please +)?take over +(?:"(.+)"|“(.+)”)[.!?]?$/iu;
 
 const directTool = /^(?:relay_|mcp_.*codex[-_]relay.*_relay_)(dispatch|discuss|control|inspect|adopt)$/;
 const relayServers = new Set(['codex-relay_relay', 'codex_relay_relay']);
@@ -52,9 +43,7 @@ function conversationAdoption(input, args, overwrite) {
   if (args.id !== undefined || args.fromOrigin !== undefined || args.includeRemote !== undefined ||
       (args.sourceTitle !== undefined && !sourceTitle))
     return { decision: 'deny', reason: '按原会话接管时，请使用明确的会话标题选择，或由 Relay 查找候选。' };
-  const title = (titledRequest.exec(input) ?? englishTitledRequest.exec(input))?.slice(1).find(value => value !== undefined);
-  const authorized = sourceTitle ? normalizeSourceTitle(title) === sourceTitle
-    : conversationRequest.test(input) || englishConversationRequest.test(input);
+  const authorized = conversationAdoptionRequested(input, sourceTitle);
   if (!authorized) return { decision: 'deny', reason: '整批接管需要用户明确要求查看原会话之前派出的任务，或在候选中点名接手。' };
   return { decision: 'allow', overwrite: { ...overwrite,
     adoptionProof: signConversationAdoption(overwrite.origin, overwrite.roots, sourceTitle) } };
