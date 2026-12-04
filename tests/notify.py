@@ -18,7 +18,7 @@ if command == "get-conversation-metadata":
     print(json.dumps({"response": {"conversationMetadata": {"metadata": metadata, "staticConfig": "x" * 500_000}}}))
 elif command == "send-message":
     record("delivery-attempts.jsonl", sys.argv[1:])
-    tasks = re.findall(r"^任务 ([0-9a-f-]{36})$", args[0], re.MULTILINE)
+    tasks = re.findall(r"^id ([0-9a-f-]{36}) · expectedNotice [0-9a-f-]{36}$", args[0], re.MULTILINE)
     held = [root / f"hold-delivery-{key}" for key in (target, *tasks)]
     # Release is signalled by test teardown or the marker owner. Notices owns the transport timeout.
     while any(marker.exists() for marker in held):

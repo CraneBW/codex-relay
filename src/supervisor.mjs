@@ -13,7 +13,8 @@ import { renderTemplate } from './templates.mjs';
 import { runWorktreeJob } from './worktree-job.mjs';
 import { assertMergeSource, createWorktree, legacyWorktreePlan, planWorktree, removeWorktree, worktreeCwd, worktreeDestination, worktreeRepo } from './worktrees.mjs';
 import { executionHost, executionLocation, releaseTarget, remoteCwd, reserveTarget, sessionTitle, stopTarget } from './execution.mjs';
-import { readReviewPrompt, withoutReview } from './review.mjs';
+import { readReviewPrompt } from './review.mjs';
+import { executionText } from './prompt-scope.mjs';
 import { handoffDeadline } from './notices.mjs';
 import { isDesktopReplyRoute, isDshReplyRoute } from './reply-route.mjs';
 
@@ -230,9 +231,9 @@ export class Supervisor {
       : codingProfile(a.difficulty, a.effort, undefined, a.model);
     const mode = discussion ? 'read' : a.mode || 'write';
     const kind = discussion ? 'discussion' : 'execution';
-    const question = withoutReview(a.question), position = withoutReview(a.position), materials = withoutReview(a.materials);
+    const question = executionText(a.question), position = executionText(a.position), materials = executionText(a.materials);
     const goal = discussion ? [question, '反重力的初步判断或疑点', position,
-      ...(materials ? ['可核对的材料', materials] : [])].join('\n') : withoutReview(a.goal);
+      ...(materials ? ['可核对的材料', materials] : [])].join('\n') : executionText(a.goal);
     if (discussion && (!question?.trim() || !position?.trim())) throw Error('讨论需要明确的问题和反重力自己的判断或疑点。');
     if (!a.title?.trim() || !goal?.trim() || !a.requestKey?.trim())
       throw Error('派单需要标题、任务和唯一 requestKey。');
@@ -717,22 +718,22 @@ export class Supervisor {
     if (!t.dependsOn?.length) return '';
     const sources = t.dependsOn.map(id => {
       const upstream = this.store.tasks.get(id);
-      const source = { 节点: taskLabel(upstream), 结论: clip(withoutReview(upstream.result?.summary), 1200),
-        证据: clip(withoutReview(upstream.result?.evidence), 1600), 反重力验收备注: clip(withoutReview(upstream.current), 1000) };
+      const source = { 节点: clip(executionText(taskLabel(upstream)), 160), 结论: clip(executionText(upstream.result?.summary), 1200),
+        证据: clip(executionText(upstream.result?.evidence), 1600), 验收结论: clip(executionText(upstream.current), 1000) };
       if (upstream.host) source.执行位置 = executionLocation(upstream);
       if (upstream.kind === 'discussion') {
-        source.分歧与限制 = clip(withoutReview(upstream.result?.disagreement), 1000);
-        if (upstream.handoff?.note) source.子代理交接纪要 = clip(withoutReview(upstream.handoff.note), 1000);
+        source.分歧与限制 = clip(executionText(upstream.result?.disagreement), 1000);
+        source.子代理交接纪要 = clip(executionText(upstream.handoff?.note), 1000);
       }
-      return source;
+      return Object.fromEntries(Object.entries(source).filter(([, value]) => value));
     });
     const budget = maxDependencyContext - dependencyHeader.length;
-    let payload = JSON.stringify(sources, null, 2);
+    let payload = JSON.stringify(sources);
     // Shorten all sources together so a long first result cannot crowd out later dependencies.
     for (let fieldLimit = 1600; payload.length > budget;) {
       fieldLimit = Math.floor(fieldLimit * budget / payload.length);
       payload = JSON.stringify(sources.map(source => Object.fromEntries(
-        Object.entries(source).map(([key, value]) => [key, clip(value, fieldLimit)]))), null, 2);
+        Object.entries(source).map(([key, value]) => [key, clip(value, fieldLimit)]))));
     }
     return dependencyHeader + payload;
   }
@@ -846,8 +847,7 @@ export class Supervisor {
       run.watchingTurn = true;
       this.watchTurn(t, run);
       if (!live) {
-        const recovery = t.recovering ? (t.host ? '\n上次执行连接中断。' : '\n上次应用退出中断了执行。') +
-          '先核对已有改动、进程和测试结果，再继续未完成的步骤。' : '';
+        const recovery = t.recovering ? '\n上轮中断。请先核对现场再继续。' : '';
         const context = initialPrompt ? this.dependencyContext(t) : '';
         this.store.log(t, 'model', model + ' · ' + t.effort);
         // Keep workspace-write's writable roots and network access from the thread configuration.
@@ -858,7 +858,7 @@ export class Supervisor {
         run.completions = new Map();
         const start = await rpc.request('turn/start', { threadId: t.threadId, model, effort: t.effort,
           approvalPolicy, ...sandboxOverride,
-          input: [{ type: 'text', text: marker + '\n' + withoutReview(t.prompt) + context + recovery }], outputSchema: discussion ? discussionSchema : resultSchema });
+          input: [{ type: 'text', text: marker + '\n' + executionText(t.prompt) + context + recovery }], outputSchema: discussion ? discussionSchema : resultSchema });
         this.recordTurn(t, run, start.turn.id);
         const completed = run.completions.get(start.turn.id);
         delete run.completions;
@@ -1369,7 +1369,7 @@ export class Supervisor {
       throw Error('delegate: subagent 仅用于主对话重新委托讨论续跑。');
     if (main && t.reviewRequired && t.status === 'review' && ['accept', 'resume'].includes(a.action) && t.reviewedRunKey !== t.runKey)
       throw Error('请先用 relay_inspect(id, review: true) 开始本轮主对话审核。');
-    if (a.note !== undefined) a = { ...a, note: withoutReview(a.note) };
+    if (a.note !== undefined) a = { ...a, note: executionText(a.note) };
     if (a.resumeIntent !== undefined && (a.action !== 'resume' || !['recover', 'followup'].includes(a.resumeIntent)))
       throw Error('resumeIntent 仅用于 resume，取值为 recover 或 followup。');
     if (a.action !== 'resume' && (a.permission !== undefined || a.sandbox !== undefined || a.approvalPolicy !== undefined))
@@ -1502,14 +1502,17 @@ export class Supervisor {
       }
       const reconciling = needsReconciliation(t) || a.resumeIntent === 'recover';
       if (reconciling && !t.threadId) throw Error('原任务还没有可核对的 Codex 会话。');
-      const prompt = discussion ? `反重力${main ? '主对话' : '子代理'}对上一轮的追问或新证据：\n` + a.note
-        : reconciling ? '本轮仅执行追加工作。\n继续指令：' + a.note
-        : '反重力已处理上一阶段。原目标：' + t.goal + '\n继续指令：' + a.note;
+      // An existing native thread already contains its original task.
+      const prompt = (t.threadId ? '' : t.goal + '\n\n') + (discussion ? '追问：' : '继续指令：') + a.note;
       const handedBack = ['host', 'waiting_user'].includes(t.status) ||
         t.result?.summary?.startsWith('Codex 正在等待处理 ');
       const followup = a.resumeIntent === 'followup' || (!a.resumeIntent && (!reconciling || handedBack));
-      if (followup && t.resumePlan?.kind === 'followup' && t.resumePlan.prompt !== prompt)
-        throw Error('原会话已有待执行的追加指令。请先用 recover 重连。');
+      if (followup && t.resumePlan?.kind === 'followup') {
+        const legacy = discussion ? `反重力${main ? '主对话' : '子代理'}对上一轮的追问或新证据：\n`
+          : '本轮仅执行追加工作。\n继续指令：';
+        if (![prompt, legacy + a.note].includes(executionText(t.resumePlan.prompt)))
+          throw Error('原会话已有待执行的追加指令。请先用 recover 重连。');
+      }
       const access = taskPermission(a, t.mode, discussion, t);
       const timeouts = timeoutOptions(a, t.timeouts);
       const notifyGroup = a.notifyGroup === undefined ? t.notifyGroup : checkedNotifyGroup(a.notifyGroup);

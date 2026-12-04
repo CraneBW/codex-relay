@@ -84,6 +84,7 @@ test('Codex desktop wakes the signed original conversation with review and block
   const completion = await sent(task.noticeId);
   assert.equal(completion.threadId,owner);
   assert.deepEqual(completion.input,[]);
+  assert.match(completion.toolOutput.output, /relay_inspect\(review: true\)[\s\S]*relay_control\(accept\)/);
   assert.match(hook('SessionStart').hookSpecificOutput.additionalContext,/空闲时会自动唤醒/);
   const started = await call('inspect',args({ id, review:true, expectedNotice:task.noticeId }));
   assert.equal(started.isError,undefined);

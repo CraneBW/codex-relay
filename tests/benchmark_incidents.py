@@ -24,6 +24,7 @@ CASES = {
     "restart-reconciliation": ("check_resume_reconciliation", (), ()),
     "stale-runtime": ("check_stale_worker", (), ("test_runtime_health", "test_doctor")),
     "discussion-review": (None, ("check_review_prompt",), ()),
+    "execution-prompt-scope": (None, ("check_execution_prompt",), ()),
     **{name: (None, (), (test,)) for name, test in IDLE_ACCEPTANCE_CASES.items()},
 }
 
@@ -64,7 +65,7 @@ def run_case(name):
 
     if name == "async-acceptance":
         regress.ENV.update(CODEX_RELAY_MAX_CONCURRENT="2", CODEX_RELAY_NOTICE_MAX_ATTEMPTS="2")
-    if name == "discussion-review":
+    if name in ("discussion-review", "execution-prompt-scope"):
         regress.REVIEW_READS.touch()
     worker = regress.start_worker()
     client = None

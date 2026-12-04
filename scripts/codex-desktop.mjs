@@ -28,10 +28,11 @@ if (mode === 'bridge') {
   const event = JSON.parse(readFileSync(0, 'utf8'));
   const pre = event.hook_event_name === 'PreToolUse';
   const alert = message => ({ decision:'block', reason:message });
-  const guide = '明确要求派给 Codex CLI 时用 relay_dispatch，记录任务 ID。独立任务可并行。交付和阻塞会进入原对话，空闲时会自动唤醒。验收先用 relay_inspect(review: true, expectedNotice)，核对后用 relay_control(accept)，阻塞用 acknowledge。已处理或过期事件直接忽略。续跑沿用原 ID。用 relay_board 打开任务面板。';
   let response = {};
   if (event.hook_event_name === 'SessionStart') {
-    console.log(JSON.stringify({ hookSpecificOutput:{ hookEventName:'SessionStart', additionalContext:guide } }));
+    const { hostGuide } = await import('../src/prompt-scope.mjs');
+    const guide = '按用户要求用 relay_dispatch 派单。交付与阻塞回到原对话，空闲时会自动唤醒。处理时按通知核对当前事件，续跑沿用任务 ID。面板用 relay_board。';
+    console.log(JSON.stringify({ hookSpecificOutput:{ hookEventName:'SessionStart', additionalContext:hostGuide(guide) } }));
     process.exit(0);
   }
   if (!pre) process.exit(0);

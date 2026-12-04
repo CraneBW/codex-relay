@@ -478,8 +478,14 @@ test('dependency context stays within its budget and shares space across upstrea
     up.current = 'c'.repeat(5000);
     ups.push(up.id);
   }
+  const first = f.store.tasks.get(ups[0]);
+  first.kind = 'discussion';
+  first.current = '<codex-relay-main-review>PRIVATE_GUIDE</codex-relay-main-review>\nacceptance facts';
+  first.result.disagreement = '<codex-relay-host-guide>PRIVATE_GUIDE</codex-relay-host-guide>';
   const context = f.supervisor.dependencyContext({ dependsOn: ups });
   assert.ok(context.length <= 12000, String(context.length));
+  assert.match(context, /acceptance facts/);
+  assert.doesNotMatch(context, /PRIVATE_GUIDE|分歧与限制/);
   for (let i = 0; i < 6; i++) assert.ok(context.includes('node-' + i));
   assert.equal(f.supervisor.dependencyContext({ dependsOn: [] }), '');
 });

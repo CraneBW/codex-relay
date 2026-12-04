@@ -1,11 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-
-const marker = 'codex-relay-main-review';
-const reviewBlock = new RegExp(`<${marker}>[\\s\\S]*?<\\/${marker}>`, 'g');
-
-export const withoutReview = text => typeof text === 'string' ? text.replace(reviewBlock, '') : text;
+import { mainReviewTag } from './prompt-scope.mjs';
 
 export function readReviewPrompt() {
   const userFile = process.env.CODEX_RELAY_REVIEW_PROMPT || join(homedir(), '.gemini/config/codex-relay-review.md');
@@ -17,5 +13,5 @@ export function readReviewPrompt() {
   }
   const text = prompt.trim();
   if (!text || text.length > 16000) throw Error('主对话审核提示词须为 1 至 16000 个字符。');
-  return `<${marker}>\n${text}\n</${marker}>`;
+  return `<${mainReviewTag}>\n${text}\n</${mainReviewTag}>`;
 }

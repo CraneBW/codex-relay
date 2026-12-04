@@ -98,6 +98,7 @@ for raw in sys.stdin:
         if selected_model not in ("gpt-6-luna","gpt-6.1-terra","gpt-6.2-sol","gpt-6.2-astra"): sys.exit(3)
         selected_effort=p["config"]["model_reasoning_effort"]
         thread_method=m
+        thread_instructions=p.get("developerInstructions")
         thread_permissions=permissions(p)
         thread_cwd=p["cwd"]
         attached = next((r for r in records if r.get('fixtureActive') and r['status'] == 'inProgress'), None)
@@ -129,11 +130,13 @@ for raw in sys.stdin:
             assert (thread_permissions["sandbox"], thread_permissions["approvalPolicy"], selected_effort) == ("read-only", "on-request", "max")
             assert permissions(p) == {"approvalPolicy": "on-request"}
         text=p["input"][0]["text"]; turn={"id":str(uuid.uuid4()),"status":"inProgress","items":[{"type":"userMessage","content":p["input"]}]}
-        survives_worker = "HOLD crash" in text and "上次应用退出" not in text
+        recovered = "上轮中断" in text
+        survives_worker = "HOLD crash" in text and not recovered
         if survives_worker:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
         turn["rpcProfiles"]={thread_method:[selected_model,selected_effort],m:[p["model"],p["effort"]]}
         turn["rpcPermissions"]={thread_method:thread_permissions,m:permissions(p)}
+        turn["rpcThread"]={"args":sys.argv[1:], "developerInstructions":thread_instructions}
         turn["cwd"]={"rpc":thread_cwd,"process":str(Path.cwd())}
         records.append(turn); save_thread(thread,records)
         if 'DROP_START_ACK' in text and '继续指令：' not in text:
@@ -149,7 +152,7 @@ for raw in sys.stdin:
             c.update(status="failed",exitCode=1); event("item/completed",dict(threadId=thread,turnId=turn["id"],item=c))
         if 'TELEMETRY' in text:
             report_usage(records[-2] if len(records) > 1 else {})
-            if 'KEEP_DIFF' not in text and not ('STREAM_RECOVERY' in text and '上次应用退出' in text):
+            if 'KEEP_DIFF' not in text and not ('STREAM_RECOVERY' in text and recovered):
                 report_changes(large='TELEMETRY_LARGE' in text)
         if "MULTI_COMMAND" in text:
             pending = []
@@ -172,7 +175,7 @@ for raw in sys.stdin:
             print('fixture SSH connection lost after remote completion', file=sys.stderr, flush=True)
             sys.exit(255)
         elif survives_worker: time.sleep(60)
-        elif "原目标" in text or "上次应用退出" in text or "QUICK" in text: finish("done")
+        elif recovered or "QUICK" in text: finish("done")
         elif "NATIVE" in text:
             send({"id":890,"method":"item/commandExecution/requestApproval","params":{"threadId":thread,"turnId":turn["id"],"command":"example","reason":"needs host"}})
         elif "BLOCK" in text: finish("blocked")
@@ -182,6 +185,7 @@ for raw in sys.stdin:
             threading.Thread(target=keep_turn_active, args=(thread, turn["id"], c["id"]), daemon=True).start()
         elif "HOLD" not in text: finish("done")
     elif m=="turn/steer":
+        (root/(thread+".steer.json")).write_text(json.dumps(p["input"]))
         reply(x,{"turnId":turn["id"]})
         if "finish" in p["input"][0]["text"]: finish("done")
     elif m=="turn/interrupt":

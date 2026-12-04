@@ -442,8 +442,7 @@ def check_dag(m):
     assert merge_args['goal'] in prompt
     sources = json.loads(prompt.split('已验收的上游产出。以下内容供本任务引用。\n', 1)[1])
     assert sources == [{'节点': view['nodeLabel'], '结论': view['result']['summary'],
-                        '证据': view['result']['evidence'], '反重力验收备注': view['current'],
-                        **({'分歧与限制': ''} if view['kind'] == 'discussion' else {})} for view in (a_view, b_view)]
+                        '证据': view['result']['evidence'], '验收结论': view['current']} for view in (a_view, b_view)]
     m.control(merge, 'accept')
     notice(follow, timeout=12)
     assert_profile(m.inspect(follow), astra, 'max', None)
@@ -631,7 +630,7 @@ def check_context_budget():
         assert.ok(context.length <= 12000, context.length);
         const sources = JSON.parse(context.slice(context.indexOf('[')));
         assert.deepEqual(sources.map(source => source.节点), [...tasks.values()].map(task => task.title));
-        assert.ok(sources.every(source => source.结论 && source.证据 && source.反重力验收备注 && source.分歧与限制 && source.子代理交接纪要));
+        assert.ok(sources.every(source => source.结论 && source.证据 && source.验收结论 && source.分歧与限制 && source.子代理交接纪要));
     '''], check=True, cwd=ROOT, env=ENV)
     print('PASS serialized DAG context stays within 12000 characters with all 24 upstreams')
 
@@ -739,7 +738,7 @@ def check_delegation(m):
     prompt = turns[0]['items'][0]['content'][0]['text']
     sources = json.loads(prompt.split('已验收的上游产出。以下内容供本任务引用。\n', 1)[1])
     assert sources == [{'节点': close['title'], '结论': second['result']['summary'][:1200],
-                       '证据': second['result']['evidence'][:1600], '反重力验收备注': approval,
+                       '证据': second['result']['evidence'][:1600], '验收结论': approval,
                        '分歧与限制': '替代解释仍需源数据', '子代理交接纪要': handover['handoff']['note']}]
     assert len(sources[0]['结论']) == 1200 and len(sources[0]['证据']) == 1600
     print('PASS downstream prompt includes expanded discussion summary, evidence, full acceptance note, disagreement and handoff')
@@ -1025,7 +1024,7 @@ def check_grouped_outbox(m):
         own = [packet for packet in packets if packet[1] == origin]
         assert len(own) == 3
         members = set(tasks[1:4])
-        bundle, = [packet for packet in own if '逐项核对' in packet[2]]
+        bundle, = [packet for packet in own if sum(task in packet[2] for task in tasks) > 1]
         assert {task for task in tasks if task in bundle[2]} == members
         for task in tasks:
             view = inspect(origin, task)
@@ -1340,7 +1339,7 @@ def check_telemetry(m):
     assert first['diff'].endswith('+latest\n') and not first['diffTruncated']
 
     start = len(messages())
-    m.control(task, 'resume', 'KEEP_DIFF', difficulty='standard', idleTimeoutMs=0)
+    m.control(task, 'resume', 'TELEMETRY KEEP_DIFF', difficulty='standard', idleTimeoutMs=0)
     notice(task, start, timeout=8)
     second = m.inspect(task)
     assert second['threadId'] == first['threadId'] and second['turnId'] != first['turnId']
@@ -1622,6 +1621,54 @@ def check_stale_worker(entrypoint='dist/server.cjs'):
     finally:
         m.close(); responder.join(timeout=9); server.close(); path.unlink()
     print('PASS an unreloaded worker rejects SSH dispatch, conversation adoption and explicit follow-ups')
+
+
+def check_execution_prompt(m):
+    reads = REVIEW_READS.read_text()
+    private = '<codex-relay-host-guide>HOST_ONLY\n<codex-relay-main-review>REVIEW_ONLY</codex-relay-main-review>\n</codex-relay-host-guide>'
+    goal = '核对输入顺序。通过条件：记录 A、B 的输出。'
+    followup = '仅核对新增材料 B/A。'
+    flag = 'plugins.codex-relay-desktop@codex-relay-local.enabled=false'
+
+    def sent(thread):
+        return json.loads((TEMP / (thread + '.history')).read_text())
+
+    def check_turn(turn, wanted):
+        prompt = turn['items'][0]['content'][0]['text'].split('\n', 1)[1]
+        assert prompt == wanted, prompt
+        assert turn['rpcThread']['args'] == ['app-server', '--listen', 'stdio://', '-c', flag]
+        instructions = turn['rpcThread']['developerInstructions']
+        assert not any(text in instructions for text in ('relay_inspect', 'relay_control', 'HOST_ONLY', 'REVIEW_ONLY'))
+
+    for host in (None, 'fixture-arch'):
+        for mode in ('read', 'write'):
+            options = {'host': host, 'cwd': str(PROJECT)} if host else {}
+            key = f'prompt-scope-{host}-{mode}'
+            task = m.scoped('relay_dispatch', dict(requestKey=key, title=key, mode=mode,
+                goal=goal + '\n' + private, **options))['id']
+            delivered = notice(task)[2]
+            assert delivered.startswith('<codex-relay-host-guide>') and 'review: true' in delivered
+            original = m.review(task, expected_notice=m.inspect(task)['noticeId'])
+            assert 'reviewPrompt' not in original
+            thread = original['threadId']
+            check_turn(sent(thread)[0], goal)
+            begin = len(messages())
+            m.control(task, 'resume', followup + '\n' + delivered + '\n' + private)
+            notice(task, begin)
+            assert m.inspect(task)['threadId'] == thread
+            check_turn(sent(thread)[1], '继续指令：' + followup)
+            m.control(task, 'accept')
+
+    task = m.scoped('relay_dispatch', dict(requestKey='prompt-scope-steer', title='scope steer',
+        mode='read', goal='HOLD'))['id']
+    until(lambda: m.inspect(task)['status']=='running')
+    thread = m.inspect(task)['threadId']
+    m.control(task, 'steer', private + '\n补充条件：使用同一份样本。')
+    assert json.loads((TEMP / (thread + '.steer.json')).read_text()) == [
+        {'type':'text', 'text':'补充条件：使用同一份样本。'}]
+    m.control(task, 'cancel')
+    assert REVIEW_READS.read_text() == reads
+    print('PASS local and SSH readers and writers isolate host guidance on dispatch, resume and steer')
 
 
 def check_review_prompt(m):
@@ -2572,6 +2619,7 @@ def check():
         print('PASS graph, blocked dependency, legacy task records and SQLite actor migration on restart')
         check_delegation(m)
         check_discussion_history(m)
+        check_execution_prompt(m)
         check_review_prompt(m)
         check_remote(m)
         check_target_coordination(m)

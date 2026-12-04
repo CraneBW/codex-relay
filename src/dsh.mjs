@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { hostGuide } from './prompt-scope.mjs';
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -41,10 +42,9 @@ const descriptions = {
 };
 
 const dispatchGuide = [
-  '用户要求派给 Codex CLI 时，用 relay_dispatch 提交简明标题、明确目标、必要材料、约束和验收标准。默认用当前项目目录；SSH 派单传已配置的主机别名和远端绝对目录。要求已经写清、执行路径明确时，可以降低模型或思考档位。',
-  '记住任务 ID。独立任务分别派出并异步验收；仅在需要集中回看时为指定任务设置同一个 notifyGroup。完成或遇阻后 Relay 会唤醒本对话，等待期间处理可独立推进的工作。',
-  '如果用户在新对话明确说「查看之前派出去的任务」，调用 relay_adopt(scope: conversation) 接管原对话的未结束任务。若有多个候选，让用户点名。用户明确要求接管具体任务时逐张调用 relay_adopt(id)，之后用 relay_inspect 和 relay_control 处理，后续通知会随接管转到新对话。',
-  '原对话收到交付后，用 relay_inspect 的 review 和最新 expectedNotice 读取并逐项核对结果，再带同一个 expectedNotice 和实际依据调用 relay_control accept。收到阻塞时，用 acknowledge 和对应事件 ID 读取原因并推进。追问、补充材料或重试沿用原 ID，通过 relay_control resume 或 steer 继续原 Codex 会话。',
+  '用 relay_dispatch 给出目标、必要证据、约束和通过条件。默认当前目录。SSH 用别名和远端绝对路径。执行路径清楚时可降低模型档或 effort。仅需集中回看时共用 notifyGroup。',
+  '交付和阻塞会唤醒负责对话。按通知用当前 expectedNotice 核对，确认后验收，续跑沿用任务 ID。',
+  '用户在新对话明确要求查看或接手旧任务时用 relay_adopt。接手原对话用 scope: conversation，有多个候选时按标题消歧。接手单笔用 id。',
 ].join('\n');
 
 function originFor(sessionId) {
@@ -166,7 +166,7 @@ export function apply(ctx, config = {}) {
   const runtime = createRuntime(ctx, stateDir);
   mountDshBoard(ctx, runtime, root);
   const adoption = trackDshAdoption(ctx);
-  ctx.systemPrompt.section({ name:'tool:codex-relay', order:107, text:dispatchGuide });
+  ctx.systemPrompt.section({ name:'tool:codex-relay', order:107, text:hostGuide(dispatchGuide) });
   for (const [method, schema] of Object.entries(schemas)) {
     const { $schema, ...parameters } = z.toJSONSchema(schema, { target:'draft-7', io:'input' });
     ctx.tools.register({

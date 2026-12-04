@@ -31,6 +31,10 @@ export { executionLocation } from './execution-location.mjs';
 
 export const sshCwdPrefix = 'CODEX_RELAY_CWD ';
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+// Keep the same Codex profile and native sessions while excluding the Relay
+// host plugin's MCP tools and SessionStart hook from delegated workers.
+export const executionAppServerArgs = ['app-server', '--listen', 'stdio://',
+  '-c', 'plugins.codex-relay-desktop@codex-relay-local.enabled=false'];
 const launch = `
 if ! cd -P "$1" 2>/dev/null; then
   printf '工作目录无法进入：%s\\n' "$1" >&2
@@ -46,7 +50,7 @@ fi
 printf '%s' '${sshCwdPrefix}'
 pwd -P | base64 | tr -d '\\r\\n'
 printf '\\n'
-exec "$codex" app-server --listen stdio://`;
+exec "$codex" ${executionAppServerArgs.map(quote).join(' ')}`;
 
 function sshExec(host, command) {
   return { file: process.env.CODEX_RELAY_SSH || 'ssh',
@@ -61,7 +65,8 @@ export function sshCommand(host, cwd) {
 
 export const targetPrefix = 'CODEX_RELAY_TARGET ';
 export function targetCommand(host, cwd, id, epoch, action, targetId = '', attempt = '') {
-  const args = [action, id, String(epoch), cwd, targetId, attempt];
+  const args = [action, id, String(epoch), cwd, targetId, attempt,
+    ...(action === 'run' ? executionAppServerArgs : [])];
   if (!host) return {file:process.execPath, args:['--no-warnings', targetFile, ...args]};
   targetSource ??= readFileSync(targetFile, 'utf8');
   const shell = `

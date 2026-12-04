@@ -2,6 +2,7 @@ import { actionableNotice, clearHandoff, clip, noticeRecipient, noticeReplyRoute
 import { executionLocation } from './execution.mjs';
 import { checkContext } from './context.mjs';
 import { routeUnavailable, sendNotice } from './notice-transport.mjs';
+import { hostGuide } from './prompt-scope.mjs';
 
 const current = (task, notice) => task?.noticeId === notice.id && task.status === notice.status;
 const maxConcurrent = 4;
@@ -32,16 +33,15 @@ function noticeText(task, notice) {
   const discussion = task.kind === 'discussion';
   const delegated = !!task.delegateOrigin;
   const speaker = discussion ? 'Astra Max' : 'Codex';
-  const subject = delegated ? (review ? 'Astra Max 已回应。' : 'Astra Max 遇到阻塞。') +
-    '请子代理核对并用 resume 继续，或调用 handover 交还主对话。'
-    : !review ? speaker + ' 遇到阻塞，请接手。'
-    : discussion ? 'Astra Max 已回应，请主对话核对、追问或独立定论。' : 'Codex 已交付，请验收。';
+  const subject = speaker + (review ? discussion ? ' 已回应' : ' 已交付' : ' 遇到阻塞');
   const inspect = review && !delegated
-    ? '调用 relay_inspect，传入任务 id、review: true 和本条 expectedNotice，开始核对本轮结果。'
-    : '调用 relay_inspect，传入任务 id、acknowledge: true 和本条 expectedNotice，开始核对任务与证据。';
-  return [subject, '任务 ' + task.id, '事件 ' + notice.id,
-    task.handoffStartedAt && '本轮结果已打开，请接续已有核对进度。',
-    task.host && '执行位置 ' + executionLocation(task), inspect].filter(Boolean).join('\n');
+    ? 'relay_inspect(review: true)'
+    : 'relay_inspect(acknowledge: true)';
+  return [subject + ' · ' + inspect, 'id ' + task.id + ' · expectedNotice ' + notice.id,
+    task.handoffStartedAt && '接续已有核对进度。',
+    delegated && '核对后 resume 或 handover。',
+    review && !delegated && '逐项核对后用 relay_control(accept) 记录依据，需补充时 resume。',
+    task.host && '执行位置 ' + executionLocation(task)].filter(Boolean).join('\n');
 }
 
 export class Notices {
@@ -192,10 +192,7 @@ export class Notices {
   async deliver(notices, target, signal, route) {
     const messages = notices.map(notice => (notice.delivered !== 0 ? '待处理结果提醒\n' : '') +
       noticeText(this.store.tasks.get(notice.task_id), notice));
-    const text = messages.length === 1
-      ? 'Codex 调度台 · ' + messages[0] + '\n如果事件已处理，直接结束本次通知。'
-      : 'Codex 调度台 · ' + messages.length + ' 项任务有待处理结果。按任务 ID 和事件 ID 逐项核对。跳过过期或已处理项，继续处理其余任务。\n\n' +
-        messages.map((message, index) => (index + 1) + '. ' + message).join('\n\n');
+    const text = hostGuide('Codex 调度台 · 跳过过期或已处理事件。\n\n' + messages.join('\n\n'));
     let failure;
     try { await this.transport(route, target, text, signal, this.routeRequired); }
     catch (error) { failure = error; }
@@ -300,8 +297,8 @@ export class Notices {
       .sort((a, b) => a.updated.localeCompare(b.updated)).slice(0, maxNoticesPerMessage);
     if (!pending.length) return {};
     for (const task of pending) this.commit(task, { handoffContinued:true }, null);
-    return { reason:'本对话还有未处理的 Codex Relay 结果。逐项核对当前状态，跳过过期事件；按结果决定验收、续跑或处理阻塞。\n' +
-      pending.map(task => noticeText(task, { id:task.noticeId, status:task.status })).join('\n\n') };
+    return { reason:hostGuide('Codex 调度台 · 继续处理当前事件。\n\n' +
+      pending.map(task => noticeText(task, { id:task.noticeId, status:task.status })).join('\n\n')) };
   }
 
   fail(task, attempts, deliveryError) {

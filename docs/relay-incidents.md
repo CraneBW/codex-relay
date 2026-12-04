@@ -14,6 +14,7 @@
 | `restart-reconciliation` | 服务重启前已有远端结果或原轮次仍在执行。回执丢失和分页历史均须先核对原任务，再恢复或执行明确的下一轮，避免重复启动。 |
 | `stale-runtime` | 磁盘已更新，活跃会话仍连接旧 MCP 或后台组件。诊断须识别构建和协议差异，涉及 SSH、接管和指定续跑意图的操作须显示旧后台错误。 |
 | `discussion-review` | 审核提示词若进入共享前缀，会在派单、讨论或续派提前读取和泄漏。只在主对话进入审核时读取，复核问题继续使用原 Astra 会话且排除专用提示词。 |
+| `execution-prompt-scope` | ChatGPT Community 的宿主插件曾在共享配置的执行进程中加载。检查本机和 SSH 读写启动参数、实际首轮和续跑文本、运行中补充指令，以及验收指南和通知只留在负责对话。 |
 | `community-idle-auto-acceptance` | ChatGPT Community 原对话空闲后，交付通过 App Server 开启该对话的新轮次。模型用当前事件 ID 开始核对并验收，任务变为 `done`。 |
 | `dsh-idle-auto-acceptance` | DSH 原对话空闲后，交付经 `agent.steer` 进入该对话的模型轮次。模型核对并验收同一交付事件，任务变为 `done`。 |
 

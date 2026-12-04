@@ -7,7 +7,7 @@ const { mkdirSync, realpathSync, readFileSync, statSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { join, relative, dirname, isAbsolute } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
-const [action, id, epochString, directory, expectedTarget, attempt = ''] = process.argv.slice(2);
+const [action, id, epochString, directory, expectedTarget, attempt = '', ...codexArgs] = process.argv.slice(2);
 const epoch = Number(epochString);
 const sqliteDir = process.env.CODEX_RELAY_TARGET_DATA || join(homedir(), '.local', 'state', 'codex-relay-target');
 process.umask(0o077);
@@ -135,7 +135,7 @@ while :; do
   kill -0 "$cli" 2>/dev/null || break
 done
 exit "$status"`;
-    child = spawn('/bin/sh',['-c',guard,'codex-relay-guard-' + nonce,codex,'app-server','--listen','stdio://'],
+    child = spawn('/bin/sh',['-c',guard,'codex-relay-guard-' + nonce,codex,...codexArgs],
       {cwd,detached:true,stdio:['pipe','pipe','pipe','pipe']});
     child.stdio[3].on('error',()=>{});
     const stamp = birth(child.pid);

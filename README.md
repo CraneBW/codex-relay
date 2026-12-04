@@ -68,6 +68,9 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 
 ## 任务如何流转
 
+- CLI 执行会话收到任务目标、约束、通过条件和必要证据。续跑复用同一会话，只传本轮新增要求。模板里的测试要求仍会传给执行端。
+- 验收和阻塞处理由负责对话完成。通知只带任务、当前事件、核对入口和远端位置，详情按需查询。讨论审核指南等到主对话开始审核才读取。Relay 会过滤夹带在派单或续跑中的带标记宿主指令，并在本机和 SSH 启动的执行进程中停用桌面 Relay 宿主插件。
+- 升级后继续使用原生会话 ID。旧版已经写入原生记录的内容会随历史保留。执行端按当前任务职责交付，验收仍由负责对话完成。
 - 反重力按任务选择默认模型和思考等级。简单修改用 `simple`（`gpt-6-luna` / `low`），实际点击、填表或截图验收等浏览器操作用 `browser`（`gpt-6.1-terra` / `medium`），纯前端代码修改按开发难度选档。常规开发和调试用 `standard`（`gpt-6.2-sol` / `high`），也是省略 `difficulty` 时的默认值。困难任务用 `hard`（Sol / `xhigh`），极高难度或错误代价高用 `exceptional`（Sol / `max`）。
 - `relay_dispatch` 支持独立指定 `model` 和 `effort`，省略的参数按难度取默认值。例如只指定 `effort: low` 时，默认仍用 Sol。编码任务 `resume` 时也可以独立指定两项。给出 `difficulty` 时，省略的参数按新难度取默认值。省略 `difficulty` 时，省略的参数沿用上一轮。需要更强能力时，派单或续跑可显式指定 `model: 'gpt-6.2-astra'`，并配合 `effort: 'max'`。Terra 可用 `ultra`，Luna、Sol 和 Astra 最高 `max`。
 - 同目录只读任务可以并发，包括 Astra Max 讨论。工作目录互不包含的写任务也可并发。默认同一目录或上下级目录的共享写任务排队，面板展示排队原因及占锁任务。
