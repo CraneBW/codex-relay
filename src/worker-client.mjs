@@ -48,6 +48,7 @@ export class WorkerClient {
   #path() { return typeof this.path === 'function' ? this.path() : this.path; }
 
   request(method, args, signal) {
+    const requiresV8 = method === 'dispatch' && args.goalMode === true;
     const requiresV7 = args.replyRoute !== undefined;
     const requiresV6 = (method === 'control' && (args.waitForMerge !== undefined || args.resumeIntent !== undefined)) ||
       (method === 'board' && args.workspaceHost !== undefined) || (method === 'inspect' && args.waitForUser !== undefined);
@@ -60,7 +61,7 @@ export class WorkerClient {
       method === 'inspect' && args.review && args.expectedNotice;
     const requiresUpdatedWorker = (['dispatch', 'discuss'].includes(method) && args.host && args.host !== 'local') ||
       (method === 'control' && args.action === 'resume') || (method === 'inspect' && args.review) || method === 'adopt';
-    const wireMethod = requiresV7 ? 'v7/' + method : requiresV6 ? 'v6/' + method : requiresV5 ? 'v5/' + method : requiresV4 ? 'v4/' + method :
+    const wireMethod = requiresV8 ? 'v8/' + method : requiresV7 ? 'v7/' + method : requiresV6 ? 'v6/' + method : requiresV5 ? 'v5/' + method : requiresV4 ? 'v4/' + method :
       requiresV3 ? 'v3/' + method : requiresUpdatedWorker ? 'v2/' + method : method;
     const replayable = method === 'templates' || method === 'board' ||
       (method === 'inspect' && !args.review && !args.acknowledge) || (method === 'adopt' && !requiresV5 && !args.fromOrigin && !args.id);

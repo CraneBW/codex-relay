@@ -21,6 +21,9 @@ import { isDesktopReplyRoute, isDshReplyRoute } from './reply-route.mjs';
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const dependencyHeader = '\n\n已验收的上游产出。以下内容供本任务引用。\n';
 const maxDependencyContext = 12000;
+const maxGoalObjective = 4000;
+const nativeGoalMarker = runKey => '[codex-relay:' + runKey + ']\n';
+const maxGoalText = maxGoalObjective - nativeGoalMarker('0'.repeat(36)).length;
 const maxRecentCommands = 5;
 const stoppedResult = (summary, evidence = '', next = '') => ({ outcome: 'blocked', summary: clip(summary), evidence: clip(evidence), next: clip(next) });
 const worktreeBlocked = error => stoppedResult('任务 Worktree 不可用。', error.message, '请反重力核对并恢复原 Worktree 后续跑。');
@@ -237,6 +240,8 @@ export class Supervisor {
     if (discussion && (!question?.trim() || !position?.trim())) throw Error('讨论需要明确的问题和反重力自己的判断或疑点。');
     if (!a.title?.trim() || !goal?.trim() || !a.requestKey?.trim())
       throw Error('派单需要标题、任务和唯一 requestKey。');
+    if (a.goalMode && discussion) throw Error('原生 /goal 仅用于 Codex 执行派单。');
+    if (a.goalMode && goal.length > maxGoalText) throw Error('原生 /goal 正文最多 ' + maxGoalText + ' 字符，请精简目标。');
     const title = clip(a.title, 160);
     if (!['write', 'read'].includes(mode)) throw Error('无效的工作区模式。');
     if (a.worktree !== undefined && typeof a.worktree !== 'boolean') throw Error('worktree 必须是布尔值。');
@@ -295,6 +300,7 @@ export class Supervisor {
         throw Error('这个 requestKey 的首次回传组不同。变更派单需要新的 requestKey。');
       const dispatchCwd = known.recoveryWorktree?.originalCwd ?? known.cwd;
       if ((known.kind ?? 'execution') !== kind || (known.template ?? null) !== template ||
+          !!known.goalMode !== (a.goalMode === true) ||
           (templated && (known.title !== title || known.initialDifficulty !== difficulty)) ||
           (known.host ?? null) !== host || dispatchCwd !== cwd || known.goal !== goal || known.mode !== mode || (known.initialModel ?? known.model) !== model ||
           (known.initialEffort ?? known.effort) !== effort || (known.graphId ?? null) !== graphId ||
@@ -305,6 +311,7 @@ export class Supervisor {
     }
     const dependencyAliases = dependencyKeys.filter(key => !this.store.tasks.has(key));
     const t = { id, origin, host, cwd, title, goal, requestKey: a.requestKey, graphId, graphTitle, nodeLabel, dependsOn,
+      ...(a.goalMode === true ? { goalMode:true } : {}),
       ...(a.replyRoute ? { replyRoute:a.replyRoute } : {}),
       ...(dependencyAliases.length ? { dependencyKeys:[...new Set(dependencyAliases)].map(key => [key, requests.owned.get(key).id]) } : {}),
       ...(host && Array.isArray(a.roots) ? { originRoots:a.roots.filter(root => typeof root === 'string' && isAbsolute(root)) } : {}),
@@ -790,8 +797,22 @@ export class Supervisor {
       if (discussion || (model !== terra && t.effort === 'ultra')) t.effort = 'max';
       const { permission, sandbox, approvalPolicy } = taskPermission({}, t.mode, discussion, t);
       const opts = { cwd, model, approvalPolicy, sandbox,
-        config: { model_reasoning_effort: t.effort },
+        config: { model_reasoning_effort: t.effort,
+          // A dotted override preserves the target's writable roots and temporary-directory policy.
+          ...(sandbox === 'workspace-write' ? { 'sandbox_workspace_write.network_access': true } : {}) },
         developerInstructions: discussion ? discussionInstructions : instructions };
+      if (t.goalMode && sandbox === 'read-only') {
+        delete opts.sandbox;
+        opts.permissions = 'relay-goal-read';
+        Object.assign(opts.config, {
+          'permissions.relay-goal-read.extends': ':read-only',
+          'permissions.relay-goal-read.network.enabled': true,
+        });
+      }
+      if (t.goalMode) {
+        opts.developerInstructions += '\nFor native /goal, use its own lifecycle. When complete, summarize the result, checks and absolute deliverable paths in Chinese.';
+        run.goalEvents = [];
+      }
       // A crash can persist the thread before the initial turn is sent.
       const initialPrompt = !t.threadId || (t.recovering && (t.prompt === t.goal || t.runKey === t.initialRunKey));
       const method = t.threadId ? 'thread/resume' : 'thread/start';
@@ -813,6 +834,10 @@ export class Supervisor {
         this.store.persist(t);
       }
       if (t.intent || run.fallbackStop) return;
+      if (t.goalMode) {
+        await this.executeGoal(t, run, ended, initialPrompt);
+        return;
+      }
       const marker = '[codex-relay:' + t.runKey + ']';
       let live;
       if (t.recovering) {
@@ -850,8 +875,9 @@ export class Supervisor {
         const recovery = t.recovering ? '\n上轮中断。请先核对现场再继续。' : '';
         const context = initialPrompt ? this.dependencyContext(t) : '';
         this.store.log(t, 'model', model + ' · ' + t.effort);
-        // Keep workspace-write's writable roots and network access from the thread configuration.
-        const sandboxOverride = sandbox === 'danger-full-access' ? { sandboxPolicy:{ type:'dangerFullAccess' } } : {};
+        // Workspace-write uses the thread configuration. Read-only enables networking on the turn.
+        const sandboxOverride = sandbox === 'read-only' ? { sandboxPolicy:{ type:'readOnly', networkAccess:true } }
+          : sandbox === 'danger-full-access' ? { sandboxPolicy:{ type:'dangerFullAccess' } } : {};
         t.turnPending = true;
         this.store.persist(t);
         // thread/resume may replay an old completion after turn/start was sent but before its reply.
@@ -886,6 +912,12 @@ export class Supervisor {
       }
     } finally {
       clearWatchdogs(run);
+      if (run.goalActive && !run.rpc.dead) {
+        await Promise.race([
+          run.rpc.request('thread/goal/set', { threadId:t.threadId, status:'paused', origin:'automatic' }),
+          delay(1000),
+        ]).catch(() => {});
+      }
       if (run.rpc) await run.rpc.close();
       try {
         if (run.rpc?.targetId && !t.targetId) t.targetId = run.rpc.targetId;
@@ -921,6 +953,61 @@ export class Supervisor {
       closed();
       this.schedule();
     }
+  }
+
+  async executeGoal(t, run, ended, initialPrompt) {
+    const { rpc } = run;
+    const args = { threadId:t.threadId };
+    run.goalMarker = nativeGoalMarker(t.runKey);
+    const { goal } = await rpc.request('thread/goal/get', args);
+    if (t.intent || run.fallbackStop) return;
+    const sameGoal = goal?.objective?.startsWith(run.goalMarker);
+    if (sameGoal) {
+      run.goalActive = goal.status === 'active';
+      run.goalStatus = run.goalActive ? 'active' : undefined;
+      const { data } = await rpc.request('thread/turns/list', { ...args, limit:1, itemsView:'full', sortDirection:'desc' });
+      if (data[0]?.status === 'inProgress') this.recordTurn(t, run, data[0].id);
+      else run.goalTurn = data[0];
+      if (!['active','paused'].includes(goal.status) || run.goalTurn?.status === 'failed') {
+        this.finishGoal(t, run, goal.status);
+        return;
+      }
+    } else if (t.turnPending && t.recovering) {
+      throw Error('无法核对原生 /goal 的执行记录，请先在目标机检查原 Codex 会话。');
+    }
+    const objective = sameGoal ? goal.objective
+      : run.goalMarker + executionText(t.prompt) + (initialPrompt ? this.dependencyContext(t) : '');
+    if (objective.length > maxGoalObjective) throw Error('原生 /goal 目标含上游材料超过 4000 字符。请将材料整理到工作区文件并派发简明目标。');
+    const queued = run.goalEvents;
+    delete run.goalEvents;
+    run.watchingTurn = true;
+    this.watchTurn(t, run);
+    t.status = 'running'; t.current = 'Codex 正在执行 /goal'; t.turnPending = true;
+    this.store.persist(t);
+    for (const packet of queued) this.message(t, run, packet);
+    if (run.finished || t.intent || run.fallbackStop) return;
+    if (!run.goalActive) {
+      run.goalActive = true;
+      await rpc.request('thread/goal/set', { ...args, ...(!sameGoal ? { objective } : {}), status:'active', origin:'user' });
+    }
+    const finish = await ended;
+    if (!t.intent && !run.fallbackStop && !t.savedOutcome) throw Error(finish?.error || 'Codex /goal 连接已中断。');
+  }
+
+  finishGoal(t, run, status) {
+    if (run.finished || t.intent || run.fallbackStop) return;
+    const turn = run.goalTurn;
+    if (!turn && status === 'complete') return;
+    const text = turn?.items?.filter(item => item.type === 'agentMessage').at(-1)?.text || run.final;
+    run.finished = true;
+    run.goalActive = status === 'active';
+    clearWatchdogs(run);
+    t.turnPending = false; t.recovering = false;
+    t.savedOutcome = status === 'complete' ? (outcome(text) || {
+      outcome:'done', summary:'Codex /goal 已完成，等待负责对话验收。', evidence:clip(text, 4000), next:'',
+    }) : stoppedResult('Codex /goal 需要处理。', turn?.error?.message || text || status, '检查目标状态后继续原会话。');
+    this.saveObservation(t, run);
+    run.end();
   }
 
   async persistRunEnd(t, run, commit) {
@@ -977,7 +1064,8 @@ export class Supervisor {
     }
   }
 
-  message(t, run, { method, id, params: p = {} }) {
+  message(t, run, packet) {
+    const { method, id, params:p = {} } = packet;
     if (p.threadId && t.threadId && p.threadId !== t.threadId) return;
     if (method === 'thread/started' && run.startingThread && !t.threadId && p.thread?.id) {
       t.threadId = p.thread.id;
@@ -1002,6 +1090,11 @@ export class Supervisor {
       if (!p.turnId || !p.tokenUsage?.total) return;
       if (run.turnId === p.turnId) this.recordUsage(t, run, p);
       else if (!run.turnId) run.pendingUsage = p;
+      return;
+    }
+    if (t.goalMode && ['turn/started','turn/completed','thread/goal/updated','thread/goal/cleared'].includes(method)) {
+      if (run.goalEvents) run.goalEvents.push(packet);
+      else if (run.watchingTurn && !run.finished) this.goalMessage(t, run, method, p);
       return;
     }
     if (p.turnId && t.turnId && p.turnId !== t.turnId) return;
@@ -1102,6 +1195,31 @@ export class Supervisor {
       this.store.log(t, 'tool', t.current);
     } else return;
     this.saveObservation(t, run);
+  }
+
+  goalMessage(t, run, method, params) {
+    if (method === 'thread/goal/cleared') {
+      this.finishGoal(t, run, 'cleared');
+    } else if (method === 'thread/goal/updated') {
+      if (!params.goal.objective?.startsWith(run.goalMarker)) return;
+      const status = params.goal.status;
+      run.goalStatus = status;
+      run.goalActive = status === 'active';
+      if (status !== 'active' && run.goalTurn && (!params.turnId || params.turnId === run.goalTurn.id))
+        this.finishGoal(t, run, status);
+    } else if (method === 'turn/started') {
+      if (run.turnId === params.turn.id) return;
+      run.goalTurn = null;
+      run.final = '';
+      this.recordTurn(t, run, params.turn.id);
+      this.saveObservation(t, run);
+      if (t.intent || run.fallbackStop) void this.interrupt(t, run);
+    } else if (!run.turnId || params.turn.id === run.turnId) {
+      this.recordTurn(t, run, params.turn.id);
+      run.goalTurn = params.turn;
+      if (params.turn.status !== 'completed' || run.goalStatus && run.goalStatus !== 'active')
+        this.finishGoal(t, run, run.goalStatus ?? 'active');
+    }
   }
 
   saveObservation(t, run) {

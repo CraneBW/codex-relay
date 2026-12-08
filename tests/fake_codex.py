@@ -99,6 +99,7 @@ for raw in sys.stdin:
         selected_effort=p["config"]["model_reasoning_effort"]
         thread_method=m
         thread_instructions=p.get("developerInstructions")
+        thread_config=p["config"]
         thread_permissions=permissions(p)
         thread_cwd=p["cwd"]
         attached = next((r for r in records if r.get('fixtureActive') and r['status'] == 'inProgress'), None)
@@ -111,6 +112,28 @@ for raw in sys.stdin:
         assert p['threadId']==thread
         info=json.loads(metadata.read_text()); info["names"].append(p["name"])
         metadata.write_text(json.dumps(info)); reply(x,{})
+    elif m=="thread/goal/get":
+        reply(x, {"goal":json.loads(metadata.read_text()).get("goal")})
+    elif m=="thread/goal/set":
+        info = json.loads(metadata.read_text())
+        goal = {**info.get("goal", {}), **p}
+        info["goal"] = goal
+        metadata.write_text(json.dumps(info))
+        reply(x, {"goal":goal})
+        event("thread/goal/updated", dict(threadId=thread, turnId=None, goal=goal))
+        if goal["status"] == "active":
+            for i in range(2):
+                ident = str(uuid.uuid4())
+                started = dict(id=ident, status="inProgress", items=[])
+                event("turn/started", dict(threadId=thread, turn=started))
+                completed = dict(id=ident, status="completed", items=[
+                    dict(type="agentMessage", text="Goal evidence" if i else "Intermediate progress")])
+                records.append(completed)
+                save_thread(thread, records)
+                event("turn/completed", dict(threadId=thread, turn=completed))
+            goal["status"] = "complete"
+            metadata.write_text(json.dumps(info))
+            event("thread/goal/updated", dict(threadId=thread, turnId=ident, goal=goal))
     elif m=="thread/turns/list":
         offset = int(p.get('cursor', 0))
         page = list(reversed(records))[offset:offset + p['limit']]
@@ -128,7 +151,7 @@ for raw in sys.stdin:
         if discussion:
             assert selected_model == "gpt-6.2-astra"
             assert (thread_permissions["sandbox"], thread_permissions["approvalPolicy"], selected_effort) == ("read-only", "on-request", "max")
-            assert permissions(p) == {"approvalPolicy": "on-request"}
+            assert permissions(p) == {"approvalPolicy": "on-request", "sandboxPolicy": {"type": "readOnly", "networkAccess": True}}
         text=p["input"][0]["text"]; turn={"id":str(uuid.uuid4()),"status":"inProgress","items":[{"type":"userMessage","content":p["input"]}]}
         recovered = "上轮中断" in text
         survives_worker = "HOLD crash" in text and not recovered
@@ -136,7 +159,7 @@ for raw in sys.stdin:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
         turn["rpcProfiles"]={thread_method:[selected_model,selected_effort],m:[p["model"],p["effort"]]}
         turn["rpcPermissions"]={thread_method:thread_permissions,m:permissions(p)}
-        turn["rpcThread"]={"args":sys.argv[1:], "developerInstructions":thread_instructions}
+        turn["rpcThread"]={"args":sys.argv[1:], "developerInstructions":thread_instructions, "config":thread_config}
         turn["cwd"]={"rpc":thread_cwd,"process":str(Path.cwd())}
         records.append(turn); save_thread(thread,records)
         if 'DROP_START_ACK' in text and '继续指令：' not in text:

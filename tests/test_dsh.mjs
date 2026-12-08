@@ -154,9 +154,24 @@ test('DSH dispatches in its session workspace and returns delivery and blockers 
   await assert.rejects(call('adopt', { scope:'conversation' }), /请先明确/);
   userMessage(first, '查看之前派出去的任务');
   assert.equal((await call('adopt', { scope:'conversation' })).adoptedCount, 1);
+  const full = await call('dispatch', { ...spec, requestKey:'explicit-full', mode:'write', permission:'full' });
+  const fullReview = await until(async () => {
+    const view = await call('inspect', { id:full.id });
+    return view.status === 'review' ? view : null;
+  });
+  assert.equal(fullReview.permission, 'full');
+  assert.equal(fullReview.sandbox, 'danger-full-access');
+  assert.equal(fullReview.approvalPolicy, 'never');
+  await call('control', { id:full.id, action:'resume', note:'QUICK verify again', permission:'default' });
+  const changed = await until(async () => {
+    const view = await call('inspect', { id:full.id });
+    return view.status === 'review' && view.noticeId !== fullReview.noticeId ? view : null;
+  });
+  assert.equal(changed.permission, 'default');
+  assert.equal(changed.threadId, fullReview.threadId);
   readOnly = true;
   await assert.rejects(call('dispatch', { ...spec, mode:'write' }), /DSH 会话为只读/);
-  await assert.rejects(call('dispatch', { ...spec, permission:'full' }), /Unrecognized key/);
+  await assert.rejects(call('dispatch', { ...spec, permission:'full' }), /DSH 会话为只读/);
   assert.equal(statSync(state).mode & 0o077, 0);
   assert.deepEqual(warnings, []);
 });

@@ -25,7 +25,7 @@ export const discussionWindow = {
 };
 const codingRoutes = 'simple 为 Luna/low（简单修改），browser 为 Terra/medium（实际点击、填表或截图验收，纯前端开发按难度选择），standard 为 Sol/high（常规开发和调试，默认），hard 为 Sol/xhigh，exceptional 为 Sol/max。';
 const effortLimit = 'Terra 可用 ultra，Luna、Sol 和 Astra 最高 max。';
-const permissionPresets = 'default 按 mode 选择沙盒并按需审批，auto 保留同样的沙盒并免审批，full 为完全开放权限（danger-full-access + never）。mode 为 read 时仅可使用 read-only 沙盒，禁止 full。';
+const permissionPresets = 'default 按 mode 选择沙盒并按需审批，auto 保留同样的沙盒并免审批，full 为完全开放权限（danger-full-access + never）。只读和可写沙盒默认允许联网。mode 为 read 时仅可使用 read-only 沙盒，禁止 full。';
 const sessionPermissions = {
   permission: z.enum(permissions).optional().describe(permissionPresets + ' 仅在用户授权范围内启用 auto 或 full。'),
   sandbox: z.enum(sandboxModes).optional().describe('独立覆盖预设沙盒。read-only 为只读，workspace-write 允许工作区写入，danger-full-access 移除 Codex 沙盒限制。'),
@@ -45,6 +45,7 @@ export const relayTools = {
       template: z.string().trim().min(1).max(160).optional().describe('预设 ID、名称或别名。提供时可省略 title 和 goal。'),
       title: z.string().trim().min(1).max(160).optional().describe('普通派单必填。模板派单可覆盖默认标题。'),
       goal: z.string().trim().min(1).max(24000).optional().describe('普通派单必填。模板派单中作为追加说明。'),
+      goalMode: z.boolean().optional().describe('仅在用户要求使用 /goal 时传 true，让执行端 Codex 使用原生目标模式。'),
       target: z.string().trim().min(1).max(4096).optional().describe('模板任务范围，例如文件、模块、测试或待审查的变更。'),
       ...execution, mode: z.enum(['read','write']).optional().describe('read 默认只读沙盒，write 默认工作区写入沙盒并参与写锁。普通派单默认 write。'),
       worktree: z.boolean().optional().describe('用于本机 write 任务。以 Git 当前 HEAD 建立独立副本，验收时合入原仓库。'),

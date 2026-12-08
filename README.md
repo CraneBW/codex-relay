@@ -44,6 +44,8 @@ dsh web
 
 换会话后，在新对话说「查看之前派出去的任务」即可接管同一项目里原对话的未结束任务。如果有多个候选，按提示点名。也可以明确接管指定任务。接管后，查询、验收、续跑和待投递通知由新对话接手。
 
+在可写 DSH 会话中，可明确授权可写任务使用 `permission: 'full'`。派单和续跑都支持，续跑时传 `permission: 'default'` 可恢复默认沙盒与审批。只读会话和只读任务仍使用只读权限。
+
 任务数据默认存放在 `$DSH_HOME/codex-relay`（通常是 `~/.dsh/codex-relay`）。多个 DSH 宿主进程分别使用任务库时，可在插件行的 `config.stateDir` 指定各自的绝对目录。退出 DSH 进程会保存运行进度。下次启动恢复同一任务库，待投递事件会在原对话重新打开后继续投递。
 
 ## ChatGPT Community（Linux）
@@ -67,6 +69,8 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 新单在目标机 Codex 原生列表中按 `反重力派出_MM_DD_HH_主题` 命名，时间取发起端登记时的本地时间。使用任务 ID 调用 `resume` 续跑，已验收的任务也可继续。执行中用 `steer` 补充材料。执行机、实际绝对目录和 Codex 线程 ID 随任务保留。结果回到发起对话，交付路径按 `主机:路径` 阅读。本机与 SSH 重连均可用 `resumeIntent: 'recover'` 核对原轮次。如果还要执行一条新要求，使用 `resumeIntent: 'followup'` 并在 `note` 中写出要求。
 
 ## 任务如何流转
+
+- 明确要求 Codex 使用 `/goal` 时，派单传 `goalMode: true`，在 `goal` 写目标和通过条件。Relay 在实际执行机的 Codex 原生会话创建目标，跟踪自动续轮，最后把结果发回负责对话验收。续跑沿用原会话。目标与上游材料合计受 Codex 的 4000 字符限制。
 
 - CLI 执行会话收到任务目标、约束、通过条件和必要证据。续跑复用同一会话，只传本轮新增要求。模板里的测试要求仍会传给执行端。
 - 验收和阻塞处理由负责对话完成。通知只带任务、当前事件、核对入口和远端位置，详情按需查询。讨论审核指南等到主对话开始审核才读取。Relay 会过滤夹带在派单或续跑中的带标记宿主指令，并在本机和 SSH 启动的执行进程中停用桌面 Relay 宿主插件。
@@ -117,9 +121,9 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 | --- | --- | --- | --- |
 | `default` | `read` 用 `read-only`，`write` 用 `workspace-write` | `on-request` 按需审批 | 日常任务，首次派单省略权限时使用 |
 | `auto` | 同 `default` | `never` 免审批 | 用户已授权免审批，且操作可在所选沙盒内完成 |
-| `full`（完全开放权限） | `danger-full-access` | `never` 免审批 | 用户明确要求完全开放，或任务确需跨工作区、联网等操作且用户已授权解除沙盒与免审批 |
+| `full`（完全开放权限） | `danger-full-access` | `never` 免审批 | 用户明确授权解除沙盒与免审批 |
 
-可独立覆盖 `sandbox` 或 `approvalPolicy`。`read-only` 只读，`workspace-write` 允许在工作区写入并沿用 Codex 的联网配置，`danger-full-access` 移除 Codex 沙盒限制。`on-request` 允许按需申请审批，`untrusted` 对非可信命令请求审批，`never` 禁止发起审批并遵循所选沙盒。`mode: read` 只允许 `read-only`，禁止 `full`。目录写锁按任务的 `mode` 和工作目录调度。Astra Max 讨论及追问固定为 `default`（`read-only` + `on-request`）。
+本机和 SSH 派单默认允许联网，续跑沿用这一设置。`read-only` 仍限制文件写入，`workspace-write` 保留执行机配置的写入范围。可独立覆盖 `sandbox` 或 `approvalPolicy`。`danger-full-access` 移除 Codex 沙盒限制。`on-request` 允许按需申请审批，`untrusted` 对非可信命令请求审批，`never` 禁止发起审批并遵循所选沙盒。`mode: read` 只允许 `read-only`，禁止 `full`。目录写锁按任务的 `mode` 和工作目录调度。Astra Max 讨论及追问固定为 `default`（`read-only` + `on-request`）。
 
 续跑时传入 `permission`，省略的沙盒或审批项按新预设选择。省略 `permission` 时，逐项沿用上一轮。`requestKey` 重试按首次派单的权限组合核对，变更首次权限时需要新的 `requestKey`。发生 `requestApproval` 且操作超出现有授权时，反重力先用 `ask_user` 标记等待并在原对话征求确认，禁止静默切换到 `full`。
 

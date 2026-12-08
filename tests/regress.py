@@ -132,6 +132,18 @@ def check_templates(m):
     print("PASS template discovery, rendered dispatch, idempotency and worktree defaults through MCP")
 
 
+def assert_network(turn, sandbox):
+    config = turn["rpcThread"]["config"]
+    key = "sandbox_workspace_write.network_access"
+    policy = turn["rpcPermissions"]["turn/start"].get("sandboxPolicy")
+    if sandbox == "workspace-write":
+        assert config.get(key) is True and policy is None, turn
+    else:
+        assert key not in config, turn
+        if sandbox == "read-only":
+            assert policy == {"type": "readOnly", "networkAccess": True}, turn
+
+
 def check_access(m, task, expected, thread_method, status="review"):
     view = m.inspect(task)
     assert view["status"] == status, view
@@ -146,12 +158,15 @@ def check_access(m, task, expected, thread_method, status="review"):
         assert_access(display, expected)
     _, sandbox, approval = expected
     turn_params = {"approvalPolicy": approval}
+    if sandbox == "read-only":
+        turn_params["sandboxPolicy"] = {"type": "readOnly", "networkAccess": True}
     if sandbox == "danger-full-access":
         turn_params["sandboxPolicy"] = {"type": "dangerFullAccess"}
     turns = json.loads((TEMP / (view["threadId"] + ".history")).read_text())
     assert turns[-1]["rpcPermissions"] == {
         thread_method: {"sandbox": sandbox, "approvalPolicy": approval}, "turn/start": turn_params,
     }, turns[-1]
+    assert_network(turns[-1], sandbox)
     recorded = [event["text"] for event in view["events"] if event["kind"] == "permission"]
     assert recorded[-1] == " · ".join(expected), recorded
     return view["threadId"]
@@ -1623,6 +1638,27 @@ def check_stale_worker(entrypoint='dist/server.cjs'):
     print('PASS an unreloaded worker rejects SSH dispatch, conversation adoption and explicit follow-ups')
 
 
+def check_native_goal(m):
+    for mode in ('read', 'write'):
+        args = dict(requestKey='native-goal-' + mode, title='Native goal ' + mode,
+            goal='Verify the result with evidence.', mode=mode, goalMode=True)
+        if mode == 'write':
+            args.update(host='fixture-arch', cwd=str(PROJECT))
+        task = m.scoped('relay_dispatch', args)
+        assert task['goalMode'] and m.scoped('relay_dispatch', args)['id'] == task['id']
+        ident = task['id']
+        notice(ident)
+        first = m.inspect(ident)
+        assert (first['status'], first['turns'], first['result']['evidence']) == ('review', 2, 'Goal evidence')
+        begin = len(messages())
+        m.control(ident, 'resume', 'Verify replacement evidence.')
+        notice(ident, begin)
+        resumed = m.inspect(ident)
+        assert (resumed['threadId'], resumed['turns'], resumed['status']) == (first['threadId'], 4, 'review')
+        m.control(ident, 'accept')
+    print('PASS native goals follow automatic turns through completion and reuse their execution session')
+
+
 def check_execution_prompt(m):
     reads = REVIEW_READS.read_text()
     private = '<codex-relay-host-guide>HOST_ONLY\n<codex-relay-main-review>REVIEW_ONLY</codex-relay-main-review>\n</codex-relay-host-guide>'
@@ -1651,12 +1687,16 @@ def check_execution_prompt(m):
             original = m.review(task, expected_notice=m.inspect(task)['noticeId'])
             assert 'reviewPrompt' not in original
             thread = original['threadId']
-            check_turn(sent(thread)[0], goal)
+            initial = sent(thread)[0]
+            check_turn(initial, goal)
+            assert_network(initial, original['sandbox'])
             begin = len(messages())
             m.control(task, 'resume', followup + '\n' + delivered + '\n' + private)
             notice(task, begin)
             assert m.inspect(task)['threadId'] == thread
-            check_turn(sent(thread)[1], '继续指令：' + followup)
+            resumed = sent(thread)[1]
+            check_turn(resumed, '继续指令：' + followup)
+            assert_network(resumed, original['sandbox'])
             m.control(task, 'accept')
 
     task = m.scoped('relay_dispatch', dict(requestKey='prompt-scope-steer', title='scope steer',
@@ -2620,6 +2660,7 @@ def check():
         check_delegation(m)
         check_discussion_history(m)
         check_execution_prompt(m)
+        check_native_goal(m)
         check_review_prompt(m)
         check_remote(m)
         check_target_coordination(m)

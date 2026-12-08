@@ -23,22 +23,23 @@ const workerDir = join(root, 'sidecars', 'events');
 const digest = value => createHash('sha256').update(value).digest();
 const defaultState = () => resolve(process.env.DSH_HOME || join(homedir(), '.dsh'), 'codex-relay');
 const options = z.strictObject({ stateDir:z.string().refine(isAbsolute).optional() });
-const permissionKeys = { permission:true, sandbox:true, approvalPolicy:true };
+const permissionKeys = { sandbox:true, approvalPolicy:true };
+const permission = z.enum(['default', 'full']).optional().describe('默认按任务模式选择沙盒。用户明确授权时，可写任务可用 full 解除 Codex 沙盒与审批限制。');
 const controls = z.enum(['steer','takeover','resume','ask_user','accept','cancel']);
 const schemas = {
-  dispatch:z.strictObject(relayTools.dispatch.shape).omit(permissionKeys),
+  dispatch:z.strictObject(relayTools.dispatch.shape).omit(permissionKeys).extend({ permission }),
   templates:z.strictObject({}),
   adopt:z.strictObject({ id:taskId.optional(), scope:z.literal('conversation').optional(),
     sourceTitle:z.string().trim().min(1).max(260).optional() }),
   inspect:z.strictObject(relayTools.inspect.shape).omit({ discussionLimit:true, discussionOffset:true }),
-  control:z.strictObject(relayTools.control.shape).omit({ ...permissionKeys, delegate:true }).extend({ action:controls }),
+  control:z.strictObject(relayTools.control.shape).omit({ ...permissionKeys, delegate:true }).extend({ action:controls, permission }),
 };
 const descriptions = {
-  dispatch:'把明确的目标、相关材料与验收条件交给 Codex。执行路径明确时可用较低的 effort。' + relayTools.dispatch.description,
+  dispatch:'把明确的目标、相关材料与验收条件交给 Codex。常用任务可传 template。执行路径明确时可用较低的 effort。收到回执后等待通知唤醒。',
   templates:relayTools.templates.description,
   adopt:'用户明确说「查看之前派出去的任务」时，传 scope: conversation 接管同项目的旧 DSH 对话。多个候选时请用户用「接管『完整标题』」选择，再传 sourceTitle。用户明确要求接管具体任务时，逐张传 id。省略全部参数只查候选，不接管。',
   inspect:'读取本 DSH 对话的任务、结果或阻塞证据。省略 id 查看列表。验收先用 review: true 和当前 expectedNotice，阻塞用 acknowledge: true 和当前 expectedNotice。',
-  control:'在原执行端的 Codex 会话 resume 或 steer。accept 前逐项核对当前结果，带同一 expectedNotice 和实际依据。takeover 等 Codex 停止后交出工作区，ask_user 标记等待用户，cancel 取消。续跑可调整模型和思考等级。',
+  control:'在原执行端的 Codex 会话 resume 或 steer。accept 前逐项核对当前结果，带同一 expectedNotice 和实际依据。takeover 等 Codex 停止后交出工作区，ask_user 标记等待用户，cancel 取消。续跑时可调整模型、思考等级和 permission。',
 };
 
 const dispatchGuide = [
@@ -153,6 +154,7 @@ function createRuntime(ctx, stateDir) {
 }
 
 async function requireReadOnly(runtime, method, args, context, signal) {
+  if (args.permission === 'full') throw Error('当前 DSH 会话为只读，无法使用 full 权限。');
   if (method === 'dispatch') {
     if (args.mode !== 'read' || args.host && args.host !== 'local') throw Error('当前 DSH 会话为只读。可派本机只读核查。');
   } else if (method === 'control' && ['accept','resume','steer'].includes(args.action)) {

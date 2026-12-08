@@ -29,6 +29,8 @@ The installer verifies every runtime entry point, stages the complete build and 
 
 Open an Antigravity project and say something like "fix the login tests and tell me when they pass". Open the panel from **+ → Plugins → Codex tasks** in the side pane, or ask "open the Codex task panel". If the app was already running before installation and has not discovered the new sidecar, restart the desktop app; it starts and stops the sidecar. [Plugin docs](https://antigravity.google/docs/build-plugins/) · [Sidecar docs](https://antigravity.google/docs/sidecars)
 
+In a write-capable DSH conversation, explicitly authorized write tasks can use `permission: 'full'` on dispatch or resume. Use `permission: 'default'` on resume to restore the default sandbox and approvals. Read-only conversations and tasks retain their read-only scope.
+
 ## ChatGPT Community for Linux
 
 Extract the release to a persistent directory. Install the local plugin with the Codex executable bundled by the desktop application. The installer uses the current `CODEX_HOME` and runs a separate user systemd worker for that profile.
@@ -65,6 +67,8 @@ To continue in another conversation, ask it to show previously dispatched tasks.
 The DSH queue lives under `$DSH_HOME/codex-relay` by default. Set the plugin's `config.stateDir` to distinct absolute directories for DSH processes that need independent queues. Exiting the DSH process saves progress. The next startup recovers the queue and resumes delivery when the original conversation is loaded.
 
 ## How tasks flow
+
+- Pass `goalMode: true` when the user requests Codex `/goal`. Put the objective and verification criteria in `goal`. Relay creates the native goal on the execution host, follows automatic turns, and returns the result to the owning conversation for acceptance. Follow-ups reuse the native session. Codex limits the objective, including upstream material, to 4,000 characters.
 
 - CLI workers receive the task goal, constraints, verification criteria and relevant evidence. A follow-up reuses the session and sends the new request. Verification criteria supplied by task templates still reach the worker.
 - The owning conversation reviews results and handles blockers. Notices contain the task, current event, review entry point and remote location. Details are available on demand. Relay loads the discussion review guide when the owning conversation begins review, strips marked host instructions from forwarded task text and disables the Relay Desktop host plugin in local and SSH worker processes.
@@ -106,9 +110,9 @@ The original conversation begins review by calling `relay_inspect(id, review: tr
 | --- | --- | --- | --- |
 | `default` | `read-only` for `read`, `workspace-write` for `write` | `on-request` | Everyday tasks; used when permission is omitted |
 | `auto` | Same as `default` | `never` | The user allowed running without approvals and the sandbox suffices |
-| `full` | `danger-full-access` | `never` | The user explicitly asked for full access, or authorized work outside the workspace or network access |
+| `full` | `danger-full-access` | `never` | The user explicitly authorized removing sandbox and approval restrictions |
 
-`sandbox` and `approvalPolicy` can be overridden independently. `mode: read` only allows `read-only` and never `full`. On `resume`, a given `permission` resets omitted settings to that preset; omitting it keeps each previous setting. Retrying a `requestKey` must use its original permissions. When Codex requests an approval beyond the current authorization, Antigravity marks the task `waiting_user` and asks you first; it never silently escalates to `full`. `permission: custom` means the combination differs from the three presets.
+Local and SSH tasks allow network access by default on dispatch and resume. Read-only tasks retain their file write restrictions. Workspace-write tasks retain the execution host's configured writable scope. `sandbox` and `approvalPolicy` can be overridden independently. `mode: read` only allows `read-only` and never `full`. On `resume`, a given `permission` resets omitted settings to that preset. Omitting it keeps each previous setting. Retrying a `requestKey` must use its original permissions. When Codex requests an approval beyond the current authorization, Antigravity marks the task `waiting_user` and asks you first. `permission: custom` means the combination differs from the three presets.
 
 ## Local data and notifications
 
