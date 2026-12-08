@@ -8,6 +8,7 @@ import { removeWorktree } from './worktrees.mjs';
 import { templateSnapshot } from './templates.mjs';
 import { orderTasks } from './board-order.mjs';
 import { acceptedDiscussionConclusion } from './discussion.mjs';
+import { criticalBusyTimeout, initializeSchema } from './store-schema.mjs';
 
 export const terminal = new Set(['done', 'cancelled']);
 export const active = new Set(['starting', 'running', 'stopping']);
@@ -16,7 +17,6 @@ const defaultDiscussionLimit = 8;
 const maxDiscussionLimit = 100;
 const discussionColumns = "message_key AS messageKey, speaker, body, at, CASE WHEN speaker='Astra Max' THEN 'astra' ELSE actor END AS actor";
 const previewFlushDelays = [250, 1000, 4000];
-const criticalBusyTimeout = 5000;
 export const clip = (value, size = 2400) => String(value ?? '').slice(0, size);
 export const tail = (value, size = 2400) => String(value ?? '').slice(-size);
 export const now = () => new Date().toISOString();
@@ -156,49 +156,7 @@ export class Store {
     this.worktreesDir = worktreesPath(dir);
     const concurrency = Number(process.env.CODEX_RELAY_MAX_CONCURRENT);
     this.maxConcurrent = Number.isSafeInteger(concurrency) && concurrency > 0 ? concurrency : 10;
-    this.db.exec(`
-      PRAGMA busy_timeout=${criticalBusyTimeout};
-      PRAGMA journal_mode=WAL;
-      PRAGMA synchronous=FULL;
-      CREATE TABLE IF NOT EXISTS tasks (
-        id TEXT PRIMARY KEY, origin TEXT NOT NULL, request_key TEXT NOT NULL, body TEXT NOT NULL,
-        UNIQUE(origin,request_key)
-      );
-      CREATE TABLE IF NOT EXISTS task_diffs (
-        id TEXT PRIMARY KEY, diff TEXT NOT NULL, updated INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS conversation_adoptions (
-        target TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL, task_ids TEXT NOT NULL, history_ids TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS adoption_choices (
-        target TEXT NOT NULL, workspace TEXT NOT NULL, title_hash TEXT NOT NULL, source TEXT NOT NULL,
-        PRIMARY KEY(target,workspace,title_hash)
-      );
-      CREATE TABLE IF NOT EXISTS notices (
-        id TEXT PRIMARY KEY, task_id TEXT NOT NULL, origin TEXT NOT NULL, status TEXT NOT NULL,
-        delivered INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
-        retry_at INTEGER NOT NULL DEFAULT 0
-      );
-      CREATE INDEX IF NOT EXISTS notices_by_task ON notices(task_id);
-      CREATE INDEX IF NOT EXISTS pending_notices ON notices(delivered) WHERE delivered=0;
-      CREATE INDEX IF NOT EXISTS reminder_notices ON notices(retry_at) WHERE delivered=1 AND retry_at>0;
-      CREATE TABLE IF NOT EXISTS discussion_messages (
-        task_id TEXT NOT NULL, message_key TEXT NOT NULL, speaker TEXT NOT NULL, body TEXT NOT NULL, at TEXT NOT NULL,
-        actor TEXT NOT NULL DEFAULT 'main',
-        PRIMARY KEY(task_id,message_key)
-      );
-    `);
-    if (!this.db.prepare('PRAGMA table_info(discussion_messages)').all().some(column => column.name === 'actor'))
-      this.db.exec("ALTER TABLE discussion_messages ADD COLUMN actor TEXT NOT NULL DEFAULT 'main'");
-    this.db.exec(`DELETE FROM notices WHERE delivered<>0 AND NOT EXISTS (
-      SELECT 1 FROM tasks WHERE tasks.id=notices.task_id
-        AND json_extract(tasks.body, '$.noticeId')=notices.id AND json_extract(tasks.body, '$.status')=notices.status
-    )`);
-    const adoptionColumns = this.db.prepare('PRAGMA table_info(conversation_adoptions)').all().map(column => column.name);
-    if (!adoptionColumns.includes('history_owners'))
-      this.db.exec("ALTER TABLE conversation_adoptions ADD COLUMN history_owners TEXT NOT NULL DEFAULT '{}'");
-    if (!adoptionColumns.includes('workspace'))
-      this.db.exec("ALTER TABLE conversation_adoptions ADD COLUMN workspace TEXT NOT NULL DEFAULT ''");
+    initializeSchema(this.db);
     this.pruneAdoptionBindings();
     this.tasks = new Map(this.db.prepare(
       'SELECT tasks.body, task_diffs.diff FROM tasks LEFT JOIN task_diffs USING(id) ORDER BY tasks.rowid'

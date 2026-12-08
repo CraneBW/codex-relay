@@ -107,22 +107,34 @@ jobs:
           artifact-ids: ${{ needs.package.outputs.artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/release
-      - name: Verify candidate and published v0.2.0 archives
+      - name: Verify candidate and previous release archives
+        id: archives
         env:
           ARCHIVE: ${{ needs.package.outputs.archive }}
           SHA256: ${{ needs.package.outputs.sha256 }}
         shell: bash
         run: |
+          baseline=$(node -e '
+            const { tag, sha256 } = require("./.github/previous-release.json");
+            if (typeof tag !== "string" || !/^v\d+\.\d+\.\d+$/.test(tag) ||
+                typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256)) {
+              throw Error("Invalid previous release tag or SHA-256");
+            }
+            console.log(tag, sha256);
+          ')
+          read -r tag previous_sha256 <<< "$baseline"
+          file="codex-relay-$tag.tar.gz"
+          url="https://github.com/CraneBW/codex-relay/releases/download/$tag/$file"
           cd "$RUNNER_TEMP/release"
           shasum -a 256 -c "$ARCHIVE.sha256"
           printf '%s  %s\n' "$SHA256" "$ARCHIVE" | shasum -a 256 -c -
           mkdir -p "$RUNNER_TEMP/previous"
           cd "$RUNNER_TEMP/previous"
-          file=codex-relay-v0.2.0.tar.gz
-          curl -fsSL --retry 3 --max-time 90 -o "$file" "https://github.com/CraneBW/codex-relay/releases/download/v0.2.0/$file"
-          printf '%s  %s\n' 47086458b0e3517bb946c17c8906547f816e6653a8175e537261f63bf2fd3385 "$file" | shasum -a 256 -c -
+          curl -fsSL --retry 3 --max-time 90 -o "$file" "$url"
+          printf '%s  %s\n' "$previous_sha256" "$file" | shasum -a 256 -c -
+          echo "previous_archive=$PWD/$file" >> "$GITHUB_OUTPUT"
       - name: Run tests, packaged install, upgrade, rollback and host handoff regressions
         env:
           CODEX_RELAY_CANDIDATE_ARCHIVE: ${{ runner.temp }}/release/${{ needs.package.outputs.archive }}
-          CODEX_RELAY_PREVIOUS_ARCHIVE: ${{ runner.temp }}/previous/codex-relay-v0.2.0.tar.gz
+          CODEX_RELAY_PREVIOUS_ARCHIVE: ${{ steps.archives.outputs.previous_archive }}
         run: npm test

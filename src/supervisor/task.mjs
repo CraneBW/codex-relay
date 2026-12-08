@@ -1,0 +1,36 @@
+import { sessionPermission } from '../models.mjs';
+import { clip } from '../store.mjs';
+import { realWorkspacePath } from '../paths.mjs';
+import { checkContext } from '../context.mjs';
+import { isDesktopReplyRoute } from '../reply-route.mjs';
+
+export const stoppedResult = (summary, evidence = '', next = '') => ({ outcome: 'blocked', summary: clip(summary), evidence: clip(evidence), next: clip(next) });
+
+export const taskDraft = task => ({ ...task, events:[...(task.events ?? [])] });
+
+export function canonicalPath(path) {
+  try { return realWorkspacePath(path); } catch { return path; }
+}
+
+export function owner(a) {
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(a.origin || ''))
+    throw Error('缺少反重力原对话 ID。请启用插件自带的 PreToolUse 钩子后重新派单。');
+  if (!checkContext(a)) throw Error(isDesktopReplyRoute(a.replyRoute) ? '派单上下文未通过 Codex 桌面校验。' : '派单上下文未通过宿主校验。请通过反重力直接调用本插件的工具。');
+  return a.origin;
+}
+
+export function checkedNotifyGroup(value) {
+  if (value == null) return null;
+  const group = typeof value === 'string' ? value.trim() : '';
+  if (!group || group.length > 140) throw Error('notifyGroup 必须是 1 至 140 个字符的组名，或使用 null 直接回传。');
+  return group;
+}
+
+export function taskPermission(a, mode, discussion, previous) {
+  if (!discussion) return sessionPermission({ ...a, mode }, previous);
+  if ((a.permission !== undefined && a.permission !== 'default') ||
+      (a.sandbox !== undefined && a.sandbox !== 'read-only') ||
+      (a.approvalPolicy !== undefined && a.approvalPolicy !== 'on-request'))
+    throw Error('讨论任务权限固定为 default（read-only + on-request）。');
+  return sessionPermission({ mode:'read' });
+}

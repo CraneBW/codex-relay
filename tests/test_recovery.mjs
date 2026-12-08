@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync,
-  rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+  rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -184,7 +184,7 @@ test('existing files, databases, symlinks, busy data/runtime locks and a listeni
   symlinkSync(occupied, f.target);
   await assert.rejects(restore(), /already exists/);
   assert.equal(readFileSync(join(occupied, 'tasks.sqlite'), 'utf8'), 'keep my file');
-  rmSync(f.target);
+  unlinkSync(f.target);
   const lock = new DatabaseSync(join(f.socket, 'worker.lock.sqlite'));
   try {
     lock.exec('BEGIN EXCLUSIVE');

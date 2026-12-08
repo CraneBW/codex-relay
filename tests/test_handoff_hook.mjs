@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('../scripts/handoff.mjs', import.meta.url));
+const standalone = new URL('./standalone-node.mjs', import.meta.url).href;
 const origin = 'ec33ebf9-0cba-4100-8142-c61503f6c587';
 const roots = ['/workspace/project'];
 const key = 'test context key';
@@ -41,9 +42,9 @@ async function fixture(t, reply) {
   t.after(() => { server.close(); rmSync(dir, { recursive: true, force: true }); });
   server.listen(join(dir, 'events.sock'));
   await once(server, 'listening');
-  return { calls, run: event => new Promise((resolve, reject) => {
-    const child = execFile(process.execPath, [script], {
-      env: { ...process.env, CODEX_RELAY_SOCKET_DIR: dir }, timeout: 3000,
+  return { calls, run: (event, replyRoute = '') => new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, ['--import', standalone, script], {
+      env: { ...process.env, CODEX_RELAY_SOCKET_DIR: dir, CODEX_RELAY_REPLY_ROUTE: replyRoute }, timeout: 3000,
     }, (error, stdout, stderr) => {
       if (error) reject(error);
       else {
@@ -58,6 +59,10 @@ async function fixture(t, reply) {
 test('Stop continues only on a worker-approved first healthy idle turn', async t => {
   const reason = '请核对本对话的待验收事件。';
   const { calls, run } = await fixture(t, { reason });
+  const replyRoute = 's-12345678';
+  assert.deepEqual(await run(idle, replyRoute), { decision: 'continue', reason });
+  assert.deepEqual(calls.shift(), { id: 1, method: 'v7/handoffStop', args: { origin, roots, replyRoute, kind: 'idle',
+    hostProof: createHmac('sha256', key).update(JSON.stringify([origin, roots, 'reply-route', replyRoute])).digest('hex') } });
   assert.deepEqual(await run(idle), { decision: 'continue', reason });
   assert.deepEqual(calls[0], { id: 1, method: 'handoffStop', args: { origin, roots, kind: 'idle',
     hostProof: createHmac('sha256', key).update(JSON.stringify([origin, roots])).digest('hex') } });

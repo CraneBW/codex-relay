@@ -14,6 +14,7 @@ process.on('exit', () => rmSync(root, {recursive:true, force:true}));
 const { sign } = await import('../src/context.mjs');
 const { Store } = await import('../src/store.mjs');
 const { Supervisor } = await import('../src/supervisor.mjs');
+const { runWorktreeJob } = await import('../src/worktree-job.mjs');
 const { createWorktree, legacyWorktreePlan, mergeWorktree, planWorktree, worktreeCwd } = await import('../src/worktrees.mjs');
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], {encoding:'utf8'}).trim();
 
@@ -48,7 +49,7 @@ function fixture(t) {
   return {repo, state, store, sup, context, plan, deliver, review, accept};
 }
 
-test('creation checkpoints replay an uncreated plan, partial branch, empty directory and completed add', t => {
+test('creation job replays an uncreated plan, partial branch, empty directory and completed add', async t => {
   const f = fixture(t);
   for (const phase of ['planned', 'branch', 'empty', 'checkout']) {
     const task = f.plan();
@@ -59,7 +60,9 @@ test('creation checkpoints replay an uncreated plan, partial branch, empty direc
       createWorktree(task); task.worktreePhase = 'planned';
       writeFileSync(join(task.worktreePath, 'existing'), 'keep');
     }
-    createWorktree(task);
+    const { result } = await runWorktreeJob('create', task);
+    assert.equal(task.worktreePhase, 'planned');
+    task.worktreePhase = result;
     assert.equal(worktreeCwd(task), task.worktreePath);
     assert.equal(task.worktreePhase, 'created');
     if (phase === 'checkout') assert.equal(readFileSync(join(task.worktreePath, 'existing'), 'utf8'), 'keep');
@@ -68,6 +71,15 @@ test('creation checkpoints replay an uncreated plan, partial branch, empty direc
   assert(legacyWorktreePlan(legacy)); legacy.threadId = randomUUID(); assert(!legacyWorktreePlan(legacy));
   const used = f.plan(); createWorktree(used); rmSync(used.worktreePath, {recursive:true});
   assert(!legacyWorktreePlan(used)); assert.throws(() => worktreeCwd(used), /已丢失/);
+
+  const diverged = f.plan();
+  git(f.repo, 'commit', '--allow-empty', '-qm', 'different base');
+  const head = git(f.repo, 'rev-parse', 'HEAD');
+  git(f.repo, 'branch', diverged.worktreeBranch, head);
+  await assert.rejects(runWorktreeJob('create', diverged), /偏离创建计划，已保留现场/);
+  assert.equal(diverged.worktreePhase, 'planned');
+  assert.equal(git(f.repo, 'rev-parse', diverged.worktreeBranch), head);
+  assert(!existsSync(diverged.worktreePath));
 });
 
 test('accept stays on the dispatched branch, allows newer compatible commits, and checks detached HEAD', async t => {

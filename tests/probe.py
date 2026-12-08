@@ -19,6 +19,10 @@ ORIGIN = str(uuid.uuid4())
 NOTICES = TEMP / "deliveries.jsonl"
 ENV = dict(os.environ, CODEX_RELAY_TARGET_DATA=str(TEMP / "target-leases"), CODEX_RELAY_DATA=str(TEMP / "state"), CODEX_RELAY_SOCKET_DIR=str(TEMP / "socket"),
            RELAY_FIXTURE=str(TEMP), CODEX_RELAY_AGENTAPI=str(Path(__file__).parent.resolve() / "notify.py"))
+# These local fixtures opt into routing only in the cases that supply a test route.
+for key in ("CODEX_RELAY_REPLY_ROUTE", "ANTIGRAVITY_LS_ADDRESS"):
+    ENV.pop(key, None)
+ENV["NODE_OPTIONS"] = (ENV.get("NODE_OPTIONS", "") + " --import=" + (ROOT / "tests/standalone-node.mjs").as_uri()).strip()
 (TEMP / "info").write_text(str(ORIGIN))
 
 

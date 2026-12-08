@@ -1,0 +1,103 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { active, terminal } from '../store.mjs';
+import { delay } from './timeouts.mjs';
+import { worktreeBlocked } from './worktree.mjs';
+
+export function birth(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return null;
+  try {
+    if (process.platform === 'darwin') {
+      const entry = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'pgid=', '-o', 'lstart='], {
+        encoding: 'utf8', env: { LC_ALL: 'C', TZ: 'UTC0' }, timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const match = /^(\d+)\s+(.+)$/.exec(entry.trim());
+      return match && Number(match[1]) === pid ? 'darwin:' + match[2] : null;
+    }
+    return readFileSync('/proc/' + pid + '/stat', 'utf8').split(') ').at(-1).split(' ')[19];
+  }
+  catch { return null; }
+}
+
+export function hasRunMarker(turn, marker) {
+  const text = turn.items?.find(item => item.type === 'userMessage')?.content?.find(part => part.type === 'text')?.text;
+  return text === marker || text?.startsWith(marker + '\n');
+}
+
+export async function findOriginalTurn(rpc, task, marker) {
+  let cursor;
+  const seen = new Set();
+  do {
+    const page = await rpc.request('thread/turns/list', { threadId:task.threadId, limit:20,
+      itemsView:'full', sortDirection:'desc', ...(cursor ? { cursor } : {}) });
+    const turn = page.data.find(turn => turn.id === task.turnId || hasRunMarker(turn, marker));
+    if (turn) return turn;
+    cursor = page.nextCursor;
+    if (cursor && seen.has(cursor)) throw Error('Codex 重复返回历史分页游标。');
+    seen.add(cursor);
+  } while (cursor && !task.intent);
+}
+
+// Older local workers only recorded turnPending after receiving a completion (false).
+export function needsReconciliation(task) {
+  if (task.turnPending || task.resumePlan || task.targetStopPending && task.threadId) return true;
+  return !task.turnIntent && !!task.threadId &&
+    ['Codex 执行中断。', 'Codex 需要反重力处理。', '执行意外停止。'].includes(task.result?.summary);
+}
+
+export const recovery = {
+  async recover() {
+    for (const t of this.store.tasks.values()) {
+      if (t.recoveryWorktree) {
+        this.retireRestoredAcceptance(t);
+        if (t.status === 'review' || terminal.has(t.status)) continue;
+      }
+      if (!t.recoveryWorktree && t.targetReleasePending) void this.releaseTarget(t);
+      if (!active.has(t.status)) {
+        if (!t.recoveryWorktree && t.worktreeAcceptance?.releasePending) {
+          try { await this.releaseAcceptanceTarget(t); }
+          catch (error) { console.error('恢复工作树目标锁：', error.message); continue; }
+        }
+        if (t.worktreeAcceptance?.status === 'running' && t.status === 'review') {
+          const retry = this.newAcceptanceAttempt(this.store.tasks.get(t.id), t.worktreeAcceptance.note);
+          void this.queueAcceptance(retry).catch(error => console.error('恢复工作树验收：', error.message));
+        } else if (t.mergeStatus === 'merged' && t.status === 'done') {
+          await this.cleanupAcceptedWorktree(this.store.tasks.get(t.id));
+        } else if (t.status === 'cancelled') this.cleanupFinishedWorktree(t);
+        else if (t.worktreePath && ['review', 'host', 'waiting_user'].includes(t.status) && !existsSync(t.worktreePath)) {
+          t.savedOutcome = worktreeBlocked(Error('任务 Worktree 已丢失。 ' + t.worktreePath));
+          this.settle(t, true);
+        }
+        continue;
+      }
+      // A PID may have been reused while the worker was down.
+      if (t.pid && t.birth && birth(t.pid) === t.birth) {
+        try { process.kill(-t.pid, 'SIGTERM'); } catch {}
+        await delay(200);
+        if (birth(t.pid) === t.birth) { try { process.kill(-t.pid, 'SIGKILL'); } catch {} }
+      }
+      if (t.targetActive) await this.confirmStop(t);
+      else if (t.host && t.mode === 'write' && (t.turnPending || t.turnId) && !t.targetEpoch) this.legacyStopPending(t);
+      await this.captureDelivery(t);
+      this.settle(t, true);
+    }
+    this.schedule();
+  },
+
+  async stop() {
+    this.closing = true; clearTimeout(this.targetWake);
+    await Promise.allSettled(this.acceptances.values());
+    for (const retry of this.startRetries.values()) clearTimeout(retry.timer);
+    this.startRetries.clear();
+    const stops = await Promise.allSettled([...this.runs].map(async ([id, run]) => {
+      const t = this.store.tasks.get(id);
+      if (!t.intent && !run.fallbackStop && !t.savedOutcome) this.markStop(t, 'shutdown', '');
+      void this.interrupt(t, run);
+      const error = await run.closed;
+      if (error) throw error;
+    }));
+    await Promise.all(this.targetReleases.values());
+    const failed = stops.find(item => item.status === 'rejected');
+    if (failed) throw failed.reason;
+  },
+};

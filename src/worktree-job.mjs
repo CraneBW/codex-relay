@@ -1,5 +1,5 @@
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
-import { captureWorktreeDiff, mergeWorktree, removeWorktree, worktreeDestination } from './worktrees.mjs';
+import { captureWorktreeDiff, createWorktree, mergeWorktree, removeWorktree, worktreeDestination } from './worktrees.mjs';
 
 const inputKeys = ['id', 'title', 'cwd', 'worktree', 'repoRoot', 'worktreePath', 'worktreeBranch', 'baseCommit',
   'recoveryWorktree', 'noticeId', 'turnId', 'worktreeTarget', 'deliveryTree', 'worktreeAcceptance', 'mergeStatus', 'worktreeCleanedAt'];
@@ -10,7 +10,10 @@ if (!isMainThread && workerData?.relayGitJob) {
   const { job, task } = workerData;
   let result;
   try {
-    if (job === 'capture') {
+    if (job === 'create') {
+      createWorktree(task);
+      result = task.worktreePhase;
+    } else if (job === 'capture') {
       task.worktreeTarget ??= worktreeDestination(task.repoRoot);
       captureWorktreeDiff(task);
     } else if (job === 'merge') {

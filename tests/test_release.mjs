@@ -15,10 +15,12 @@ import { environment, json, put, repo, seal, success } from './release-fixture.m
 const temp = prefix => mkdtempSync(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), prefix));
 const receipt = '.codex-relay-installed.json';
 const manifest = 'dist/runtime-manifest.json';
-const publishedHash = '47086458b0e3517bb946c17c8906547f816e6653a8175e537261f63bf2fd3385';
+const previousRelease = json(join(repo, '.github/previous-release.json'));
+const previousArchive = process.env.CODEX_RELAY_PREVIOUS_ARCHIVE;
 const origin = '11111111-2222-4333-8444-555555555555';
 let work, archive;
 before(() => {
+  if (previousArchive) assert.equal(fingerprint(previousArchive), previousRelease.sha256);
   work = temp('relay-release-');
   archive = process.env.CODEX_RELAY_CANDIDATE_ARCHIVE;
   if (!archive) {
@@ -62,8 +64,10 @@ function checkReceipt(root, source) {
 function checkHooks(root, env) {
   const { PreToolUse, Stop } = json(join(root, 'hooks.json'))['codex-relay-context'];
   const roots = [env.HOME];
+  const replyRoute = env.CODEX_RELAY_REPLY_ROUTE;
   const key = readFileSync(join(env.CODEX_RELAY_SOCKET_DIR, 'context.key'));
-  const hostProof = createHmac('sha256', key).update(JSON.stringify([origin, roots])).digest('hex');
+  const hostProof = createHmac('sha256', key).update(JSON.stringify([origin, roots, 'reply-route', replyRoute])).digest('hex');
+  const signedContext = { origin, roots, replyRoute, hostProof };
   const invoke = (command, event) => JSON.parse(success(spawnSync('/bin/sh', ['-c', command], {
     cwd: root, env, encoding: 'utf8', input: JSON.stringify({ conversationId: origin, workspacePaths: roots, ...event }),
     timeout: 4000,
@@ -74,14 +78,14 @@ function checkHooks(root, env) {
     return invoke(entry.hooks[0].command, { toolCall: { name, args } });
   };
   const direct = invokePreTool('mcp_codex_relay_relay_inspect', {});
-  assert.deepEqual(direct, { decision: 'allow', overwrite: { origin, roots, hostProof } });
+  assert.deepEqual(direct, { decision: 'allow', overwrite: signedContext });
   const args = { requestKey: 'release-dispatch', title: 'Packaged dispatch', goal: 'HOLD release test',
     mode: 'read', cwd: env.HOME, origin: 'overwritten' };
   const lazy = invokePreTool('call_mcp_tool', {
     ServerName: 'codex-relay_relay', ToolName: 'relay_dispatch', Arguments: JSON.stringify(args),
   });
   assert.equal(lazy.decision, 'allow');
-  assert.deepEqual(JSON.parse(lazy.overwrite.Arguments), { ...args, origin, roots, hostProof });
+  assert.deepEqual(JSON.parse(lazy.overwrite.Arguments), { ...args, ...signedContext });
   assert.deepEqual(invoke(Stop[0].command, { hookEventName: 'Stop', terminationReason: 'NO_TOOL_CALL',
     fullyIdle: true, executionNum: 0 }), { decision: 'stop' });
   return {
@@ -202,6 +206,7 @@ test('extracted release starts its installed MCP server, sidecar, direct, lazy a
   const check = seedHistory(f);
   await checkMcp(f.installed, f.env);
   f.env.RELAY_FIXTURE = f.dir;
+  f.env.CODEX_RELAY_REPLY_ROUTE = 's-12345678';
   f.env.CODEX_RELAY_CODEX = join(f.dir, 'fake_codex.py');
   cpSync(join(repo, 'tests/fake_codex.py'), f.env.CODEX_RELAY_CODEX);
   await withWorker(f.installed, f.env, async () => {
@@ -268,16 +273,15 @@ test('every recorded file and each release manifest is required before deploymen
   }
 });
 
-test('published v0.2.0 installs with its original receipt, upgrades, and rolls back to its original bytes',
-  { skip: process.env.CODEX_RELAY_PREVIOUS_ARCHIVE ? false : 'set CODEX_RELAY_PREVIOUS_ARCHIVE to the published asset' },
+test('the previous release installs with its original receipt, upgrades, and rolls back to its original bytes',
+  { skip: previousArchive ? false : 'set CODEX_RELAY_PREVIOUS_ARCHIVE to the published asset' },
   async t => {
     const f = fixture(t);
-    const previousArchive = process.env.CODEX_RELAY_PREVIOUS_ARCHIVE;
-    assert.equal(fingerprint(previousArchive), publishedHash);
     const previous = extract(previousArchive, join(f.dir, 'published'));
-    assert.equal(json(join(previous, 'package.json')).version, '0.2.0');
+    assert.equal('v' + json(join(previous, 'package.json')).version, previousRelease.tag);
     success(f.install(previous));
     const oldFiles = json(join(f.installed, receipt));
+    const oldIsDirectory = lstatSync(f.installed).isDirectory();
     const check = seedHistory(f);
     await withWorker(f.installed, f.env, () => {
       assert.ok(f.install().status > 0, 'running original worker must block the version switch');
@@ -290,31 +294,37 @@ test('published v0.2.0 installs with its original receipt, upgrades, and rolls b
     success(f.install(f.source, ['--rollback']));
     assert.deepEqual(json(join(f.installed, receipt)), oldFiles);
     for (const [name, hash] of Object.entries(oldFiles)) assert.equal(fingerprint(join(f.installed, name)), hash, name);
-    assert.equal(existsSync(join(f.installed, manifest)), false);
-    assert.ok(lstatSync(f.installed).isDirectory(), 'published v0.2.0 installer expects a directory');
+    assert.equal(existsSync(join(f.installed, manifest)), Object.hasOwn(oldFiles, manifest));
+    assert.equal(lstatSync(f.installed).isDirectory(), oldIsDirectory);
     success(f.install(previous));
     await checkMcp(f.installed, f.env);
     check();
   });
 
-test('a running published v0.2 MCP blocks only its own installation until it closes',
-  { skip: !process.env.CODEX_RELAY_PREVIOUS_ARCHIVE }, async t => {
+test('running MCP sessions from the previous release keep their own board during upgrade',
+  { skip: !previousArchive }, async t => {
     const target = fixture(t), other = fixture(t);
-    const old = extract(process.env.CODEX_RELAY_PREVIOUS_ARCHIVE, join(target.dir, 'published'));
+    const old = extract(previousArchive, join(target.dir, 'published'));
+    const legacy = !existsSync(join(old, manifest));
     success(target.install(old));
     success(other.install(old));
     const before = json(join(target.installed, receipt));
     const oldBoard = readFileSync(join(old, 'dist/board.html'), 'utf8');
     await withMcp(other.installed, other.env, async otherMcp => {
       await withMcp(target.installed, target.env, async targetMcp => {
-        const blocked = target.install();
-        assert.equal(blocked.status, 1);
-        assert.match(blocked.stderr, /此安装的旧版 MCP 仍在运行（PID \d+）/);
-        assert.deepEqual(json(join(target.installed, receipt)), before);
+        const upgrade = target.install();
+        if (legacy) {
+          assert.equal(upgrade.status, 1);
+          assert.match(upgrade.stderr, /此安装的旧版 MCP 仍在运行（PID \d+）/);
+          assert.deepEqual(json(join(target.installed, receipt)), before);
+        } else {
+          success(upgrade);
+          checkReceipt(target.installed, target.source);
+        }
         const board = await targetMcp('resources/read', { uri: 'ui://codex-relay/board.html' });
         assert.equal(board.contents[0].text, oldBoard);
       });
-      success(target.install());
+      if (legacy) success(target.install());
       checkReceipt(target.installed, target.source);
       const board = await otherMcp('resources/read', { uri: 'ui://codex-relay/board.html' });
       assert.equal(board.contents[0].text, oldBoard);
@@ -322,9 +332,13 @@ test('a running published v0.2 MCP blocks only its own installation until it clo
   });
 
 test('rollback rejects a legacy archive whose receipt omitted its declared Stop hook',
-  { skip: !process.env.CODEX_RELAY_PREVIOUS_ARCHIVE }, t => {
+  { skip: !previousArchive }, t => {
     const f = fixture(t);
-    const old = extract(process.env.CODEX_RELAY_PREVIOUS_ARCHIVE, join(f.dir, 'old'));
+    const old = extract(previousArchive, join(f.dir, 'old'));
+    if (json(join(old, 'hooks.json'))['codex-relay-context'].Stop?.length) {
+      t.skip('the previous release already declares the Stop hook');
+      return;
+    }
     cpSync(join(f.source, 'hooks.json'), join(old, 'hooks.json'));
     success(f.install(old));
     assert.equal(existsSync(join(f.installed, 'scripts/handoff.mjs')), false);

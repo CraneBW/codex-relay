@@ -50,7 +50,7 @@ test('Linux hooks, SSH clients and workers share the default and discover a list
     mkdirSync(tmp, { recursive:true });
     return { ...process.env, CODEX_RELAY_SOCKET_DIR:'', TMPDIR:tmp, XDG_RUNTIME_DIR:join(tmp, 'xdg'),
       CODEX_RELAY_DATA:join(dir, 'state'), FIXTURE_ROOT:dir, FIXTURE_UID:String(uid), FIXTURE_PROC:proc, FIXTURE_OLD:legacy,
-      NODE_OPTIONS:'--require=' + preload };
+      NODE_OPTIONS:[process.env.NODE_OPTIONS, '--require=' + preload].filter(Boolean).join(' ') };
   };
   const ssh = environment('ssh'), gui = environment('gui'), hook = environment('hook');
   const readDir = env => execFileSync(process.execPath, ['--input-type=module', '-e',

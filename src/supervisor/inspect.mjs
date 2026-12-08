@@ -1,0 +1,79 @@
+import { actionableNotice, noticeRecipient, noticeReplyRoute, terminal } from '../store.mjs';
+import { readReviewPrompt } from '../review.mjs';
+import { handoffDeadline } from '../notices.mjs';
+import { isDshReplyRoute } from '../reply-route.mjs';
+import { owner } from './task.mjs';
+
+export const inspection = {
+  inspect(a) {
+    const caller = owner(a);
+    if (a.waitForUser !== undefined && (!a.review || !a.expectedNotice || !a.id || typeof a.waitForUser !== 'boolean'))
+      throw Error('设置人工验收等待时须提供任务 ID、review: true 和当前 expectedNotice。');
+    const visible = t => t && (t.origin === caller || t.delegateOrigin === caller);
+    if (a.id) {
+      const t = this.store.tasks.get(a.id);
+      if (!visible(t)) throw Error(isDshReplyRoute(a.replyRoute)
+        ? '当前 DSH 对话没有这项派单。要接手旧对话的任务，请明确要求查看之前派出的任务。'
+        : '当前反重力对话没有这项派单。');
+      if (a.expectedNotice && a.expectedNotice !== t.noticeId) throw Error('这条通知已过期，请检查任务的最新状态。');
+      if (a.review) {
+        const discussion = t.kind === 'discussion';
+        if (caller !== t.origin || t.status !== 'review' || t.delegateOrigin || t.awaitingDelegate)
+          throw Error(discussion ? '讨论完成并交回控制权后，由发起派单的主对话开始审核。' : '任务交付后，由当前负责的对话开始验收。');
+        if (!discussion && (!t.noticeId || a.expectedNotice !== t.noticeId))
+          throw Error('开始验收时请提供这笔任务的当前事件 ID。');
+        const reviewPrompt = discussion ? readReviewPrompt() : null;
+        const fields = discussion ? { reviewedRunKey:t.runKey } : { reviewedNoticeId:t.noticeId };
+        const reviewed = this.beginHandoff(t, caller, a, fields);
+        const result = this.store.view(reviewed, true, a);
+        return discussion ? { ...result, reviewPrompt } : result;
+      }
+      if (a.acknowledge) {
+        if (!actionableNotice(t) || !a.expectedNotice) throw Error('开始处理时请提供这笔任务的当前事件 ID。');
+        if (noticeRecipient(t) !== caller) throw Error('这条通知应由当前负责的对话处理。');
+        if (t.status === 'review' && !t.delegateOrigin) throw Error('主对话请使用 review: true 开始审核或验收。');
+        return this.store.view(this.beginHandoff(t, caller, a), true, a);
+      }
+      return this.store.view(t, true, a);
+    }
+    if (a.review || a.acknowledge) throw Error('开始处理需要指定单个任务 ID。');
+    const all = [...this.store.tasks.values()].filter(visible)
+      .sort((a,b) => Number(terminal.has(a.status)) - Number(terminal.has(b.status)) || b.updated.localeCompare(a.updated));
+    const offset = a.offset || 0;
+    return { total:all.length, offset, tasks:all.slice(offset,offset+40).map(t => this.store.view(t)) };
+  },
+
+  beginHandoff(task, caller, { waitForUser, replyRoute, expectedNotice }, fields = {}) {
+    const recordedRoute = noticeReplyRoute(task);
+    // Only the authenticated recipient handling the current event can repair a queued route.
+    const routeChanged = replyRoute && replyRoute !== recordedRoute && (!recordedRoute ||
+      expectedNotice && expectedNotice === task.noticeId && task.delivery === 'retry' && recordedRoute[0] === replyRoute[0]);
+    if (routeChanged)
+      fields = { ...fields, [task.delegateOrigin ? 'delegateReplyRoute' : 'replyRoute']:replyRoute };
+    const next = { ...task, ...fields };
+    let state = null;
+    if (actionableNotice(task)) {
+      const waiting = waitForUser ?? task.handoffState === 'waiting_user';
+      if (waiting && task.handoffState === 'waiting_user' && task.handoffSession === caller &&
+          task.handoffNoticeId === task.noticeId && Object.entries(fields).every(([key, value]) => task[key] === value)) return task;
+      const progress = Date.now();
+      const deadline = handoffDeadline(progress);
+      const handoffState = waiting ? 'waiting_user' : 'started';
+      Object.assign(next, { handoffState, handoffSession:caller, handoffNoticeId:task.noticeId,
+        handoffStartedAt:task.handoffStartedAt || new Date(progress).toISOString(),
+        handoffProgressAt:new Date(progress).toISOString(), handoffDeadlineAt:waiting ? null : new Date(deadline).toISOString(),
+        handoffReminderAt:null, handoffQuotaUntil:null, handoffError:'' });
+      if (task.handoffState !== handoffState) {
+        next.handoffReminders = 0;
+        next.events = [...task.events];
+        const event = !task.handoffStartedAt ? 'handoff_started' : waiting ? 'handoff_wait' : 'handoff_resumed';
+        this.store.log(next, event, waiting ? '按用户要求等待人工验收。' : '负责的对话已开始处理本轮结果。');
+      }
+      // An early manual review still allows the pending first delivery to finish.
+      if (waiting || task.handoffState === 'waiting_user' || task.delivery === 'sent' || task.delivery === 'failed')
+        state = { retryAt:!waiting && ['sent', 'failed'].includes(task.delivery) ? deadline : 0 };
+      else if (routeChanged) state = { retryAt:0 };
+    }
+    return this.store.persist(next, false, null, state);
+  },
+};

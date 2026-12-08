@@ -2,11 +2,12 @@ import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync,
-  rmSync, symlinkSync, writeFileSync } from 'node:fs';
+  rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { fingerprint } from './dist-status.mjs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
+import { unlinkIfPresent } from '../src/file-cleanup.mjs';
 
 export const receiptName = '.codex-relay-installed.json';
 export const metadataName = '.codex-relay-release.json';
@@ -19,7 +20,7 @@ export function atomicWrite(path, value, mode = 0o600) {
   try {
     writeFileSync(tmp, value, { mode, flag:'wx' });
     renameSync(tmp, path);
-  } finally { rmSync(tmp, { force:true }); }
+  } finally { unlinkIfPresent(tmp); }
 }
 
 function fileIdentity(path) {
@@ -199,7 +200,7 @@ export class InstallTransaction {
 
   pointTo(generation, name) {
     const link = join(this.work, name);
-    rmSync(link, { force:true });
+    unlinkIfPresent(link);
     symlinkSync(relative(dirname(this.destination), generation), link);
     renameSync(link, this.destination);
   }
@@ -219,10 +220,11 @@ export class InstallTransaction {
         const backup = this.backup(id), old = join(backup, 'plugin');
         const generation = join(this.generations, id);
         const releaseActivePath = () => {
-          if (stat(this.destination)?.isDirectory()) {
+          const active = stat(this.destination);
+          if (active?.isDirectory()) {
             mkdirSync(this.generations, { recursive:true, mode:0o700 });
             renameSync(this.destination, generation);
-          } else if (stat(this.destination)) rmSync(this.destination);
+          } else if (active) unlinkSync(this.destination);
         };
         if (previousGeneration) {
           if (legacyTarget && stat(join(this.work, 'replaced-pointer'))) {
@@ -238,7 +240,7 @@ export class InstallTransaction {
         }
         const configInode = readText(join(this.work, 'config-inode'));
         if (settings && configInode && fileIdentity(this.configFile) === configInode && readText(this.configFile) === settings.next) {
-          if (settings.original === null) rmSync(this.configFile);
+          if (settings.original === null) unlinkSync(this.configFile);
           else atomicWrite(this.configFile, settings.original, settings.mode);
         }
         // A process may have resolved this physical generation just before a crash.
@@ -309,7 +311,7 @@ export function applySettings(path, settings, recordInode) {
     check();
     recordInode?.(fileIdentity(tmp));
     renameSync(tmp, path);
-  } finally { rmSync(tmp, { force:true }); }
+  } finally { unlinkIfPresent(tmp); }
 }
 
 // Record user files and directories while copying them. Re-read the old tree after

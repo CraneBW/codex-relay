@@ -1,7 +1,8 @@
 import { spawnSync } from 'node:child_process';
-import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, statSync } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import { maxDiffSize, storeDiff } from './diffs.mjs';
+import { unlinkIfPresent } from './file-cleanup.mjs';
 import { inside, realWorkspacePath } from './paths.mjs';
 
 function git(cwd, args, { index, output, exits = [0] } = {}) {
@@ -115,8 +116,8 @@ function snapshot(task) {
     git(cwd, ['add', '-A', '--', '.'], { index });
     return gitText(cwd, ['write-tree'], { index });
   } finally {
-    rmSync(index, { force: true });
-    rmSync(index + '.lock', { force: true });
+    unlinkIfPresent(index);
+    unlinkIfPresent(index + '.lock');
   }
 }
 
@@ -155,7 +156,7 @@ function readPatch(cwd, base, tree) {
     return { text:buffer.toString('utf8', 0, size), truncated:size === buffer.length };
   } finally {
     closeSync(fd);
-    rmSync(path, { force: true });
+    unlinkIfPresent(path);
   }
 }
 const receiptRef = task => 'refs/codex-relay/tasks/' + task.id + '/accept/' + task.worktreeAcceptance.id;

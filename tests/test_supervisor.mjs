@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
@@ -70,9 +71,10 @@ function fixture(t, { maxConcurrent = 4 } = {}) {
 }
 
 const workerScript = fileURLToPath(new URL('../sidecars/events/worker.mjs', import.meta.url));
-function startWorker(t, dir, socketDir) {
-  const child = spawn(process.execPath, [workerScript], { stdio:['ignore', 'ignore', 'pipe'],
-    env:{ ...process.env, CODEX_RELAY_DATA:dir, CODEX_RELAY_SOCKET_DIR:socketDir } });
+const standalone = new URL('./standalone-node.mjs', import.meta.url).href;
+function startWorker(t, dir, socketDir, replyRoute = '', env = {}) {
+  const child = spawn(process.execPath, ['--import', standalone, workerScript], { stdio:['ignore', 'ignore', 'pipe'],
+    env:{ ...process.env, CODEX_RELAY_DATA:dir, CODEX_RELAY_SOCKET_DIR:socketDir, CODEX_RELAY_REPLY_ROUTE:replyRoute, ...env } });
   const exited = once(child, 'exit');
   let errors = '';
   child.stderr.setEncoding('utf8').on('data', part => { errors += part; });
@@ -80,13 +82,13 @@ function startWorker(t, dir, socketDir) {
   return { child, exited, errors:() => errors };
 }
 
-async function waitSocket(path, worker) {
+async function waitForWorkerPath(path, worker) {
   for (let i = 0; i < 300; i++) {
     assert.equal(worker.child.exitCode, null, worker.errors());
     if (existsSync(path)) return;
     await delay(10);
   }
-  assert.fail('worker socket did not start: ' + worker.errors());
+  assert.fail('worker did not create ' + path + ': ' + worker.errors());
 }
 
 const send = (socket, ...packets) => socket.write(packets.map(packet => JSON.stringify(packet) + '\n').join(''));
@@ -107,7 +109,7 @@ test('board MCP scopes lists, counts and details to the execution host and its d
   await archived('arch', '/tmp-sibling');
   const dir = join(f.store.worktreesDir, '..'), socketDir = join(dir, 'ipc');
   const worker = startWorker(t, dir, socketDir);
-  await waitSocket(join(socketDir, 'events.sock'), worker);
+  await waitForWorkerPath(join(socketDir, 'events.sock'), worker);
   const client = new Client({ name:'board-test', version:'1' });
   t.after(() => client.close());
   await client.connect(new StdioClientTransport({ command:process.execPath,
@@ -150,7 +152,7 @@ test('worker supports shared multiplexing, cancellation, legacy EOF and reconnec
   const dir = join(store.worktreesDir, '..'), socketDir = join(dir, 'ipc');
   const path = join(socketDir, 'events.sock');
   let worker = startWorker(t, dir, socketDir);
-  await waitSocket(path, worker);
+  await waitForWorkerPath(path, worker);
   const raw = net.createConnection(path);
   const lines = createInterface({ input:raw })[Symbol.asyncIterator]();
   t.after(() => raw.destroy());
@@ -188,8 +190,72 @@ test('worker supports shared multiplexing, cancellation, legacy EOF and reconnec
   await worker.exited;
   await rawClosed;
   const reopened = startWorker(t, dir, socketDir);
-  await waitSocket(path, reopened);
+  await waitForWorkerPath(path, reopened);
   assert.notEqual((await client.request('board', {})).revision, revision);
+});
+
+test('worker serves inspect while Git creates a worktree and waits before takeover', { timeout:10000 }, async t => {
+  const { store, workspace } = fixture(t);
+  const dir = join(store.worktreesDir, '..'), socketDir = join(dir, 'ipc');
+  const bin = join(dir, 'bin'), entered = join(dir, 'entered'), release = join(dir, 'release');
+  const codexStarted = join(dir, 'codex-started'), fakeCodex = join(bin, 'codex');
+  const git = (...args) => execFileSync('git', ['-C', workspace, ...args], { encoding:'utf8' }).trim();
+  git('init', '-qb', 'main');
+  writeFileSync(join(workspace, 'base'), 'checked out\n');
+  git('add', 'base');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'init');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'git'), `#!/bin/sh
+case " $* " in *" worktree add "*)
+  touch "$RELAY_TEST_ENTERED"
+  i=0
+  while [ ! -f "$RELAY_TEST_RELEASE" ]; do
+    [ "$i" -lt 120 ] || exit 1
+    sleep 0.05
+    i=$((i+1))
+  done
+;; esac
+exec "$RELAY_TEST_GIT" "$@"
+`, { mode:0o700 });
+  writeFileSync(fakeCodex, '#!/bin/sh\ntouch "$RELAY_TEST_CODEX_STARTED"\n', { mode:0o700 });
+  const worker = startWorker(t, dir, socketDir, '', {
+    PATH:bin + ':' + process.env.PATH, CODEX_RELAY_CODEX:fakeCodex,
+    RELAY_TEST_GIT:execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding:'utf8' }).trim(),
+    RELAY_TEST_ENTERED:entered, RELAY_TEST_RELEASE:release, RELAY_TEST_CODEX_STARTED:codexStarted,
+  });
+  const path = join(socketDir, 'events.sock');
+  await waitForWorkerPath(path, worker);
+  const client = new WorkerClient(path);
+  t.after(() => client.close());
+  const roots = [workspace], requestKey = 'slow-worktree';
+  const hostProof = createHmac('sha256', readFileSync(join(socketDir, 'context.key')))
+    .update(JSON.stringify([origin, roots])).digest('hex');
+  const context = { origin, roots, hostProof };
+  const row = () => JSON.parse(store.db.prepare('SELECT body FROM tasks WHERE request_key=?').get(requestKey).body);
+  const dispatched = client.request('dispatch', { ...context, title:'创建工作树', goal:'检查启动', requestKey, worktree:true });
+  let takeover;
+  try {
+    await waitForWorkerPath(entered, worker);
+    const planned = row(), { id } = planned;
+    assert.deepEqual([planned.status, planned.worktreePhase, planned.lease], ['starting', 'planned', true]);
+    assert.equal(planned.baseCommit, git('rev-parse', 'HEAD'));
+    assert(!existsSync(planned.worktreePath));
+    const inspect = () => client.request('inspect', { ...context, id }, AbortSignal.timeout(1500));
+    assert.equal((await inspect()).status, 'starting', 'inspect must return before Git is unblocked');
+    assert.equal((await dispatched).id, id);
+
+    takeover = client.request('control', { ...context, id, action:'takeover' });
+    assert.equal((await inspect()).status, 'stopping');
+    assert.deepEqual([row().worktreePhase, row().lease], ['planned', true]);
+  } finally {
+    writeFileSync(release, 'go');
+    await dispatched;
+    if (takeover) assert.equal((await takeover).status, 'host');
+  }
+  const created = row();
+  assert.deepEqual([created.worktreePhase, created.lease, created.threadId], ['created', true, null]);
+  assert.equal(readFileSync(join(created.worktreePath, 'base'), 'utf8'), 'checked out\n');
+  assert(!existsSync(codexStarted));
 });
 
 test('client forwards cancel and deadline frames and replays only reads after a broken socket', { timeout:6000 }, async t => {
@@ -254,7 +320,7 @@ test('a second worker using another socket directory cannot recover or terminate
   const dir = join(store.worktreesDir, '..');
   const firstDir = join(dir, 'first-socket'), secondDir = join(dir, 'second-socket');
   const worker = startWorker(t, dir, firstDir);
-  await waitSocket(join(firstDir, 'events.sock'), worker);
+  await waitForWorkerPath(join(firstDir, 'events.sock'), worker);
   // Recovery signals the process group. The fixture owns its own group and is reaped during teardown.
   const processGroup = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached:true, stdio:'ignore' });
   const finished = once(processGroup, 'exit');
@@ -273,6 +339,17 @@ test('a second worker using another socket directory cannot recover or terminate
   const [code] = await second.exited;
   assert.equal(code, 1);
   assert.match(second.errors(), /数据目录已由另一 worker 占用/);
+
+  // A routed standby keeps its notification socket open while the first worker holds the data lock.
+  const route = 's-12345678', standbyDir = join(dir, 'standby');
+  const standby = startWorker(t, dir, standbyDir, route);
+  await waitForWorkerPath(join(standbyDir, `n-${route}.sock`), standby);
+  await waitForWorkerPath(join(standbyDir, 'worker.lock.sqlite'), standby);
+  assert.equal(standby.child.kill(), true);
+  assert.deepEqual(await standby.exited, [0, null], standby.errors());
+
+  assert.equal(existsSync(join(standbyDir, 'context.key')), false);
+  assert.equal(existsSync(join(standbyDir, 'events.sock')), false);
   assert.equal(existsSync(join(secondDir, 'context.key')), false);
   assert.equal(existsSync(join(secondDir, 'events.sock')), false);
   assert.equal(row(), before);
