@@ -162,6 +162,8 @@ for raw in sys.stdin:
         turn["rpcThread"]={"args":sys.argv[1:], "developerInstructions":thread_instructions, "config":thread_config}
         turn["cwd"]={"rpc":thread_cwd,"process":str(Path.cwd())}
         records.append(turn); save_thread(thread,records)
+        if os.environ.get('RELAY_BENCH_WORK_MS'):
+            time.sleep(int(os.environ['RELAY_BENCH_WORK_MS']) / 1000)
         if 'DROP_START_ACK' in text and '继续指令：' not in text:
             finish('done', deliver=False)
             sys.exit(255)

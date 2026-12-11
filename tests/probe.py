@@ -39,7 +39,8 @@ def start_worker(root=ROOT):
 
 
 class MCP:
-    def __init__(self, entrypoint="dist/server.cjs"):
+    def __init__(self, entrypoint="dist/server.cjs", on_frame=None):
+        self.on_frame = on_frame
         self.p = subprocess.Popen(["node", entrypoint], cwd=ROOT, env=ENV, text=True,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=(TEMP / "mcp.err").open("a"), bufsize=1)
         self.index = 0
@@ -47,7 +48,9 @@ class MCP:
         self.send({"method":"notifications/initialized"})
 
     def send(self, packet):
-        self.p.stdin.write(json.dumps({"jsonrpc":"2.0", **packet})+"\n")
+        line = json.dumps({"jsonrpc":"2.0", **packet})+"\n"
+        if self.on_frame: self.on_frame("request", line)
+        self.p.stdin.write(line)
         self.p.stdin.flush()
 
     def req(self, method, params):
@@ -59,6 +62,7 @@ class MCP:
                 break
             line=self.p.stdout.readline()
             if not line: raise RuntimeError((TEMP / "mcp.err").read_text()[-900:])
+            if self.on_frame: self.on_frame("response", line)
             reply=json.loads(line)
             if reply.get("id")==self.index:
                 if "error" in reply: raise RuntimeError(reply["error"])
