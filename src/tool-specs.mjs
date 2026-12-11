@@ -25,7 +25,7 @@ export const discussionWindow = {
     .describe('从最新发言向前跳过的条数，默认 0。'),
 };
 const codingRoutes = 'simple=Luna/low，browser=Terra/medium（实际浏览器操作），standard=Sol/high（默认），hard=Sol/xhigh，exceptional=Sol/max。';
-const effortLimit = '仅 Terra 可用 ultra。';
+const effortLimit = 'Terra 可用 ultra，Luna、Sol 和 Astra 最高 max。';
 const sessionPermissions = {
   permission: z.enum(permissions).optional().describe('default 按模式选沙盒并按需审批。auto 保留沙盒并免审批。full 解除沙盒与审批限制。auto/full 需授权，read 禁用 full。默认联网。'),
   sandbox: z.enum(sandboxModes).optional().describe('单独覆盖沙盒。read 仅用 read-only。'),
