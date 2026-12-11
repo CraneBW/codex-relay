@@ -40,7 +40,7 @@ const reportSections = z.array(z.enum(['goal','diff','activity','discussion','fu
 
 export const relayTools = {
   dispatch: {
-    description: '将实现、修复或测试交给 Codex。常见任务直接传 template（' + builtinTemplateIds + '），可用 relay_templates 查询全部预设。' + codingRoutes + ' 可独立覆盖 model 和 effort，省略的参数按难度取默认值。会话权限省略时使用 default。' + permissionPresets + ' 立即返回任务 ID，完成或阻塞会唤醒原对话。收到回执后结束本轮，不调用状态工具等待。',
+    description: '派发实现、修复或测试。常见任务可用 template（' + builtinTemplateIds + '）。收到任务 ID 后结束本轮，交付或阻塞会唤醒原对话。',
     shape: {
       requestKey: z.string().trim().min(1).max(140).describe('本对话内唯一且可重试的任务标识；重试用原值。'),
       template: z.string().trim().min(1).max(160).optional().describe('预设 ID、名称或别名。提供时可省略 title 和 goal。'),
@@ -51,8 +51,8 @@ export const relayTools = {
       ...execution, mode: z.enum(['read','write']).optional().describe('read 默认只读沙盒，write 默认工作区写入沙盒并参与写锁。普通派单默认 write。'),
       worktree: z.boolean().optional().describe('用于本机 write 任务。以 Git 当前 HEAD 建立独立副本，验收时合入原仓库。'),
       difficulty: z.enum(difficulties).optional().describe(codingRoutes),
-      model: z.enum(codingModels).optional().describe('独立指定编码模型。高难度或复杂任务可显式指定 gpt-6.2-astra（Astra Max）。省略时使用难度对应的默认模型。'),
-      effort: z.enum(efforts).optional().describe('独立指定思考等级。省略时使用难度对应的默认等级。' + effortLimit), ...sessionPermissions, ...timeouts, ...graph, ...notification,
+      model: z.enum(codingModels).optional().describe('指定编码模型，省略时按 difficulty 选择。'),
+      effort: z.enum(efforts).optional().describe('指定思考等级，省略时按 difficulty 选择。' + effortLimit), ...sessionPermissions, ...timeouts, ...graph, ...notification,
     },
   },
   templates: { description: '列出可用于 relay_dispatch 的内置和自定义任务模板，包含 ID、默认派单参数和可复制的派单短句。', shape: {} },
@@ -72,7 +72,7 @@ export const relayTools = {
     },
   },
   control: {
-    description: 'steer 追加指令，takeover 等 Codex 停止后交出工作区，resume 在原主机的原会话续跑（含已验收任务），ask_user 标记等待用户，accept 在实际核对后验收并放行下游。编码任务先逐项调用 relay_inspect 的 review，再带同一 expectedNotice 和核对依据，cancel 取消。讨论任务的直系子代理可 claim、resume、handover。交接填写结论、证据与剩余分歧。主对话审核开始后用 accept 写定论，或用 resume 提交具体追问。讨论的 accept 或 cancel 由主对话负责。编码续跑可独立覆盖 model 和 effort。给出 difficulty 时，省略的参数按新难度取默认值，否则沿用上一轮对应值。权限参数仅用于 resume。给出 permission 时，省略的权限项按预设取值，否则逐项沿用上轮。' + permissionPresets + ' 讨论续跑固定 Astra/max、read-only、on-request。',
+    description: '在原会话 steer 或 resume。takeover 等执行停止后交出工作区，ask_user 等待用户，cancel 取消。accept 需先通过 relay_inspect 打开本轮审核，再带同一 expectedNotice 和实际核对依据。讨论子代理用 claim 或 handover，交接写结论、证据与分歧。主对话审核后可验收或追问。权限参数用于 resume。',
     shape: {
       id: taskId, action: z.enum(['steer','takeover','resume','ask_user','accept','cancel','claim','handover']),
       resumeIntent: z.enum(['recover','followup']).optional().describe('用于 resume。连接中断后用 recover 核对原轮次；有明确的新指令时用 followup，核对原轮次后在同一会话执行 note 一次。省略时，连接中断按原轮次恢复，正常续跑按追加指令处理。'),
