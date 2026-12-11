@@ -387,6 +387,7 @@ def main():
             except subprocess.SubprocessError:
                 print("Test directory retained at " + opts.host + ":" + target, file=sys.stderr)
 
+    successes = sum("acceptedMs" in row for row in cases_rows)
     print(json.dumps({
         "revision":subprocess.check_output(["git","rev-parse","HEAD"], cwd=probe.ROOT, text=True).strip(),
         "engine":"native" if opts.native else "fixture", "host":opts.host or "local",
@@ -394,8 +395,7 @@ def main():
         "compareInputSnapshots":opts.compare_input_snapshots,
         "parallelActivity":opts.parallel_activity,
         "disabledCliFeatures":opts.disable_cli_feature, "platform":sys.platform, "attempts":len(cases_rows),
-        "successes":sum("acceptedMs" in row for row in cases_rows),
-        "wallMs":wall, "tasksPerSecond":len(cases_rows) * 1000 / wall,
+        "successes":successes, "wallMs":wall, "tasksPerSecond":successes * 1000 / wall,
         "latency":{name:percentiles([row[name] for row in cases_rows if name in row]) for name in (
             "receiptMs", "hookMs", "relayReceiptMs", "noticeMs", "acceptedMs", "queueMs", "startupMs", "runMs")},
         "wire":wire, "tools":per_tool, "worker":json.loads(worker_report.read_text()), "tasks":cases_rows,
