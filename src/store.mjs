@@ -138,6 +138,13 @@ function normalizeCommands(task) {
   return task;
 }
 
+function checkpointBody(task) {
+  // The loader already reconstructs the current command from the retained list.
+  if (task.command && task.command === task.commands?.at(-1))
+    return JSON.stringify({ ...task, command:undefined });
+  return JSON.stringify(task);
+}
+
 export class Store {
   #syncMode = 'FULL';
   #previewFailures = new Map();
@@ -488,7 +495,7 @@ export class Store {
     const diffSource = this.#writeDiff(task);
     (this.#upsertTask ??= this.db.prepare(
       'INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET origin=excluded.origin, request_key=excluded.request_key, body=excluded.body'
-    )).run(task.id, task.origin, task.requestKey, JSON.stringify(task));
+    )).run(task.id, task.origin, task.requestKey, checkpointBody(task));
     if (!streaming) {
       (this.#deleteNotices ??= this.db.prepare('DELETE FROM notices WHERE task_id=? AND (id IS NOT ? OR status<>?)'))
         .run(task.id, task.noticeId ?? null, task.status);
@@ -618,7 +625,7 @@ export class Store {
         }
         const draft = this.#writeSnapshot(task);
         diffSources.set(task.id, this.#writeDiff(draft));
-        upsert.run(task.id, task.origin, task.requestKey, JSON.stringify(draft));
+        upsert.run(task.id, task.origin, task.requestKey, checkpointBody(draft));
       }
       this.db.exec('COMMIT');
     } catch (error) {

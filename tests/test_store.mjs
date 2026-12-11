@@ -85,6 +85,27 @@ test('cold history stays lossless through reload, failed writes, adoption and re
   assert.deepEqual(cold.events.slice(-3).map(event => event.kind), ['accepted', 'adopted', 'host']);
 });
 
+test('checkpoints keep one copy of the current command and reload both record formats', t => {
+  const f = fixture(t);
+  const store = f.open();
+  const command = { id:'current', output:'命令输出' };
+  const current = task({ status:'running', commands:[command], command });
+  const legacy = task({ status:'running', commands:undefined, command:{ id:'legacy', output:'旧命令输出' } });
+  store.persist(current);
+  store.persist(legacy);
+  const body = store.db.prepare('SELECT body FROM tasks WHERE id=?');
+  assert.equal(JSON.parse(body.get(current.id).body).command, undefined);
+  assert.deepEqual(JSON.parse(body.get(legacy.id).body).command, legacy.command);
+  store.close();
+
+  const reopened = f.open();
+  for (const record of [current, legacy]) {
+    const task = reopened.tasks.get(record.id);
+    assert.deepEqual(task.command, record.command);
+    assert.equal(task.command, task.commands.at(-1));
+  }
+});
+
 test('completed discussion keeps its attributed conclusion outside each live and reopened history window', t => {
   const f = fixture(t);
   const store = f.open();
