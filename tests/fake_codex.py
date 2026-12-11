@@ -185,9 +185,17 @@ for raw in sys.stdin:
                 item = dict(id=str(uuid.uuid4()), type="commandExecution", command=f"fixture-step-{step}", status="inProgress")
                 event("item/started", dict(threadId=thread, turnId=turn["id"], item=item))
                 pending.append(item)
+            streaming = "BENCH_STREAM_STATE" in text
+            if streaming:
+                for frame in range(1, 21):
+                    for step in (4, 5):
+                        output = f"verification for command {step}\n" * 14 + f"stream-{frame}-command-{step}\n"
+                        event("item/commandExecution/outputDelta", dict(threadId=thread, turnId=turn["id"],
+                              itemId=pending[step-1]["id"], delta=output))
+                    time.sleep(.045)
             for step, item in reversed(list(enumerate(pending, 1))):
                 output = f"output-{step}\n"
-                if "BENCH_LONG_STATE" in text:
+                if "BENCH_LONG_STATE" in text and not streaming:
                     output = f"fixture command {step} verified a section of retained output.\n" * 180 + output
                 event("item/commandExecution/outputDelta", dict(threadId=thread, turnId=turn["id"], itemId=item["id"], delta=output))
                 item.update(status="failed" if step == 1 else "completed", exitCode=7 if step == 1 else 0)

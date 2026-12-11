@@ -101,6 +101,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--parallel-activity", action="store_true",
                         help="Use long task goals and five nontrivial command outputs in each parallel fixture task.")
+    parser.add_argument("--parallel-streaming", action="store_true",
+                        help="Use long tasks with two commands streaming across several checkpoint windows.")
     parser.add_argument("--group-review", action="store_true",
                         help="Compare grouped review against individual calls on older workers.")
     parser.add_argument("--disable-cli-feature", action="append", default=[], help="Local native ablation only.")
@@ -117,6 +119,8 @@ def main():
     if opts.native and set(opts.cases or ["simple"]) & {"parallel", "recovery"}:
         parser.error("parallel and recovery use the deterministic CLI fixture")
     cases = opts.cases or (["simple"] if opts.native else CASES)
+    if opts.parallel_streaming and "parallel" not in cases:
+        parser.error("parallel-streaming requires the fixture parallel workload")
     if opts.compare_input_snapshots and (not opts.native or set(cases) - {"simple", "long"}):
         parser.error("compare-input-snapshots requires native simple or long workloads")
     if opts.model and not opts.compare_input_snapshots:
@@ -230,7 +234,9 @@ def main():
                 goal = goals.get(case)
             else:
                 goal = ("DROP_START_ACK" if case == "recovery" else "QUICK") + " TELEMETRY"
-                if case == "parallel" and opts.parallel_activity:
+                if case == "parallel" and opts.parallel_streaming:
+                    goal += " MULTI_COMMAND BENCH_STREAM_STATE\n" + "参考记录供核查。请保留证据和边界。\n" * 384
+                elif case == "parallel" and opts.parallel_activity:
                     goal += " MULTI_COMMAND BENCH_LONG_STATE\n" + "参考记录供核查。请保留证据和边界。\n" * 384
                 elif case == "complex":
                     goal += " MULTI_COMMAND"
@@ -270,9 +276,11 @@ def main():
 
         def finish(row, reviewed=None):
             identifier, owner, case = (row[k] for k in ("id", "owner", "case"))
+            streaming = case == "parallel" and opts.parallel_streaming
+            selection = {"include":["activity"]} if streaming else {}
             if reviewed is None:
                 first = received(row)
-                view = client.scoped("relay_inspect", {"id":identifier}, owner)
+                view = client.scoped("relay_inspect", {"id":identifier, **selection}, owner)
                 assert view["noticeId"] == first
             else:
                 view = reviewed
@@ -303,6 +311,11 @@ def main():
                 assert view["result"]["disagreement"]
             elif not opts.native:
                 assert view["result"]["evidence"] == "测试证据"
+            if streaming:
+                assert [c["text"] for c in view["commands"]] == [f"fixture-step-{step}" for step in range(1, 6)]
+                for step in (4, 5):
+                    output = view["commands"][step-1]["output"]
+                    assert f"stream-20-command-{step}\n" in output and output.endswith(f"output-{step}\n")
             if ssh:
                 assert view["host"] == opts.host and Path(view["executionCwd"]).name == Path(row["target"]).name
             event = view["noticeId"]
@@ -343,13 +356,14 @@ def main():
 
         def finish_group(owner, jobs):
             entries = [dict(id=row["id"], expectedNotice=received(row), action="review") for row in jobs]
+            selection = {"include":["activity"]} if opts.parallel_streaming else {}
             if batch_supported:
-                outcomes = client.scoped("relay_inspect", {"items":entries}, owner)["tasks"]
+                outcomes = client.scoped("relay_inspect", {"items":entries, **selection}, owner)["tasks"]
                 assert len(outcomes) == len(entries)
                 views = [entry["task"] for entry in outcomes]
             else:
                 views = [client.scoped("relay_inspect", {"id":entry["id"], "expectedNotice":entry["expectedNotice"],
-                                                       "review":True}, owner) for entry in entries]
+                                                       "review":True, **selection}, owner) for entry in entries]
             for row, entry, view in zip(jobs, entries, views):
                 assert view["noticeId"] == entry["expectedNotice"] and view["id"] == row["id"]
                 finish(row, view)
@@ -394,6 +408,7 @@ def main():
         "groupReview":opts.group_review, "batchSupported":batch_supported,
         "compareInputSnapshots":opts.compare_input_snapshots,
         "parallelActivity":opts.parallel_activity,
+        "parallelStreaming":opts.parallel_streaming,
         "disabledCliFeatures":opts.disable_cli_feature, "platform":sys.platform, "attempts":len(cases_rows),
         "successes":successes, "wallMs":wall, "tasksPerSecond":successes * 1000 / wall,
         "latency":{name:percentiles([row[name] for row in cases_rows if name in row]) for name in (
