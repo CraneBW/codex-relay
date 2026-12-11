@@ -136,7 +136,9 @@ export class Store {
   #previewFailures = new Map();
   #persisted = new WeakMap();
   #diffs = new WeakMap();
-  #coldDiffs = new Map();
+  #patchSources = new Map();
+  #readArchivedPatch;
+  #readLegacyPatch;
   #derived = new WeakMap();
   #indexed = new WeakMap();
   #nextPosition = 0;
@@ -162,23 +164,27 @@ export class Store {
     this.maxConcurrent = Number.isSafeInteger(concurrency) && concurrency > 0 ? concurrency : 10;
     initializeSchema(this.db);
     this.pruneAdoptionBindings();
-    this.tasks = new Map(this.db.prepare(
-      'SELECT tasks.body, task_diffs.diff FROM tasks LEFT JOIN task_diffs USING(id) ORDER BY tasks.rowid'
-    ).all().map(row => {
+    this.tasks = new Map();
+    const localPaths = new Map();
+    const rows = this.db.prepare(`
+      SELECT CASE WHEN json_type(tasks.body,'$.diff') IS NULL THEN tasks.body
+                  ELSE json_remove(tasks.body,'$.diff') END AS body,
+        CASE WHEN json_type(tasks.body,'$.diff') = 'text' AND json_extract(tasks.body,'$.diff') <> '' THEN 'legacy'
+             WHEN json_type(tasks.body,'$.diff') IS NULL AND task_diffs.id IS NOT NULL THEN 'archive' END AS patch
+      FROM tasks LEFT JOIN task_diffs USING(id) ORDER BY tasks.rowid`).iterate();
+    for (const row of rows) {
       const task = JSON.parse(row.body);
-      if (row.diff !== null) {
-        // SQLite's JS text binding cannot round-trip embedded NULs or lone UTF-16 surrogates.
-        const diff = typeof row.diff === 'string' ? row.diff : Buffer.from(row.diff).toString('utf16le');
-        if (!Object.hasOwn(task, 'diff')) task.diff = diff;
-        this.#coldDiffs.set(task.id, diff);
+      if (row.patch) this.#patchSources.set(task.id, row.patch);
+      if (!task.host && task.cwd) {
+        if (!localPaths.has(task.cwd)) localPaths.set(task.cwd, localWorkspace(task.cwd));
+        task.cwd = localPaths.get(task.cwd);
       }
-      if (!task.host) task.cwd = localWorkspace(task.cwd);
       task.commands ??= task.command ? [task.command] : [];
       if (task.commands.length) task.command = task.commands.at(-1);
       this.#rememberCommit(task);
       this.#indexChange(task, false);
-      return [task.id, task];
-    }));
+      this.tasks.set(task.id, task);
+    }
     this.changes = new EventEmitter();
     this.changes.setMaxListeners(0);
     this.run = randomUUID();
@@ -227,7 +233,7 @@ export class Store {
       clearTimeout(this.previewTimers.get(task.id));
       this.previewTimers.delete(task.id);
       this.tasks.delete(task.id);
-      this.#coldDiffs.delete(task.id);
+      this.#patchSources.delete(task.id);
       this.#scheduling.delete(task);
       this.#removeMovedReceipt(this.#indexed.get(task)?.movedReceipt, task);
     }
@@ -284,6 +290,49 @@ export class Store {
     if (receipts?.delete(task) && !receipts.size) this.#movedReceipts.delete(key);
   }
 
+  hasDiff(task) {
+    return Object.hasOwn(task, 'diff') ? !!task.diff : this.#patchSources.has(task.id);
+  }
+
+  readDiff(task) {
+    if (Object.hasOwn(task, 'diff')) return task.diff ?? '';
+    const source = this.#patchSources.get(task.id);
+    if (source === 'legacy') {
+      const row = (this.#readLegacyPatch ??= this.db.prepare('SELECT body FROM tasks WHERE id=?')).get(task.id);
+      return row ? JSON.parse(row.body).diff ?? '' : '';
+    }
+    if (source !== 'archive') return '';
+    const row = (this.#readArchivedPatch ??= this.db.prepare('SELECT diff FROM task_diffs WHERE id=?')).get(task.id);
+    if (!row) return '';
+    return typeof row.diff === 'string' ? row.diff : Buffer.from(row.diff).toString('utf16le');
+  }
+
+  // Keep patches independently readable while committing their metadata and notices atomically.
+  #writeDiff(task) {
+    const prior = this.#patchSources.get(task.id);
+    const edited = Object.hasOwn(task, 'diff');
+    if (!edited && prior !== 'legacy') return undefined;
+    const patch = this.readDiff(task);
+    delete task.diff;
+    if (typeof patch === 'string' && patch.length) {
+      // Text bindings cannot round trip NULs or isolated UTF-16 surrogate code units.
+      const value = patch.isWellFormed() && !patch.includes('\0') ? patch : Buffer.from(patch, 'utf16le');
+      (this.#upsertDiff ??= this.db.prepare(`INSERT INTO task_diffs VALUES(?,?,?)
+        ON CONFLICT(id) DO UPDATE SET diff=excluded.diff, updated=excluded.updated`)).run(task.id, value, Date.parse(task.updated));
+      return 'archive';
+    }
+    (this.#deleteDiff ??= this.db.prepare('DELETE FROM task_diffs WHERE id=?')).run(task.id);
+    return null;
+  }
+
+  #publishDiff(task, source) {
+    if (source === undefined) return;
+    delete task.diff;
+    this.#diffs.delete(task);
+    if (source) this.#patchSources.set(task.id, source);
+    else this.#patchSources.delete(task.id);
+  }
+
   #rememberCommit(task) {
     this.#persisted.set(task, { version:(this.#persisted.get(task)?.version ?? 0) + 1,
       status:task.status, noticeId:task.noticeId, delivery:task.delivery, lease:task.lease });
@@ -330,13 +379,12 @@ export class Store {
 
     // The runner and its command callbacks retain these live objects. Publish only
     // after the whole transaction commits, before waking any board or notice reader.
-    for (const { live, task, split, message } of written) {
+    for (const { live, task, diffSource, message } of written) {
       for (const key of Object.keys(live)) if (!Object.hasOwn(task, key)) delete live[key];
       Object.assign(live, task);
       clearTimeout(this.previewTimers.get(task.id));
       this.previewTimers.delete(task.id);
-      if (split) this.#coldDiffs.set(task.id, task.diff);
-      else this.#coldDiffs.delete(task.id);
+      this.#publishDiff(live, diffSource);
       this.tasks.set(task.id, live);
       this.#indexChange(live, !!message);
       if (!streaming) this.#rememberCommit(live);
@@ -356,8 +404,6 @@ export class Store {
     if (!previous && !task.host && task.cwd) task.cwd = localWorkspace(task.cwd);
     const invalidatedNotice = !!previous?.noticeId && (task.status !== previous.status || task.noticeId !== previous.noticeId);
     const resetHandoff = notice || !streaming && !actionableNotice(task) && (task.handoffState || task.handoffContinued);
-    const cold = this.#coldDiffs.get(task.id);
-    const split = streaming && typeof task.diff === 'string' && task.diff.length > 0;
     if (resetHandoff) clearHandoff(task);
     if (notice) {
       task.noticeId = randomUUID();
@@ -375,22 +421,15 @@ export class Store {
         .run(task.id, entry.key, entry.speaker, clip(entry.text, 16000), task.updated,
           entry.actor ?? (entry.speaker === 'Astra Max' ? 'astra' : 'main'), Number(!!entry.amend));
     }
-    if (split && task.diff !== cold) {
-      const diff = task.diff.isWellFormed() && !task.diff.includes('\0') ? task.diff : Buffer.from(task.diff, 'utf16le');
-      (this.#upsertDiff ??= this.db.prepare(`INSERT INTO task_diffs VALUES(?,?,?)
-        ON CONFLICT(id) DO UPDATE SET diff=excluded.diff, updated=excluded.updated`)).run(task.id, diff, Date.parse(task.updated));
-    } else if (!split && cold !== undefined) {
-      (this.#deleteDiff ??= this.db.prepare('DELETE FROM task_diffs WHERE id=?')).run(task.id);
-    }
-    const body = split ? { ...task, diff: undefined } : task;
+    const diffSource = this.#writeDiff(task);
     (this.#upsertTask ??= this.db.prepare(
       'INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET origin=excluded.origin, request_key=excluded.request_key, body=excluded.body'
-    )).run(task.id, task.origin, task.requestKey, JSON.stringify(body));
+    )).run(task.id, task.origin, task.requestKey, JSON.stringify(task));
     if (!streaming) {
       (this.#deleteNotices ??= this.db.prepare('DELETE FROM notices WHERE task_id=? AND (id IS NOT ? OR status<>?)'))
         .run(task.id, task.noticeId ?? null, task.status);
     }
-    return { live, task, split, message, signalNotice:notice || noticeState || invalidatedNotice };
+    return { live, task, diffSource, message, signalNotice:notice || noticeState || invalidatedNotice };
   }
 
   pruneAdoptionBindings() {
@@ -443,7 +482,7 @@ export class Store {
     for (const task of this.tasks.values()) {
       if (task.origin === newOrigin) usedKeys.add(task.requestKey);
     }
-    const snapshots = [];
+    const snapshots = [], diffSources = new Map();
     let pendingNotices = false;
     let inTransaction = false;
     try {
@@ -469,7 +508,6 @@ export class Store {
       const upsert = this.#upsertTask ??= this.db.prepare(
         'INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET origin=excluded.origin, request_key=excluded.request_key, body=excluded.body'
       );
-      const deleteDiff = this.#deleteDiff ??= this.db.prepare('DELETE FROM task_diffs WHERE id=?');
       for (const task of tasks) {
         snapshots.push([task, {
           origin: task.origin, originalOrigin: task.originalOrigin, adoptedAt: task.adoptedAt,
@@ -512,8 +550,9 @@ export class Store {
           task.delivery = 'pending';
           task.deliveryError = '';
         }
-        if (this.#coldDiffs.has(task.id)) deleteDiff.run(task.id);
-        upsert.run(task.id, task.origin, task.requestKey, JSON.stringify(task));
+        const draft = { ...task };
+        diffSources.set(task.id, this.#writeDiff(draft));
+        upsert.run(task.id, task.origin, task.requestKey, JSON.stringify(draft));
       }
       this.db.exec('COMMIT');
     } catch (error) {
@@ -530,7 +569,7 @@ export class Store {
     for (const task of tasks) {
       clearTimeout(this.previewTimers.get(task.id));
       this.previewTimers.delete(task.id);
-      this.#coldDiffs.delete(task.id);
+      this.#publishDiff(task, diffSources.get(task.id));
       this.#indexChange(task, false);
       this.#rememberCommit(task);
     }
@@ -836,7 +875,7 @@ export class Store {
     return acceptedDiscussionConclusion(task);
   }
 
-  #detail(task, summary, limit, discussionOffset, downstreams, pages, include) {
+  #detail(task, summary, limit, discussionOffset, downstreams, pages, include, primaryPatch = true) {
     const full = include === undefined || include.includes('full');
     const wants = section => full || include.includes(section);
     let transcript;
@@ -861,7 +900,8 @@ export class Store {
       handoff: task.handoff || null,
       deliveryError: task.deliveryError || '', turnId: task.turnId, turns: task.turns ?? null,
       startedAt: task.startedAt ?? null, finishedAt: task.finishedAt ?? null, durationMs: task.durationMs ?? null,
-      timeouts: task.timeouts ?? {}, ...(patch ? { diff:task.diff ?? '' } : { diffAvailable:!!task.diff }),
+      timeouts: task.timeouts ?? {},
+      ...(primaryPatch ? patch ? { diff:this.readDiff(task) } : { diffAvailable:this.hasDiff(task) } : {}),
       diffTruncated: !!task.diffTruncated, changedFiles: task.changedFiles ?? [] };
   }
 
@@ -935,13 +975,15 @@ export class Store {
     return this.#global = { stats, timeline:recentDays(days) };
   }
 
-  #diffKey(task) {
-    if (!task.diff) return undefined;
+  #diffKey(task, read) {
+    if (!this.hasDiff(task)) return undefined;
+    const preview = task.diff;
     const previous = this.#diffs.get(task);
-    if (previous?.diff === task.diff && previous.turnId === task.diffTurnId) return previous.key;
-    const key = createHash('sha256').update(JSON.stringify([task.id, task.diffTurnId, task.diff.length]))
-      .update(task.diff, 'utf16le').digest('base64url');
-    this.#diffs.set(task, { key, diff:task.diff, turnId:task.diffTurnId });
+    if (previous && previous.preview === preview && previous.turnId === task.diffTurnId) return previous.key;
+    const diff = read();
+    const key = createHash('sha256').update(JSON.stringify([task.id, task.diffTurnId, diff.length]))
+      .update(diff, 'utf16le').digest('base64url');
+    this.#diffs.set(task, { key, preview, turnId:task.diffTurnId });
     return key;
   }
 
@@ -980,14 +1022,17 @@ export class Store {
       let cached = entry.detail;
       if (cached?.snapshot !== snapshot || cached.limit !== discussionLimit || cached.offset !== discussionOffset) {
         const view = this.#detail(task, this.#boardSummary(task, snapshot), discussionLimit, discussionOffset,
-          topology.downstreams.get(task.id) ?? [], entry.pages);
-        cached = entry.detail = { snapshot, limit:discussionLimit, offset:discussionOffset, view:Object.freeze(view) };
+          topology.downstreams.get(task.id) ?? [], entry.pages, undefined, false);
+        cached = entry.detail = { snapshot, limit:discussionLimit, offset:discussionOffset,
+          view:Object.freeze({ ...view, diff:'' }) };
       }
-      const deferred = includeDiff === false && !!task.diff && cached.view.changedFilesCount > 0;
-      if (!incremental && !deferred) return cached.view;
+      const hasDiff = this.hasDiff(task);
+      if (!incremental && !hasDiff) return cached.view;
+      const deferred = includeDiff === false && hasDiff && cached.view.changedFilesCount > 0;
       const view = { ...cached.view };
       if (incremental) view.detailVersion = `${this.revision}:${discussionLimit}:${discussionOffset}`;
-      const key = incremental ? this.#diffKey(task) : undefined;
+      let diff;
+      const key = incremental ? this.#diffKey(task, () => diff ??= this.readDiff(task)) : undefined;
       if (key) view.diffKey = key;
       if (deferred) {
         delete view.diff;
@@ -995,7 +1040,7 @@ export class Store {
       } else if (key && key === knownDiffKey) {
         delete view.diff;
         view.diffUnchanged = true;
-      }
+      } else view.diff = diff ?? this.readDiff(task);
       return view;
     };
     // knownRevision describes the client's view for these same listing parameters.

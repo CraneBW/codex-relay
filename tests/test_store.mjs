@@ -180,7 +180,7 @@ test('SQLite batches previews under NORMAL and restores FULL for critical writes
   assert.equal(saved().status, 'review');
 });
 
-test('streamed diff is written once, recovered on reopen and folded back by authoritative writes', t => {
+test('streamed diff stays separate through reopen and authoritative writes', t => {
   t.mock.timers.enable({ apis:['setTimeout'] });
   const f = fixture(t), store = f.open();
   const record = task({ status:'running', diff:'initial', diffTurnId:'one', lease:true });
@@ -199,18 +199,36 @@ test('streamed diff is written once, recovered on reopen and folded back by auth
   record.current = 'streaming';
   flush();
   store.db.exec('DROP TRIGGER unchanged_diff');
-  record.diff = '最新版本\0' + record.diff.slice(6);
+  const finalDiff = '最新版本\0' + store.readDiff(record).slice(6);
+  record.diff = finalDiff;
   flush();
   store.close();
   const recovered = f.open(), loaded = recovered.tasks.get(record.id);
-  assert.equal(loaded.diff, record.diff);
+  assert.equal(Object.hasOwn(loaded, 'diff'), false);
+  assert.equal(recovered.readDiff(loaded), finalDiff);
   assert.equal(loaded.diffTruncated, true);
   assert.deepEqual(loaded.changedFiles, record.changedFiles);
   loaded.status = 'review';
   recovered.persist(loaded, true);
   const saved = JSON.parse(recovered.db.prepare('SELECT body FROM tasks WHERE id=?').get(record.id).body);
-  assert.equal(saved.diff, record.diff);
-  assert.equal(recovered.db.prepare('SELECT diff FROM task_diffs WHERE id=?').get(record.id), undefined);
+  assert.equal(saved.diff, undefined);
+  assert.equal(recovered.readDiff(loaded), finalDiff);
+});
+
+test('legacy inline patches remain readable and move on the next durable write', t => {
+  const f = fixture(t);
+  const store = f.open(), record = task({ status:'review' });
+  const diff = '\0legacy 中文\ud800';
+  store.persist(record);
+  store.db.prepare('UPDATE tasks SET body=? WHERE id=?').run(JSON.stringify({ ...record, diff }), record.id);
+  store.close();
+  const reopened = f.open(), loaded = reopened.tasks.get(record.id);
+  assert.equal(Object.hasOwn(loaded, 'diff'), false);
+  assert.equal(reopened.view(loaded, true).diff, diff);
+  assert.equal(reopened.view(loaded, true, { include:[] }).diffAvailable, true);
+  reopened.persist(loaded);
+  assert.equal(reopened.view(loaded, true).diff, diff);
+  assert.equal(JSON.parse(reopened.db.prepare('SELECT body FROM tasks WHERE id=?').get(record.id).body).diff, undefined);
 });
 
 test('streaming diff can be cleared and prune removes any remaining cold row', t => {
@@ -225,7 +243,7 @@ test('streaming diff can be cleared and prune removes any remaining cold row', t
   record.diff = '';
   flush();
   assert.equal(cold(), undefined);
-  assert.equal(JSON.parse(store.db.prepare('SELECT body FROM tasks WHERE id=?').get(record.id).body).diff, '');
+  assert.equal(store.readDiff(record), '');
   record.status = 'done';
   store.persist(record);
   store.db.prepare('INSERT INTO task_diffs VALUES(?,?,?)').run(record.id, 'leftover', 0);
@@ -615,7 +633,7 @@ test('diff files and line counts survive truncation, persistence and a new snaps
   assert.equal(summary.changedFilesCount, 2);
   assert.equal(summary.diff, undefined);
   recordDiff(loaded, 'two', '');
-  assert.deepEqual([loaded.diff, loaded.diffTruncated, loaded.changedFiles], ['', false, []]);
+  assert.deepEqual([reopened.readDiff(loaded), loaded.diffTruncated, loaded.changedFiles], ['', false, []]);
 });
 
 test('retentionDays parses the environment value with a safe default', () => {
@@ -679,10 +697,11 @@ test('adoptTasks transfers ownership, deduplicates request keys, updates notices
     changedFiles: [{ path: 'a.js', kind: 'update', additions: 1, deletions: 0 }],
   });
   store.persist(streamed);
-  streamed.diff = 'diff --git a/a.js b/a.js\n+2\n';
+  const patch = 'diff --git a/a.js b/a.js\n+2\n';
+  streamed.diff = patch;
   store.preview(streamed);
   t.mock.timers.tick(250);
-  assert.equal(store.db.prepare('SELECT diff FROM task_diffs WHERE id=?').get(streamed.id).diff, streamed.diff);
+  assert.equal(store.db.prepare('SELECT diff FROM task_diffs WHERE id=?').get(streamed.id).diff, patch);
 
   const blocked = task({ requestKey: 'child-key', status: 'blocked', dependsOn: [streamed.id] });
   store.persist(blocked, true);
@@ -709,7 +728,7 @@ test('adoptTasks transfers ownership, deduplicates request keys, updates notices
   }
   assert.equal(streamed.origin, origin);
   assert.equal(streamed.requestKey, 'shared-key');
-  assert.equal(store.db.prepare('SELECT diff FROM task_diffs WHERE id=?').get(streamed.id).diff, streamed.diff);
+  assert.equal(store.db.prepare('SELECT diff FROM task_diffs WHERE id=?').get(streamed.id).diff, patch);
   assert.equal(blocked.deliveryError, 'old conversation unavailable');
   assert.equal(discussion.delivery, 'failed');
   assert.equal(discussion.deliveryError, 'old delegate unavailable');
@@ -731,17 +750,17 @@ test('adoptTasks transfers ownership, deduplicates request keys, updates notices
   assert.equal(discussion.awaitingDelegate, false);
   assert.equal(discussion.reviewedRunKey, undefined);
   assert.equal(store.waitInfo(blocked), null);
-  assert.equal(store.db.prepare('SELECT diff FROM task_diffs WHERE id=?').get(streamed.id), undefined);
+  assert.equal(store.db.prepare('SELECT diff FROM task_diffs WHERE id=?').get(streamed.id).diff, patch);
   const noticeRow = store.db.prepare('SELECT origin, attempts, retry_at FROM notices WHERE task_id=?').get(blocked.id);
   assert.deepEqual({ ...noticeRow }, { origin: nextOrigin, attempts: 0, retry_at: 0 });
   const sqlRow = store.db.prepare('SELECT origin, request_key, body FROM tasks WHERE id=?').get(streamed.id);
   assert.equal(sqlRow.origin, nextOrigin);
   assert.equal(sqlRow.request_key, streamed.requestKey);
-  assert.equal(JSON.parse(sqlRow.body).diff, streamed.diff);
+  assert.equal(JSON.parse(sqlRow.body).diff, undefined);
   store.close();
 
   const reopened = f.open();
   assert.equal(reopened.tasks.get(streamed.id).origin, nextOrigin);
-  assert.equal(reopened.tasks.get(streamed.id).diff, streamed.diff);
+  assert.equal(reopened.readDiff(reopened.tasks.get(streamed.id)), patch);
   assert.equal(reopened.tasks.get(blocked.id).dependsOn[0], streamed.id);
 });

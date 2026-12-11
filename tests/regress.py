@@ -1409,8 +1409,10 @@ def check_telemetry(m):
     assert m.call('relay_board', {}) == {'total': first_packet['total']}
     with sqlite3.connect(TEMP / 'state' / 'tasks.sqlite') as db:
         persisted = json.loads(db.execute('SELECT body FROM tasks WHERE id=?', (task,)).fetchone()[0])
-        for key in ('usage', 'contextTokens', 'modelUsage', 'diff', 'changedFiles'):
+        for key in ('usage', 'contextTokens', 'modelUsage', 'changedFiles'):
             assert persisted[key] == second[key]
+        assert 'diff' not in persisted
+        assert db.execute('SELECT diff FROM task_diffs WHERE id=?', (task,)).fetchone() == (second['diff'],)
     large = m.scoped('relay_dispatch', dict(requestKey='telemetry-large', title='telemetry-large',
         cwd=str(large_cwd), goal='BLOCK TELEMETRY_LARGE', graphId='telemetry', difficulty='browser'))['id']
     notice(large, timeout=8)
@@ -2586,7 +2588,8 @@ def check():
             if how == "crash":
                 def cold_diff():
                     with sqlite3.connect(TEMP / "state" / "tasks.sqlite") as db:
-                        return db.execute("SELECT diff FROM task_diffs WHERE id=?", (t,)).fetchone()
+                        row = db.execute("SELECT diff FROM task_diffs WHERE id=?", (t,)).fetchone()
+                        return row if row and len(row[0]) == 131072 else None
                 streamed_diff, = until(cold_diff)
                 with sqlite3.connect(TEMP / "state" / "tasks.sqlite") as db:
                     hot, = db.execute("SELECT body FROM tasks WHERE id=?", (t,)).fetchone()
@@ -2611,11 +2614,11 @@ def check():
                 until(lambda: process_exited(live["pid"]))
                 view = m.inspect(t)
                 assert view['diff'] == streamed_diff and view['changedFiles'] == live['changedFiles'] and view['diffTruncated']
-                assert cold_diff() is None
+                assert cold_diff() == (streamed_diff,)
                 with sqlite3.connect(TEMP / "state" / "tasks.sqlite") as db:
                     merged, = db.execute("SELECT body FROM tasks WHERE id=?", (t,)).fetchone()
-                assert json.loads(merged)['diff'] == streamed_diff
-                print("PASS SIGKILL preserves the streamed diff and the recovered task folds it back into tasks.body")
+                assert 'diff' not in json.loads(merged)
+                print("PASS SIGKILL and recovery preserve the streamed diff outside the task body")
             recovered, _ = check_profile(m, t, model, effort, "standard", "thread/resume")
             assert recovered==thread and m.scoped("relay_dispatch",args)["id"]==t
             assert check_access(m, t, access, "thread/resume") == thread

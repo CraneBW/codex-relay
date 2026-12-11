@@ -99,10 +99,10 @@ function filePatch(change, kind, from, to) {
   return (/^(diff --git |--- )/.test(unified) ? '' : headers) + unified + (unified.endsWith('\n') ? '' : '\n');
 }
 
-export function recordFileChanges(task, turnId, changes) {
+export function recordFileChanges(task, turnId, changes, previousDiff = task.diff) {
   const sameTurn = task.diffTurnId === turnId;
   const files = new Map((sameTurn ? task.changedFiles ?? [] : []).map(file => [file.path, file]));
-  let diff = sameTurn ? task.diff ?? '' : '', truncated = sameTurn && task.diffTruncated;
+  let diff = sameTurn ? previousDiff ?? '' : '', truncated = sameTurn && task.diffTruncated;
   for (const change of changes) {
     if (typeof change.path !== 'string' || !change.path) continue;
     const move = change.kind?.move_path;

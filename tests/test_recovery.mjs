@@ -120,7 +120,7 @@ rl.on('line', line => {
       assert.deepEqual(recovered.db.prepare('SELECT * FROM adoption_choices').all(), store.db.prepare('SELECT * FROM adoption_choices').all());
       assert.deepEqual(recovered.db.prepare('SELECT * FROM notices').all(), store.db.prepare('SELECT * FROM notices').all());
       assert.deepEqual(recovered.db.prepare('SELECT * FROM discussion_messages').all(), store.db.prepare('SELECT * FROM discussion_messages').all());
-      assert.equal(tree.diff, diff);
+      assert.equal(recovered.readDiff(tree), diff);
       for (const key of ['origin', 'originalOrigin', 'delegateOrigin', 'threadId', 'noticeId', 'status', 'lease'])
         assert.equal(tree[key], work[key]);
       assert.equal(worktreeCwd(tree), tree.worktreePath);
@@ -222,7 +222,9 @@ test('restore retains the old schema and records until Store performs its normal
   const f = fixture(t);
   const store = new Store(f.data);
   try {
-    store.persist(record('legacy', f.repo, { status: 'starting', diff: '+inline', threadId: 'old-thread' }));
+    const legacy = store.persist(record('legacy', f.repo, { status: 'starting', threadId: 'old-thread' }));
+    store.db.prepare('UPDATE tasks SET body=? WHERE id=?')
+      .run(JSON.stringify({ ...legacy, diff:'+inline' }), legacy.id);
     store.db.exec('DROP INDEX reminder_notices; DROP TABLE adoption_choices; DROP TABLE conversation_adoptions; DROP TABLE task_diffs');
     const receipt = f.cli(0, 'backup', '--out', f.archive);
     assert.equal(receipt.database.schema, 'indexed-notices');
@@ -231,7 +233,7 @@ test('restore retains the old schema and records until Store performs its normal
   const migrated = new Store(f.target);
   try {
     const old = migrated.tasks.get('legacy');
-    assert.deepEqual([old.status, old.threadId, old.diff], ['starting', 'old-thread', '+inline']);
+    assert.deepEqual([old.status, old.threadId, migrated.readDiff(old)], ['starting', 'old-thread', '+inline']);
   } finally { migrated.close(); }
 });
 

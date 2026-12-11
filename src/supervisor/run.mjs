@@ -355,7 +355,8 @@ export const execution = {
     if (finished && item.type === 'fileChange' && (!item.status || item.status === 'completed') &&
         item.changes?.length && !run.fileChangeIds.has(item.id)) {
       run.fileChangeIds.add(item.id);
-      recordFileChanges(t, p.turnId ?? t.turnId, item.changes);
+      const turn = p.turnId ?? t.turnId;
+      recordFileChanges(t, turn, item.changes, t.diffTurnId === turn ? this.store.readDiff(t) : '');
       this.store.preview(t);
     }
     if (t.intent || run.fallbackStop) return;
