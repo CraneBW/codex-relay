@@ -91,6 +91,45 @@ test('storage stays degraded across unrelated writes until each affected task co
   assert.equal(health(), undefined);
 });
 
+test('shared preview windows publish once and isolate a rejected row without dropping other tasks', t => {
+  t.mock.timers.enable({ apis:['setTimeout'] });
+  const dir = tempDir(), store = new Store(dir);
+  t.after(() => { store.close(); rmSync(dir, { recursive:true, force:true }); });
+  const makeTask = id => ({ id, origin:'owner', requestKey:id, current:'initial', status:'running', events:[] });
+  const normal = makeTask('normal'), peer = makeTask('peer'), handoff = makeTask('handoff');
+  for (const task of [normal, peer, handoff]) store.persist(task);
+  const row = store.db.prepare('SELECT body FROM tasks WHERE id=?');
+  const current = task => JSON.parse(row.get(task.id).body);
+  const flush = () => t.mock.timers.tick(250);
+  const preview = (task, text) => { task.current = text; store.preview(task); };
+  const sequence = store.sequence;
+  preview(normal, 'normal live');
+  preview(peer, 'peer live');
+  flush();
+  assert.equal(store.sequence, sequence + 1);
+  assert.equal(current(normal).current, 'normal live');
+  assert.equal(current(peer).current, 'peer live');
+
+  store.db.exec(`CREATE TRIGGER reject_one_preview BEFORE UPDATE ON tasks
+    WHEN NEW.id='normal' AND json_extract(NEW.body,'$.current')='unsaved'
+    BEGIN SELECT RAISE(ABORT,'rejected row'); END`);
+  preview(normal, 'unsaved');
+  preview(peer, 'peer proceeds');
+  preview(handoff, 'handoff pending');
+  handoff.status = 'review';
+  store.persist(handoff, true);
+  const notice = handoff.noticeId;
+  flush();
+  assert.equal(current(normal).current, 'normal live');
+  assert.equal(current(peer).current, 'peer proceeds');
+  assert.equal(current(handoff).noticeId, notice);
+  assert.equal(store.board({ summaryOnly:true }).storage.taskId, normal.id);
+  store.db.exec('DROP TRIGGER reject_one_preview');
+  t.mock.timers.tick(1000);
+  assert.equal(current(normal).current, 'unsaved');
+  assert.equal(store.board({ summaryOnly:true }).storage, undefined);
+});
+
 test('worker serves board requests under a SQLite writer lock and saves buffered command output after release',
   { timeout:15000 }, async t => {
     const dir = tempDir(), socketDir = join(dir, 'ipc'), socket = join(socketDir, 'events.sock');

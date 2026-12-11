@@ -157,6 +157,7 @@ function checkpointBody(task) {
 
 export class Store {
   #syncMode = 'FULL';
+  #previewBatches = new Map();
   #previewFailures = new Map();
   #previewPrefixes = new WeakMap();
   #persisted = new WeakMap();
@@ -265,8 +266,7 @@ export class Store {
       throw error;
     }
     for (const task of removed) {
-      clearTimeout(this.previewTimers.get(task.id));
-      this.previewTimers.delete(task.id);
+      this.#cancelPreview(task.id);
       if (this.#historyView?.task === task) this.#historyView = undefined;
       this.tasks.delete(task.id);
       this.#patchSources.delete(task.id);
@@ -287,7 +287,8 @@ export class Store {
   }
 
   close() {
-    for (const timer of this.previewTimers.values()) clearTimeout(timer);
+    for (const batch of this.#previewBatches.values()) clearTimeout(batch.timer);
+    this.#previewBatches.clear();
     this.previewTimers.clear();
     this.#previewFailures.clear();
     this.db.close();
@@ -428,7 +429,7 @@ export class Store {
   #rememberCommit(task) {
     this.#persisted.set(task, { version:(this.#persisted.get(task)?.version ?? 0) + 1,
       status:task.status, noticeId:task.noticeId, delivery:task.delivery, lease:task.lease,
-      origin:task.origin, delegateOrigin:task.delegateOrigin });
+      origin:task.origin, delegateOrigin:task.delegateOrigin, requestKey:task.requestKey });
   }
 
   #persist(task, notice, message, noticeState, streaming) {
@@ -475,8 +476,7 @@ export class Store {
     for (const { live, task, diffSource, message } of written) {
       for (const key of Object.keys(live)) if (!Object.hasOwn(task, key)) delete live[key];
       Object.assign(live, task);
-      clearTimeout(this.previewTimers.get(task.id));
-      this.previewTimers.delete(task.id);
+      this.#cancelPreview(task.id);
       this.#publishDiff(live, diffSource);
       this.#compactHistory(live);
       this.tasks.set(task.id, live);
@@ -665,8 +665,7 @@ export class Store {
     }
     if (!tasks.length) return [];
     for (const task of tasks) {
-      clearTimeout(this.previewTimers.get(task.id));
-      this.previewTimers.delete(task.id);
+      this.#cancelPreview(task.id);
       this.#publishDiff(task, diffSources.get(task.id));
       this.#compactHistory(task);
       this.#indexChange(task, false);
@@ -700,25 +699,66 @@ export class Store {
   #schedulePreview(task, attempt) {
     // After the last retry, only a new output event or an authoritative write will attempt to save again.
     const delay = this.#previewFailures.has(task.id) && attempt === 0 ? previewFlushDelays.at(-1) : previewFlushDelays[attempt];
-    this.previewTimers.set(task.id, setTimeout(() => {
+    let batch = this.#previewBatches.get(delay);
+    if (!batch) {
+      batch = { delay, jobs:new Map(), timer:setTimeout(() => this.#flushPreviews(batch), delay) };
+      this.#previewBatches.set(delay, batch);
+    }
+    batch.jobs.set(task.id, { task, attempt });
+    this.previewTimers.set(task.id, batch);
+  }
+
+  #cancelPreview(id) {
+    const batch = this.previewTimers.get(id);
+    if (!batch) return;
+    this.previewTimers.delete(id);
+    batch.jobs.delete(id);
+    if (!batch.jobs.size) {
+      clearTimeout(batch.timer);
+      this.#previewBatches.delete(batch.delay);
+    }
+  }
+
+  #canStream(task) {
+    const committed = this.#persisted.get(task);
+    return task.status === 'running' && committed?.status === task.status &&
+      committed.noticeId === task.noticeId && committed.delivery === task.delivery && committed.lease === task.lease &&
+      committed.origin === task.origin && committed.delegateOrigin === task.delegateOrigin && committed.requestKey === task.requestKey;
+  }
+
+  #flushPreviews(batch) {
+    this.#previewBatches.delete(batch.delay);
+    const streaming = [], authoritative = [];
+    for (const job of batch.jobs.values()) {
+      const { task, attempt } = job, current = this.tasks.get(task.id);
       this.previewTimers.delete(task.id);
-      const current = this.tasks.get(task.id);
-      if (current && current !== task) return;
-      const committed = this.#persisted.get(task);
-      const streaming = task.status === 'running' && committed?.status === task.status &&
-        committed.noticeId === task.noticeId && committed.delivery === task.delivery && committed.lease === task.lease;
-      if (attempt && !streaming) return;
-      try {
-        this.#persist(task, false, null, null, streaming);
-      } catch (error) {
-        if (!this.#previewFailures.has(task.id)) {
-          const issue = { degraded:true, operation:'preview', taskId:task.id, since:now(), message:clip(error.message, 450) };
-          this.#previewFailures.set(task.id, issue);
-          this.changes.emit('storage', issue);
-        }
-        if (streaming && attempt + 1 < previewFlushDelays.length) this.#schedulePreview(task, attempt + 1);
+      if (current && current !== task) continue;
+      if (this.#canStream(task)) streaming.push(job);
+      else if (!attempt) authoritative.push(job);
+    }
+    if (streaming.length > 1) {
+      try { this.#commitTasks(streaming, true); }
+      // A rejected row must not keep unrelated previews from reaching SQLite.
+      catch { for (const job of streaming) this.#flushPreview(job); }
+    } else if (streaming.length) this.#flushPreview(streaming[0]);
+    for (const job of authoritative) this.#flushPreview(job);
+  }
+
+  #flushPreview({ task, attempt }) {
+    const current = this.tasks.get(task.id);
+    if (current && current !== task) return;
+    const streaming = this.#canStream(task);
+    if (attempt && !streaming) return;
+    try { this.#persist(task, false, null, null, streaming); }
+    catch (error) {
+      if (!this.#previewFailures.has(task.id)) {
+        const issue = { degraded:true, operation:'preview', taskId:task.id, since:now(), message:clip(error.message, 450) };
+        this.#previewFailures.set(task.id, issue);
+        this.changes.emit('storage', issue);
       }
-    }, delay));
+      if (streaming && attempt + 1 < previewFlushDelays.length && !this.previewTimers.has(task.id))
+        this.#schedulePreview(task, attempt + 1);
+    }
   }
 
   #storageRecovered(tasks) {
