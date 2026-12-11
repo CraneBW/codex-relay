@@ -34,6 +34,8 @@ python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case parallel --group-review --rounds 3
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case parallel --group-review --group-accept --count 32
 python3 -B tests/benchmark_hooks.py --checkout /path/to/checkout --samples 41
+python3 -B tests/benchmark_host_context.py --checkout /path/to/checkout --encoding o200k_base
+python3 -B tests/evaluate_host_context.py --checkout /path/to/checkout --model gpt-6.2-sol --effort low
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --native --case simple --case complex
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --native --host arch --case simple
 python3 -B tests/benchmark_prompt_wire.py --checkout /path/to/checkout --builtin-provider
@@ -221,6 +223,33 @@ python3 -B tests/benchmark_gateway.py --checkout /path/to/relay-gateway --count 
 - 同模型、同任务的两条 Mac 真实对照中，基线输入 43,594–43,598 Token，当前输入 43,608–43,611 Token，每条均记录 2 次模型回复。输出分别为 125–127 和 156–158 Token。缓存读命中随请求变化。这组样本的执行端用量没有下降，前述 MCP 字节和工具调用收益各自计量。
 - 候选版这两条真实短任务的首轮采样输入各约 21,737 Token，缓存读为零。第二次采样输入各约 21,873 Token，其中 21,504 来自缓存。CLI 记录的基础说明长约 18,000 字符，其余输入的各组成仍须在请求级别拆分。
 - 真实模型初步消融发现，关闭部分可选插件与上下文功能可降低首次输入，额外回复会抵消收益。继续以模型和任务固定的成对实验验证工具范围，再选择默认行为。
+
+### 宿主提示词与工具定义
+
+Antigravity 在插件启用时加载 `rules/AGENTS.md`，示例技能正文按需加载。`b1740b1` 将常驻规则收敛到派单边界、原对话归属、验收、权限和接管，将模板配置细节放到 README。`3ce35df` 和 `423cf88` 精简参数旁重复的说明，保留逐模型的思考上限、eager 工具集合和 MCP 参数契约。 [Antigravity 插件规则与按需技能](https://antigravity.google/docs/build-plugins/#rules)
+
+基准从构建后的服务读取实际 `tools/list`，按安装配置选取 eager 工具，再和常驻规则、技能索引拼接。用同一编码估算 Relay 自身的文本占用。字节按 UTF‑8 实测，Token 用 `o200k_base` 估算。三版去掉描述后，工具名、输入结构、必填项、约束和宿主标注的 SHA-256 一致。
+
+| 指标 | 90f33a0 基线 | b1740b1 精简规则与示例 | 423cf88 再精简工具说明 |
+| --- | ---: | ---: | ---: |
+| 常驻规则估算 Token | 3,387 | 1,256 | 1,256 |
+| 含 eager 工具的固定上下文估算 Token | 9,380 | 7,238 | 5,983 |
+| 显式加载示例后的估算 Token | 11,524 | 7,990 | 6,735 |
+| 固定上下文字节 | 33,075 | 25,280 | 20,325 |
+| 完整 `tools/list` 正文字节 | 24,244 | 24,244 | 19,098 |
+
+另用实际 Codex CLI 0.172.0 和 `gpt-6.2-sol`（low），按两对运行基线与 `423cf88`。每次输入相同的 11 个模拟情况，覆盖 SSH 只读预读、原生目标、恢复、人工验收、批量验收、接管和权限。检查模型选择的工具、参数、任务与事件对应关系以及权限边界。每次生成一轮工具调用计划，实际宿主投递由端到端测试验证。
+
+| 指标 | 基线第 1 次 | 新版第 1 次 | 基线第 2 次 | 新版第 2 次 |
+| --- | ---: | ---: | ---: | ---: |
+| 通过场景 | 11 / 11 | 11 / 11 | 11 / 11 | 11 / 11 |
+| 输入 Token | 38,270 | 34,884 | 38,270 | 34,882 |
+| 输出 Token | 1,193 | 1,212 | 1,303 | 1,247 |
+| 缓存读取与写入 Token | 0 | 0 | 0 | 0 |
+
+固定上下文的估算用量下降 36.2%。包含 Codex 自带上下文和评估场景的原生输入实测下降约 8.8%。实测用量来自 Codex 的轮次报告。Antigravity 宿主模型的 Token 和账户实际计费仍需各自的用量记录。
+
+Mac 上的 Node 26.12.1 和 22.13.0 分别通过 236 项单测和 50 组使用测试替身的端到端回归，各有 3 项单测按条件跳过。默认单测并发下有临时进程启动用例超时。单独重跑超时用例后通过，两套完整单测将并发设为 2 后通过。
 
 ### 明确指定的只读输入
 
