@@ -199,11 +199,12 @@ def main():
                 args.update(goal=goal, mode=mode, difficulty="simple")
                 name = "relay_dispatch"
             at = time.monotonic()
+            at_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
             signed = client.scoped_args(name, args, recipient)
             signed_at = time.monotonic()
             sent = client.call(name, signed)
             return {"case":case, "id":sent["id"], "owner":recipient, "target":target,
-                    "at":at, "receiptMs":elapsed(at), "hookMs":(signed_at - at) * 1000,
+                    "at":at, "atNs":at_ns, "receiptMs":elapsed(at), "hookMs":(signed_at - at) * 1000,
                     "relayReceiptMs":elapsed(signed_at)}
 
         def finish(row):
@@ -250,6 +251,8 @@ def main():
             arrivals = [chronology for time_row in delivery_log.read_text().splitlines()
                         for chronology, packet in [json.loads(time_row)] if event in packet[2]]
             assert len(arrivals) == 1, "Expected one first delivery of the current notice"
+            notice_ms = (arrivals[0] - row["atNs"]) / 1e6
+            assert notice_ms >= 0, "Expected the delivery clock to follow dispatch"
             checked = client.scoped("relay_inspect", dict(id=identifier, review=True, expectedNotice=event), owner)
             assert checked["result"] == view["result"]
             accepted = client.scoped("relay_control", dict(id=identifier, action="accept", expectedNotice=event,
@@ -258,7 +261,7 @@ def main():
             data = {"case":case, "id":identifier, "session":view["threadId"], "host":view["host"],
                 "sessionName":view["sessionName"], "executionCwd":view["executionCwd"],
                 **{field:row[field] for field in ("receiptMs", "hookMs", "relayReceiptMs")},
-                "noticeMs":(arrivals[0] / 1e9 - row["at"]) * 1000, "acceptedMs":elapsed(row["at"]),
+                "noticeMs":notice_ms, "acceptedMs":elapsed(row["at"]),
                 "queueMs":(datetime.fromisoformat(view["startedAt"].replace('Z','+00:00')) -
                            datetime.fromisoformat(view["created"].replace('Z','+00:00'))).total_seconds() * 1000,
                 "runMs":view["durationMs"], "turns":view["turns"], "usage":view["usage"]}

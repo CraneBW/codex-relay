@@ -30,7 +30,7 @@ elif command == "send-message":
     if (root / "offline").exists():
         sys.exit(2)
     if os.environ.get("RELAY_BENCH_WORKER"):
-        record("delivery-clock.jsonl", [time.monotonic_ns(), sys.argv[1:]])
+        record("delivery-clock.jsonl", [time.clock_gettime_ns(time.CLOCK_MONOTONIC), sys.argv[1:]])
     record("deliveries.jsonl", sys.argv[1:])
     if route := os.environ.get("CODEX_RELAY_REPLY_ROUTE"):
         record("routed-deliveries.jsonl", [route, target, args[0]])
