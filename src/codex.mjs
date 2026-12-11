@@ -60,7 +60,7 @@ export class Codex {
       if (!packet.method && pending) {
         clearTimeout(pending.timer);
         this.pending.delete(packet.id);
-        if (packet.error) pending.reject(this.error(pending.method, packet.error.message));
+        if (packet.error) pending.reject(Object.assign(this.error(pending.method, packet.error.message), { rpcCode:packet.error.code }));
         else pending.resolve(packet.result);
       } else if (packet.method) {
         onMessage(packet);

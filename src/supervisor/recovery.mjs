@@ -34,18 +34,58 @@ export function hasRunMarker(turn, marker) {
   return text === marker || text?.startsWith(marker + '\n');
 }
 
-export async function findOriginalTurn(rpc, task, marker) {
-  let cursor;
+async function findInTurnPages(rpc, task, matches, cursor, itemsView) {
   const seen = new Set();
-  do {
-    const page = await rpc.request('thread/turns/list', { threadId:task.threadId, limit:20,
-      itemsView:'full', sortDirection:'desc', ...(cursor ? { cursor } : {}) });
-    const turn = page.data.find(turn => turn.id === task.turnId || hasRunMarker(turn, marker));
+  while (cursor && !task.intent) {
+    if (seen.has(cursor)) throw Error('Codex 重复返回历史分页游标。');
+    seen.add(cursor);
+    const page = await rpc.request('thread/turns/list', { threadId:task.threadId, limit:itemsView === 'summary' ? 64 : 20,
+      itemsView, sortDirection:'desc', cursor });
+    const turn = page.data.find(matches);
     if (turn) return turn;
     cursor = page.nextCursor;
-    if (cursor && seen.has(cursor)) throw Error('Codex 重复返回历史分页游标。');
+  }
+}
+
+async function recoverTurnItems(rpc, task, turn) {
+  const items = [];
+  const seen = new Set();
+  let cursor;
+  do {
+    const page = await rpc.request('thread/items/list', { threadId:task.threadId, turnId:turn.id, limit:100,
+      sortDirection:'asc', deferOutput:{ commandExecution:true, mcpToolCall:true }, ...(cursor ? { cursor } : {}) });
+    if (page.data.some(entry => entry.turnId !== turn.id || typeof entry.item?.type !== 'string'))
+      throw Error('Codex 返回了不同轮次的执行记录。');
+    for (const { item } of page.data) {
+      if (['userMessage','agentMessage','commandExecution'].includes(item.type)) items.push(item);
+    }
+    cursor = page.nextCursor;
+    if (cursor && seen.has(cursor)) throw Error('Codex 重复返回条目分页游标。');
     seen.add(cursor);
   } while (cursor && !task.intent);
+  return { id:turn.id, status:turn.status, error:turn.error, items };
+}
+
+export async function findOriginalTurn(rpc, task, marker) {
+  const matches = turn => turn.id === task.turnId || hasRunMarker(turn, marker);
+  const latest = await rpc.request('thread/turns/list', { threadId:task.threadId, limit:1,
+    itemsView:'full', sortDirection:'desc' });
+  const turn = latest.data.find(matches);
+  if (turn) return turn;
+  if (!latest.nextCursor || task.intent) return;
+  try {
+    const summary = await findInTurnPages(rpc, task, matches, latest.nextCursor, 'summary');
+    if (summary?.itemsView === 'full') return summary;
+    if (summary && !task.intent) {
+      const recovered = await recoverTurnItems(rpc, task, summary);
+      if (recovered.items.length && matches(recovered)) return recovered;
+    }
+  } catch (error) {
+    // Older app servers and thread stores can reject selective item paging.
+    if (error.rpcCode !== -32601 && error.rpcCode !== -32602) throw error;
+  }
+  // Display summaries may omit the run marker. Verify against full history before treating the turn as missing.
+  return findInTurnPages(rpc, task, matches, latest.nextCursor, 'full');
 }
 
 // Older local workers only recorded turnPending after receiving a completion (false).

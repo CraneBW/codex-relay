@@ -138,11 +138,29 @@ for raw in sys.stdin:
         offset = int(p.get('cursor', 0))
         page = list(reversed(records))[offset:offset + p['limit']]
         end = offset + len(page)
-        reply(x, {"data":page, "nextCursor":str(end) if end < len(records) else None})
+        items_view = p.get('itemsView', 'summary')
+        with (root / (thread + '.history-rpc')).open('a') as stream:
+            stream.write(json.dumps(dict(method=m, itemsView=items_view, limit=p['limit'])) + '\n')
+        if items_view == 'summary':
+            summaries = [dict(t, itemsView='summary', items=[item for item in t['items']
+                if item['type'] in ('userMessage', 'agentMessage')]) for t in page]
+        else:
+            summaries = [dict(t, itemsView='full') for t in page]
+        reply(x, {"data":summaries, "nextCursor":str(end) if end < len(records) else None})
         if attached and attached in page:
             turn = attached
             discussion = turn['fixtureDiscussion']
             threading.Thread(target=finish_after_release, daemon=True).start()
+    elif m=="thread/items/list":
+        assert p['threadId']==thread and p['sortDirection']=='asc'
+        assert p['deferOutput']=={'commandExecution':True, 'mcpToolCall':True}
+        target = next(t for t in records if t['id']==p['turnId'])
+        offset = int(p.get('cursor', 0))
+        end = offset + p['limit']
+        with (root / (thread + '.history-rpc')).open('a') as stream:
+            stream.write(json.dumps(dict(method=m, turnId=p['turnId'])) + '\n')
+        reply(x, {"data":[dict(turnId=target['id'], item=item) for item in target['items'][offset:end]],
+                  "nextCursor":str(end) if end < len(target['items']) else None})
     elif m=="turn/start":
         assert (p["model"],p["effort"])==(selected_model,selected_effort)
         assert p["effort"] in ("low","medium","high","xhigh","max") or (selected_model=="gpt-6.1-terra" and p["effort"]=="ultra")

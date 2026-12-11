@@ -1966,10 +1966,18 @@ def check_resume_reconciliation(entrypoint='dist/server.cjs'):
             blocked = wait_state(task, 'blocked')
             assert '尚未确认本轮结束' in blocked['result']['evidence'] and json.loads(history.read_text()) == noise
             history.write_text(json.dumps([original, *noise]))
+            reads = TEMP / (thread + '.history-rpc')
+            previous_reads = len(reads.read_text().splitlines())
             m.control(task, 'resume', '核对原轮次')
             review = wait_state(task, 'review')
             assert review['threadId'] == thread and review['turnId'] == original['id'] and review['turns'] == 1
             assert json.loads(history.read_text()) == [original, *noise]
+            queries = [json.loads(line) for line in reads.read_text().splitlines()[previous_reads:]]
+            assert queries == [
+                dict(method='thread/turns/list', itemsView='full', limit=1),
+                dict(method='thread/turns/list', itemsView='summary', limit=64),
+                dict(method='thread/items/list', turnId=original['id']),
+            ], queries
             m.accept(task)
 
             for goal in ['DROP_COMPLETION', 'DROP_ACTIVE']:
