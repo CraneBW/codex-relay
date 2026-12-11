@@ -2,10 +2,11 @@ import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { deflateRawSync } from 'node:zlib';
 
 const runFile = promisify(execFile);
 const targetFile = fileURLToPath(new URL('./target-runner.cjs', import.meta.url));
-let targetSource;
+let targetProgram;
 export function executionHost(value) {
   if (value == null || value === 'local') return null;
   if (typeof value !== 'string' || value.length > 140 ||
@@ -68,13 +69,17 @@ export function targetCommand(host, cwd, id, epoch, action, targetId = '', attem
   const args = [action, id, String(epoch), cwd, targetId, attempt,
     ...(action === 'run' ? executionAppServerArgs : [])];
   if (!host) return {file:process.execPath, args:['--no-warnings', targetFile, ...args]};
-  targetSource ??= readFileSync(targetFile, 'utf8');
+  if (!targetProgram) {
+    // The same bundled runner is sent on every lease operation. Compress it once per worker.
+    const source = deflateRawSync(readFileSync(targetFile)).toString('base64');
+    targetProgram = `eval(require('node:zlib').inflateRawSync(Buffer.from('${source}','base64')).toString('utf8'))`;
+  }
   const shell = `
 PATH="\${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 export PATH
 if ! command -v node >/dev/null 2>&1; then echo '目标机写租约需要 Node.js 22.13 或更新版本。' >&2; exit 69; fi
 if [ "$1" = run ] && ! command -v "\${CODEX_RELAY_CODEX:-codex}" >/dev/null 2>&1; then echo '目标机找不到 Codex CLI' >&2; exit 69; fi
-exec node --no-warnings -e ${quote(targetSource)} codex-relay-target "$@"`;
+exec node --no-warnings -e ${quote(targetProgram)} codex-relay-target "$@"`;
   return sshExec(host, `/bin/sh -c ${quote(shell)} codex-relay ${args.map(quote).join(' ')}`);
 }
 
