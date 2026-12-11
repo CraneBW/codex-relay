@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "version": "0.4.1",
-  "buildId": "29a1d19575acf85c7a213900a3d25d61fccd4933791f1fd1aa54d7ba27f3e83f",
+  "buildId": "b5bdce6fdf86553a57cb3ffdc3dd621b56500721e7cfd923d5ce72d29e4a039d",
   "files": {
     "README.en.md": "fafa3c3b04b39ccc0488e7abf56ec35dd37f1f9b24d5fcd584e5a8e58f642771",
     "README.md": "f199d8db24747a912f542137343425b50f71c956463f16d92b5307424ee516f8",
@@ -18,7 +18,7 @@
     "docs/demo/03-tests.png": "8ee5465d12fd21ace76928c58754148e37ac5f0da4bc04379b92a871321a0ccf",
     "docs/demo/04-completion.png": "3b66b03b1f2fbdd6413d679d448e9d80179e04eb1dcc818adce3727b1f288122",
     "docs/release.md": "b81a3846ba4eec940d551529675f93be08d6d495cc45eb47d97f88115126a47c",
-    "hooks.json": "17b0e55025d0bbc4920341ad3e70ae2dc1a4b1d81bafd03d2e33b8e3a0269544",
+    "hooks.json": "faebb95553203307987170dbd7a4c304ce85ea96750d97e6b4cf21b8b8fae9d3",
     "mcp_config.json": "78fb6059b34a2f8724def21535ede821e8e33157ce282e0fd06748fe7701ff21",
     "package-lock.json": "25d62c9d4bcecf70405cd3cadc3e665dba29dcc6ec7023adf8506293ae86a056",
     "package.json": "53bf4c15714ac39778aa1c313340d41efda66a6c7a0d003e8271321f1cba62e0",
@@ -40,7 +40,8 @@
     "scripts/package.mjs": "459fe3d80145cc07d4992dcc919f40508282baba889e6e30040d2a4f88bcb531",
     "scripts/recovery.mjs": "486363110965c703aac2de340981713061384b32472b7714bdefb2941e3e65fc",
     "scripts/release-archive.py": "519b66ea0576043639fbe0c7df2413a539044bfe879fa6f38d2c2830e71c771e",
-    "scripts/run-node.sh": "5a52b6a3e8a419cbc35c979b5a71dee3c8d226b5156000638957832c6febad3f",
+    "scripts/run-hook.sh": "51345479e2acbf9d180b3753f930ae31bbc11f04bcf186407c5cb6213fa23fe9",
+    "scripts/run-node.sh": "f268185a9a1c9947c007548ba7bc38dfdcb0a63bceddab3d60e09586056ae312",
     "sidecars/events/rpc.mjs": "215736fcd02a810195cf7d86e797d4408abda352f3b6d967e73765e5d1b06980",
     "sidecars/events/sidecar.json": "100acd149c6510c0bb199d825fff8f146e12e74ae663fb0d23ce4e36110c8716",
     "sidecars/events/worker.mjs": "929c9a42b2fe866f4f4568bb177ebd78de61ce463d3a3372a9a7cc260891afc1",

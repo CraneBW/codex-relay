@@ -68,24 +68,31 @@ function checkHooks(root, env) {
   const key = readFileSync(join(env.CODEX_RELAY_SOCKET_DIR, 'context.key'));
   const hostProof = createHmac('sha256', key).update(JSON.stringify([origin, roots, 'reply-route', replyRoute])).digest('hex');
   const signedContext = { origin, roots, replyRoute, hostProof };
-  const invoke = (command, event) => JSON.parse(success(spawnSync('/bin/sh', ['-c', command], {
-    cwd: root, env, encoding: 'utf8', input: JSON.stringify({ conversationId: origin, workspacePaths: roots, ...event }),
+  const invoke = (command, event, encode = JSON.stringify) => JSON.parse(success(spawnSync('/bin/sh', ['-c', command], {
+    cwd: root, env, encoding: 'utf8', input: encode({ conversationId: origin, workspacePaths: roots, ...event }),
     timeout: 4000,
   })));
-  const invokePreTool = (name, args) => {
+  const invokePreTool = (name, args, encode) => {
     const entry = PreToolUse.find(group => new RegExp(group.matcher).test(name));
     assert.ok(entry, 'registered PreToolUse matcher for ' + name);
-    return invoke(entry.hooks[0].command, { toolCall: { name, args } });
+    return invoke(entry.hooks[0].command, { toolCall: { name, args } }, encode);
   };
   const direct = invokePreTool('mcp_codex_relay_relay_inspect', {});
   assert.deepEqual(direct, { decision: 'allow', overwrite: signedContext });
   const args = { requestKey: 'release-dispatch', title: 'Packaged dispatch', goal: 'HOLD release test',
     mode: 'read', cwd: env.HOME, origin: 'overwritten' };
-  const lazy = invokePreTool('call_mcp_tool', {
+  const brokerArgs = {
     ServerName: 'codex-relay_relay', ToolName: 'relay_dispatch', Arguments: JSON.stringify(args),
-  });
+  };
+  const lazy = invokePreTool('call_mcp_tool', brokerArgs);
   assert.equal(lazy.decision, 'allow');
   assert.deepEqual(JSON.parse(lazy.overwrite.Arguments), { ...args, ...signedContext });
+  assert.deepEqual(invokePreTool('call_mcp_tool', brokerArgs, event =>
+    JSON.stringify(event, null, 2).replace('codex-relay_relay', '\\u0063odex-relay_relay')), lazy);
+  assert.deepEqual(invokePreTool('call_mcp_tool', {
+    ...brokerArgs, ServerName: '"co\\u0064ex-relay_relay"',
+  }), lazy);
+  assert.deepEqual(invokePreTool('call_mcp_tool', { ...brokerArgs, ServerName:'other_relay' }), { decision:'allow' });
   assert.deepEqual(invoke(Stop[0].command, { hookEventName: 'Stop', terminationReason: 'NO_TOOL_CALL',
     fullyIdle: true, executionNum: 0 }), { decision: 'stop' });
   return {

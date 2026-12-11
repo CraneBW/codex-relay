@@ -2,13 +2,15 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-const script = fileURLToPath(new URL('../scripts/handoff.mjs', import.meta.url));
+const repo = fileURLToPath(new URL('../', import.meta.url));
+const hooks = JSON.parse(readFileSync(join(repo, 'hooks.json'), 'utf8'));
+const [stopCommand, ...stopArgs] = hooks['codex-relay-context'].Stop[0].command.split(/\s+/);
 const standalone = new URL('./standalone-node.mjs', import.meta.url).href;
 const origin = 'ec33ebf9-0cba-4100-8142-c61503f6c587';
 const roots = ['/workspace/project'];
@@ -43,8 +45,10 @@ async function fixture(t, reply) {
   server.listen(join(dir, 'events.sock'));
   await once(server, 'listening');
   return { calls, run: (event, replyRoute = '') => new Promise((resolve, reject) => {
-    const child = execFile(process.execPath, ['--import', standalone, script], {
-      env: { ...process.env, CODEX_RELAY_SOCKET_DIR: dir, CODEX_RELAY_REPLY_ROUTE: replyRoute }, timeout: 3000,
+    const child = execFile(stopCommand, stopArgs, {
+      cwd: repo, timeout: 3000, env: { ...process.env, PATH: dirname(process.execPath) + ':' + process.env.PATH,
+        NODE_OPTIONS: ((process.env.NODE_OPTIONS || '') + ' --import=' + standalone).trim(),
+        CODEX_RELAY_SOCKET_DIR: dir, CODEX_RELAY_REPLY_ROUTE: replyRoute },
     }, (error, stdout, stderr) => {
       if (error) reject(error);
       else {
@@ -97,6 +101,15 @@ test('Stop reports an explicit quota error and always allows that turn to end', 
 
   assert.deepEqual(await run({ ...quota, modelName: undefined, error: 'QUOTA_EXHAUSTED' }), { decision: 'stop' });
   assert.deepEqual(calls[2].args.evidence, { model: null, resetAt: null });
+});
+
+test('the installed Stop hook forwards an escaped idle event and a mixed-case error', async t => {
+  const reason = '已发现待核对的结果。';
+  const { calls, run } = await fixture(t, { reason });
+  const escaped = JSON.stringify(idle, null, 2).replace('NO_TOOL_CALL', '\\u004eO_TOOL_CALL');
+  assert.deepEqual(await run(escaped), { decision:'continue', reason });
+  assert.deepEqual(await run({ ...idle, terminationReason:'eRrOr', fullyIdle:false }), { decision:'stop' });
+  assert.deepEqual(calls.map(call => call.args.kind), ['idle', 'error']);
 });
 
 test('Stop allows the host to finish when the worker is unresponsive or input is malformed', async t => {

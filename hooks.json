@@ -2,9 +2,12 @@
   "codex-relay-context": {
     "enabled": true,
     "PreToolUse": [{
-      "matcher": "^(call_mcp_tool|(relay_|mcp_.*codex[-_]relay.*_relay_)(dispatch|discuss|control|inspect|adopt))$",
+      "matcher": "^(relay_|mcp_.*codex[-_]relay.*_relay_)(dispatch|discuss|control|inspect|adopt)$",
       "hooks": [{"type": "command", "command": "/bin/sh ./scripts/run-node.sh ./scripts/context.mjs"}]
+    }, {
+      "matcher": "^call_mcp_tool$",
+      "hooks": [{"type": "command", "command": "/bin/sh ./scripts/run-hook.sh ./scripts/context.mjs"}]
     }],
-    "Stop": [{"type": "command", "command": "/bin/sh ./scripts/run-node.sh ./scripts/handoff.mjs", "timeout": 2}]
+    "Stop": [{"type": "command", "command": "/bin/sh ./scripts/run-hook.sh ./scripts/handoff.mjs", "timeout": 2}]
   }
 }
