@@ -96,11 +96,11 @@ export const worktree = {
     return operation;
   },
 
-  acceptanceResult(task, wait) {
+  acceptanceResult(task, options) {
     const operation = this.queueAcceptance(task);
-    if (wait !== false) return operation;
+    if (options.waitForMerge !== false) return operation.then(done => this.controlResult(done, options));
     void operation.catch(() => {}); // Errors and the operation ID are available through relay_inspect.
-    return this.store.view(task, true);
+    return this.controlResult(task, options);
   },
 
   async finishAcceptance(id) {
@@ -137,6 +137,6 @@ export const worktree = {
     this.store.log(done, 'accepted', done.current);
     this.store.persist(done);
     await this.cleanupAcceptedWorktree(done);
-    return this.store.view(done, true);
+    return this.store.tasks.get(id);
   },
 };

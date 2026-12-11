@@ -20,7 +20,7 @@ def main():
         notice(task,n,timeout=260); b=m.inspect(task)
         assert a["threadId"]==b["threadId"] and b["status"]=="review",b["result"]
         m.review(task)
-        c=m.control(task,"accept","综合结论：对同一材料做配对比较，并保留改变方向的样例。")
+        c=m.control(task,"accept","综合结论：对同一材料做配对比较，并保留改变方向的样例。",include=["discussion"])
         assert len(c["discussion"])==5 and set(PROJECT.iterdir())=={source}
         print("Astra round 2",b["result"]["summary"],flush=True)
         print("PASS real Astra Max, 2 read-only rounds in same thread and 5 attributed messages",flush=True)

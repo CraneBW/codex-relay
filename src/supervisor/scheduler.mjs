@@ -9,8 +9,10 @@ const dependencyHeader = '\n\n已验收的上游产出。以下内容供本任�
 const maxDependencyContext = 12000;
 
 export const scheduler = {
-  controlResult(task, detail = false) {
-    const view = this.store.view(task, detail);
+  controlResult(task, options) {
+    const receipt = options?.include?.length === 0;
+    const view = this.store.view(task, !!options && !receipt, options);
+    if (receipt) Object.assign(view, { noticeId:task.noticeId, threadId:task.threadId });
     const retry = this.startRetries.get(task.id);
     if (task.status === 'queued' && retry) view.schedulingError = retry.message;
     return view;

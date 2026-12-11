@@ -6,7 +6,7 @@ from probe import ENV, MCP as ProbeMCP, NOTICES, ORIGIN, PROJECT, ROOT, TEMP, me
 
 class MCP(ProbeMCP):
     def call(self, name, args):
-        if name == "relay_inspect" and args.get("id") and "include" not in args:
+        if name in {"relay_inspect", "relay_control"} and args.get("id") and "include" not in args:
             args = {**args, "include": ["full"]}
         return super().call(name, args)
 
@@ -1413,6 +1413,12 @@ def check_telemetry(m):
             assert persisted[key] == second[key]
         assert 'diff' not in persisted
         assert db.execute('SELECT diff FROM task_diffs WHERE id=?', (task,)).fetchone() == (second['diff'],)
+    review = m.review(task, expected_notice=second['noticeId'])
+    signed = m.scoped_args('relay_control', dict(id=task, action='accept', note='已核对变更与用量记录',
+                            expectedNotice=review['noticeId']), ORIGIN)
+    receipt = m.req('tools/call', {'name':'relay_control', 'arguments':signed})['structuredContent']
+    assert receipt['status'] == 'done' and receipt['threadId'] == second['threadId']
+    assert {'result', 'diff', 'goal', 'commands', 'events', 'discussion'}.isdisjoint(receipt)
     large = m.scoped('relay_dispatch', dict(requestKey='telemetry-large', title='telemetry-large',
         cwd=str(large_cwd), goal='BLOCK TELEMETRY_LARGE', graphId='telemetry', difficulty='browser'))['id']
     notice(large, timeout=8)

@@ -36,6 +36,7 @@ const timeouts = {
   commandTimeoutMs: z.number().int().nonnegative().optional().describe('单条运行中命令无输出或状态更新的超时，单位毫秒。0 关闭，省略时沿用上轮或使用 worker 默认值。'),
   timeoutMs: z.number().int().min(1).optional().describe('单轮总执行时长上限，单位毫秒。续跑省略时沿用上轮，首次派单省略时不限。'),
 };
+const reportSections = z.array(z.enum(['goal','diff','activity','discussion','full'])).max(5).default([]);
 
 export const relayTools = {
   dispatch: {
@@ -62,7 +63,7 @@ export const relayTools = {
       review:z.boolean().optional().describe('由当前负责的主对话开始核对。编码任务使用 true 和当前事件 expectedNotice 开始逐项验收，Astra 讨论交回后使用 true 开始审核。'),
       waitForUser:z.boolean().optional().describe('用户指定亲自验收时，与 review: true 和当前 expectedNotice 一起传 true 暂停催办。传 false 恢复主对话审核。'),
       acknowledge:z.boolean().optional().describe('负责的对话开始处理阻塞或子代理讨论回报时使用 true，并提供该任务当前的 expectedNotice。'),
-      include:z.array(z.enum(['goal','diff','activity','discussion','full'])).max(5).default([])
+      include:reportSections
         .describe('默认返回结论、证据、变更文件和末条命令状态。按需附加任务原文、补丁、日志、讨论记录或全部详情。'),
       expectedNotice:taskId.optional().describe('从通知进入时可填写当前事件 ID。'), ...discussionWindow,
     },
@@ -77,6 +78,7 @@ export const relayTools = {
       mergeStrategy: z.enum(['merge','skip']).optional().describe('仅用于 Worktree 任务的 accept。默认 merge，冲突时保持 review 并交由反重力处理。skip 只验收，保留副本至保留期清理。'),
       delegate:z.enum(['subagent']).optional().describe('主对话续跑讨论时可传入，等待直系子代理 claim 后在同一 Astra 会话追问。'),
       note: z.string().max(10000).optional(), expectedNotice: z.string().uuid().optional().describe('从通知操作任务时填写通知事件 ID。'),
+      include:reportSections.describe('默认返回操作回执。按需附加 goal、diff、activity、discussion 或 full。'),
       difficulty: z.enum(difficulties).optional().describe('用于编码续跑。省略时保留上一轮难度。' + codingRoutes),
       model: z.enum(codingModels).optional().describe('resume 独立指定下一轮模型。编码任务可指定 gpt-6.2-astra（Astra Max）。省略时按新难度取默认模型，未改难度时沿用上一轮。讨论任务固定使用 gpt-6.2-astra。'),
       effort: z.enum(efforts).optional().describe('resume 独立指定下一轮思考等级。编码任务省略时按新难度取默认等级，未改难度时沿用上一轮。' + effortLimit + ' Astra 讨论固定 max。'),

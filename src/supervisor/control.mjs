@@ -125,7 +125,7 @@ export const control = {
     }
     if (this.acceptances.has(t.id)) {
       if (a.action === 'accept' && a.mergeStrategy !== 'skip' && a.expectedNotice === t.noticeId)
-        return this.acceptanceResult(t, a.waitForMerge);
+        return this.acceptanceResult(t, a);
       throw Error('这项工作树验收正在进行，请用 relay_inspect 查看操作状态。');
     }
     if (t.worktreeAcceptance?.releasePending) {
@@ -136,13 +136,13 @@ export const control = {
     if (t.worktreeAcceptance?.status === 'running') {
       if (a.action !== 'accept' || a.mergeStrategy === 'skip' || a.expectedNotice !== t.noticeId)
         throw Error('上次工作树验收需要恢复，请使用原事件重新提交验收。');
-      return this.acceptanceResult(this.newAcceptanceAttempt(t, t.worktreeAcceptance.note), a.waitForMerge);
+      return this.acceptanceResult(this.newAcceptanceAttempt(t, t.worktreeAcceptance.note), a);
     }
     const live = t, run = this.runs.get(t.id);
     t = taskDraft(live);
     if (a.action === 'claim') {
       if (terminal.has(t.status)) throw Error('讨论已结束，无法认领。');
-      if (t.delegateOrigin === caller) return this.store.view(t, true);
+      if (t.delegateOrigin === caller) return this.controlResult(t, a);
       claimDiscussion(this, t, a, caller);
     } else if (a.action === 'handover') {
       handoverDiscussion(this, t, a, caller, main);
@@ -201,7 +201,7 @@ export const control = {
       if (!(['host', 'blocked', 'waiting_user', 'review'].includes(t.status) || reopening && t.threadId) || !a.note?.trim())
         throw Error('继续任务需要原任务和具体的新线索或用户答复。');
       if (a.resumeIntent === 'recover' && ['done', 'review'].includes(t.status) && !needsReconciliation(t))
-        return this.store.view(t, true);
+        return this.controlResult(t, a);
       if (a.replyRoute) {
         if (main) t.replyRoute ??= a.replyRoute;
         else t.delegateReplyRoute ??= a.replyRoute;
@@ -287,7 +287,7 @@ export const control = {
       }
       if (t.worktree && a.mergeStrategy !== 'skip') {
         const accepting = this.newAcceptanceAttempt(t, a.note);
-        return this.acceptanceResult(accepting, a.waitForMerge);
+        return this.acceptanceResult(accepting, a);
       }
       const accepted = { ...t, events: [...t.events] };
       if (discussion) { accepted.delegateOrigin = null; accepted.awaitingDelegate = false; }
@@ -299,6 +299,6 @@ export const control = {
       if (accepted.targetReleasePending) void this.releaseTarget(accepted);
       this.schedule();
     } else throw Error('未知操作。');
-    return this.controlResult(live, true);
+    return this.controlResult(live, a);
   },
 };
