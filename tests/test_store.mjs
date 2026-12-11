@@ -59,10 +59,12 @@ test('cold history stays lossless through reload, failed writes, adoption and re
   const goal = '原始目标\0\ud800';
   const command = { id:'command', status:'completed', output:'日志\0\ud800' };
   const events = [{ kind:'accepted', time:'2026-01-15T12:00:00Z', text:'已核对' }];
-  const record = task({ status:'done', goal, prompt:'原生轮次输入', commands:[command], command, events });
+  const result = { outcome:'done', summary:'已完成', evidence:'证据\0\ud800', next:'核对' };
+  const record = task({ status:'done', goal, prompt:'原生轮次输入', commands:[command], command, events, result });
   store.persist(record);
   assert.equal(record.goal, undefined);
   assert.equal(record.events, undefined);
+  assert.equal(record.result, undefined);
   store.close();
 
   const reopened = f.open();
@@ -71,16 +73,20 @@ test('cold history stays lossless through reload, failed writes, adoption and re
   assert.equal(reopened.readGoal(cold), goal);
   assert.deepEqual(detail().commands, [command]);
   assert.deepEqual(detail().events, events);
+  assert.deepEqual(detail().result, result);
   assert.throws(() => reopened.persist({ ...cold, origin:null }));
   assert.deepEqual(detail().command, command);
+  assert.deepEqual(reopened.readResult(cold), result);
 
   reopened.adoptTasks([cold], 'new-origin');
   assert.equal(reopened.view(cold, true, { include:[] }).command.id, command.id);
-  const next = { ...cold, status:'queued' };
+  assert.deepEqual(reopened.view(cold, true, { include:[] }).result, result);
+  const next = { ...cold, status:'queued', result:null };
   reopened.log(next, 'host', '请复核');
   reopened.persist(next);
   assert.equal(cold.goal, goal);
   assert.equal(cold.prompt, '原生轮次输入');
+  assert.equal(cold.result, null);
   assert.deepEqual(cold.commands, [command]);
   assert.deepEqual(cold.events.slice(-3).map(event => event.kind), ['accepted', 'adopted', 'host']);
 });
@@ -175,7 +181,7 @@ test('discussion conclusion comes from the completed round and retains the actor
   store.persist(record, false, { key:'current/question', actor:'main', speaker:'反重力', text:'这次的复核问题' });
   const selected = () => store.board({ selected:record.id, discussionLimit:1 }).selected;
   assert.equal(selected().discussionConclusion, null);
-  assert.equal(selected().result.summary, record.result.summary);
+  assert.equal(selected().result.summary, '本轮 Astra 的建议');
 
   store.log(record, 'accepted', '旧版数据中的最终验收备注');
   store.persist(record);

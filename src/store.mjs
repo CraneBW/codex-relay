@@ -17,7 +17,7 @@ const defaultDiscussionLimit = 8;
 const maxDiscussionLimit = 100;
 const discussionColumns = "message_key AS messageKey, speaker, body, at, CASE WHEN speaker='Astra Max' THEN 'astra' ELSE actor END AS actor";
 const previewFlushDelays = [250, 1000, 4000];
-const historyFields = ['goal', 'prompt', 'events', 'commands', 'command'];
+const historyFields = ['goal', 'prompt', 'events', 'commands', 'command', 'result'];
 export const clip = (value, size = 2400) => String(value ?? '').slice(0, size);
 export const tail = (value, size = 2400) => String(value ?? '').slice(-size);
 export const now = () => new Date().toISOString();
@@ -169,6 +169,7 @@ export class Store {
   #history = new WeakMap();
   #selectHistory;
   #selectGoal;
+  #selectResult;
   #historyView;
   #derived = new WeakMap();
   #indexed = new WeakMap();
@@ -406,6 +407,12 @@ export class Store {
     if (Object.hasOwn(task, 'goal') || !this.#history.has(this.tasks.get(task.id))) return task.goal;
     const row = (this.#selectGoal ??= this.db.prepare("SELECT body->'$.goal' AS goal FROM tasks WHERE id=?")).get(task.id);
     return row?.goal ? JSON.parse(row.goal) : undefined;
+  }
+
+  readResult(task) {
+    if (Object.hasOwn(task, 'result') || !this.#history.has(this.tasks.get(task.id))) return task.result;
+    const row = (this.#selectResult ??= this.db.prepare("SELECT body->'$.result' AS result FROM tasks WHERE id=?")).get(task.id);
+    return row?.result ? JSON.parse(row.result) : undefined;
   }
 
   #writeSnapshot(task) {
@@ -1085,7 +1092,7 @@ export class Store {
       threadId: task.threadId, upstreams, downstreams: downstreams.map(reference),
       ...(task.template ? { acceptanceCriteria: task.acceptanceCriteria } : {}),
       ...(task.originalOrigin ? { originalOrigin: task.originalOrigin, adoptedAt: task.adoptedAt } : {}),
-      result: task.result, ...activity, noticeId: task.noticeId, ...transcript,
+      result: history ? history.result : this.readResult(task), ...activity, noticeId: task.noticeId, ...transcript,
       ...(task.kind === 'discussion' ? { discussionConclusion:this.#discussionConclusion(task, history) } : {}),
       handoff: task.handoff || null,
       deliveryError: task.deliveryError || '', turnId: task.turnId, turns: task.turns ?? null,

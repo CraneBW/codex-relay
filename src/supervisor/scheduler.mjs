@@ -151,11 +151,12 @@ export const scheduler = {
     if (!t.dependsOn?.length) return '';
     const sources = t.dependsOn.map(id => {
       const upstream = this.store.tasks.get(id);
-      const source = { 节点: clip(executionText(taskLabel(upstream)), 160), 结论: clip(executionText(upstream.result?.summary), 1200),
-        证据: clip(executionText(upstream.result?.evidence), 1600), 验收结论: clip(executionText(upstream.current), 1000) };
+      const result = this.store.readResult(upstream);
+      const source = { 节点: clip(executionText(taskLabel(upstream)), 160), 结论: clip(executionText(result?.summary), 1200),
+        证据: clip(executionText(result?.evidence), 1600), 验收结论: clip(executionText(upstream.current), 1000) };
       if (upstream.host) source.执行位置 = executionLocation(upstream);
       if (upstream.kind === 'discussion') {
-        source.分歧与限制 = clip(executionText(upstream.result?.disagreement), 1000);
+        source.分歧与限制 = clip(executionText(result?.disagreement), 1000);
         source.子代理交接纪要 = clip(executionText(upstream.handoff?.note), 1000);
       }
       return Object.fromEntries(Object.entries(source).filter(([, value]) => value));
