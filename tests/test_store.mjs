@@ -292,6 +292,51 @@ test('streamed diff stays separate through reopen and authoritative writes', t =
   assert.equal(recovered.readDiff(loaded), finalDiff);
 });
 
+test('output checkpoints preserve changed metadata, exact output and later handoff across reopen', t => {
+  t.mock.timers.enable({ apis:['setTimeout'] });
+  const f = fixture(t), store = f.open();
+  const command = { id:'in-progress', status:'inProgress', output:'初始\0\ud800' };
+  const record = task({ status:'running', goal:'初始目标', prompt:'初始目标', commands:[command], command });
+  const flush = () => t.mock.timers.tick(250);
+  const row = store.db.prepare('SELECT body FROM tasks WHERE id=?');
+  const saved = () => JSON.parse(row.get(record.id).body);
+  store.persist(record);
+  store.appendCommandOutput(record, command, '\n第一段');
+  flush();
+  store.appendCommandOutput(record, command, '\n第二段');
+  flush();
+  assert.equal(saved().commands[0].output, '初始\0\ud800\n第一段\n第二段');
+  assert.equal(saved().goal, record.goal);
+
+  store.appendCommandOutput(record, command, '\n第三段');
+  record.current = '最新模型进度';
+  record.usage = { inputTokens:25 };
+  store.preview(record);
+  store.appendCommandOutput(record, command, '\n第四段');
+  flush();
+  assert.equal(saved().current, record.current);
+  assert.deepEqual(saved().usage, record.usage);
+  assert.equal(saved().commands[0].output, command.output);
+
+  store.adoptTasks([record], 'next-owner');
+  store.appendCommandOutput(record, command, '\n第五段');
+  flush();
+  assert.equal(saved().origin, 'next-owner');
+  store.appendCommandOutput(record, command, '\n交付前最后一段');
+  record.status = 'review';
+  store.persist(record, true);
+  const event = record.noticeId, committed = store.revision;
+  flush();
+  assert.equal(store.revision, committed);
+  store.close();
+
+  const loaded = f.open().tasks.get(record.id);
+  assert.deepEqual(loaded.command, command);
+  assert.equal(loaded.command, loaded.commands[0]);
+  assert.equal(loaded.noticeId, event);
+  assert.equal(loaded.status, 'review');
+});
+
 test('legacy inline patches remain readable and move on the next durable write', t => {
   const f = fixture(t);
   const store = f.open(), record = task({ status:'review' });

@@ -373,10 +373,7 @@ export const execution = {
       const ongoing = run.activeCommands.get(p.itemId);
       ongoing?.timer?.refresh();
       const command = ongoing?.command || t.commands.find(command => command.id === p.itemId);
-      if (command) {
-        command.output = tail(command.output + p.delta);
-        this.store.preview(t);
-      }
+      if (command) this.store.appendCommandOutput(t, command, p.delta);
       return;
     }
     if (!['item/started', 'item/completed'].includes(method) &&

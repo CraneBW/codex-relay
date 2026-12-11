@@ -158,6 +158,7 @@ function checkpointBody(task) {
 export class Store {
   #syncMode = 'FULL';
   #previewFailures = new Map();
+  #previewPrefixes = new WeakMap();
   #persisted = new WeakMap();
   #diffs = new WeakMap();
   #patchSources = new Map();
@@ -409,6 +410,21 @@ export class Store {
     return { ...details, ...task };
   }
 
+  #checkpoint(task, live, streaming) {
+    if (!streaming || !Array.isArray(task.commands) || task.command !== task.commands.at(-1)) {
+      this.#previewPrefixes.delete(live);
+      return checkpointBody(task);
+    }
+    let prefix = this.#previewPrefixes.get(live);
+    if (prefix === undefined) {
+      // stdout changes only the retained commands. Leave their JSON at the end of
+      // the existing record so unchanged task metadata can be reused.
+      prefix = JSON.stringify({ ...task, updated:undefined, command:undefined, commands:undefined }).slice(0, -1);
+      this.#previewPrefixes.set(live, prefix);
+    }
+    return prefix + ',"updated":' + JSON.stringify(task.updated) + ',"commands":' + JSON.stringify(task.commands) + '}';
+  }
+
   #rememberCommit(task) {
     this.#persisted.set(task, { version:(this.#persisted.get(task)?.version ?? 0) + 1,
       status:task.status, noticeId:task.noticeId, delivery:task.delivery, lease:task.lease,
@@ -504,7 +520,7 @@ export class Store {
     const diffSource = this.#writeDiff(task);
     (this.#upsertTask ??= this.db.prepare(
       'INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET origin=excluded.origin, request_key=excluded.request_key, body=excluded.body'
-    )).run(task.id, task.origin, task.requestKey, checkpointBody(task));
+    )).run(task.id, task.origin, task.requestKey, this.#checkpoint(task, live, streaming && diffSource === undefined));
     if (!streaming) {
       (this.#deleteNotices ??= this.db.prepare('DELETE FROM notices WHERE task_id=? AND (id IS NOT ? OR status<>?)'))
         .run(task.id, task.noticeId ?? null, task.status);
@@ -634,7 +650,7 @@ export class Store {
         }
         const draft = this.#writeSnapshot(task);
         diffSources.set(task.id, this.#writeDiff(draft));
-        upsert.run(task.id, task.origin, task.requestKey, checkpointBody(draft));
+        upsert.run(task.id, task.origin, task.requestKey, this.#checkpoint(draft, task, false));
       }
       this.db.exec('COMMIT');
     } catch (error) {
@@ -665,6 +681,16 @@ export class Store {
   }
 
   preview(task) {
+    this.#previewPrefixes.delete(task);
+    this.#queuePreview(task);
+  }
+
+  appendCommandOutput(task, command, delta) {
+    command.output = tail(command.output + delta);
+    this.#queuePreview(task);
+  }
+
+  #queuePreview(task) {
     // Batch streaming stdout. Command completion, ownership and notices still commit immediately.
     this.#invalidateView(task);
     if (this.previewTimers.has(task.id)) return;
@@ -703,6 +729,7 @@ export class Store {
 
   log(task, kind, text) {
     if (!text) return;
+    this.#previewPrefixes.delete(task);
     if (!task.events && this.#history.has(this.tasks.get(task.id))) task.events = this.#readHistory(task).events;
     (task.events ??= []).push({ time: now(), kind, text: clip(text) });
     if (task.events.length > 36) task.events.shift();
