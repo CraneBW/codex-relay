@@ -22,7 +22,7 @@
 4. 完成与阻塞先提交状态和 outbox，再按投递路由发送给原对话或显式接管后的对话。通知包含任务 ID 和事件 ID。当前纳入验收的事件与实际核对依据共同决定能否通过验收。
 5. 任务详情默认返回结论、证据、变更文件和末条命令状态。审核需要的补丁、日志、原文和讨论记录可在同一次读取时指定。成组回传用一次 `relay_inspect(items)` 打开审核。逐笔核对后，可用同一次 `relay_control(action: 'accept', items)` 提交每笔的事件和依据。工作树合并在后台按仓库排队。Astra 的专用审核提示词在负责的主对话开始审核时读取，同批共享一份。
 
-已经接入回传的宿主在收到交付或阻塞时唤醒负责的对话。依赖结果时，提供 `relay_wait` 的桌面接入和私有网关可以在当前轮等待指定任务，单次上限 18 秒。超时后执行端继续运行。需要在对话空闲时自动开新一轮的客户端应接入宿主回传。Community 和 DSH 的真实空闲验收记录见 [Relay 故障回归](relay-incidents.md#chatgpt-community-与-dsh-空闲自动验收实测)。
+已经接入回传的宿主在收到交付或阻塞时唤醒负责的对话。发单对话可以先做别的事或结束当前轮。当前轮依赖结果时，Community 和私有网关的 `relay_wait` 在后台订阅该任务的变化，单次上限 18 秒。超时后执行端继续运行。仅注册 MCP 工具的客户端需要另接宿主回传才能自动开启下一轮。Community 和 DSH 的真实空闲验收记录见 [Relay 故障回归](relay-incidents.md#chatgpt-community-与-dsh-空闲自动验收实测)。
 
 ## 如何复现
 
@@ -281,6 +281,34 @@ python3 -B tests/benchmark_mcp_receipts.py --checkout /path/to/candidate --encod
 python3 -B tests/benchmark_mcp_receipts.py --checkout /path/to/candidate --encoding o200k_base
 python3 -B tests/evaluate_mcp_receipts.py --checkout /path/to/baseline
 python3 -B tests/evaluate_mcp_receipts.py --checkout /path/to/candidate
+~~~
+
+### 审核证据与批量落库
+
+`f885bd4` 在校验负责对话和事件并处理请求后、写出 worker 回执前，整理发给模型的审核字段。普通交付保留目标与执行范围、结果与证据、变更路径、命令摘要和本次通知。阻塞原因、Astra 结论与分歧也随对应任务回传。同批审核共用一份 Astra 审核指南。显式详情、补丁和合并异常由完整格式返回。与旧 worker 通信时由客户端整理原格式回执，兼容入口继续返回完整数据。
+
+在 Mac 上用 Antigravity 插件 MCP 配置、真实 worker 和隔离 SQLite 做三对对照，通过 Unix 套接字转发器计量实际回执。批次含 6 张普通交付、1 张阻塞和 1 张 Astra 讨论。表中为 `e92f673` → `748dbd2` 的中位数。Token 仅根据 MCP 结构化正文用 `o200k_base` 估算。
+
+| 回执 | Worker 回执 B | MCP 完整响应 B | MCP 结构化正文 B | 估算 Token |
+| --- | ---: | ---: | ---: | ---: |
+| 派单 | 1,195 → 444 | 967 → 967 | 410 → 410 | 132 → 134 |
+| 单笔审核 | 2,325 → 975 | 4,972 → 2,096 | 2,305 → 940 | 797 → 343 |
+| 成组打开 8 笔 | 19,471 → 8,545 | 41,190 → 18,140 | 19,451 → 8,510 | 6,715 → 3,114 |
+| 显式完整详情 | 3,152 → 3,152 | 6,740 → 6,740 | 3,132 → 3,132 | 1,078 → 1,074 |
+| 验收完成 | 1,521 → 196 | 434 → 434 | 161 → 161 | 86 → 81 |
+
+批量审核的 worker 回执字节下降 56.1%，正文估算 Token 下降 53.6%。UUID 和时间戳会使等长正文的估算 Token 略有波动。用实际 CLI 0.172.0 和 GPT‑6.2 Sol（low）各回放一次真实 MCP 捕获记录。两组均通过派单、审核、验收、同会话续跑、过期事件五项判断。输入 Token 为 18,008 → 17,562，输出为 375 → 385，缓存读写均为零。隔离夹具执行工具与状态流转，真实模型只读取捕获的记录。
+
+`748dbd2` 将同批已通过身份和事件校验的审核打开状态一起提交。SQLite 拒绝批次写入时，事务回滚后逐笔保存，健康任务继续，拒写和过期任务保留各自的错误。真实 SQLite 触发器回归核对了失败后的状态、重新打开数据库和重试。以 `f885bd4` 为基线隔离测量本改动，三组各 201 次、每次 8 张，单次事务提交稳定为 8 → 1。P50 / P95 / P99 为 0.385 / 0.618 / 1.195 → 0.195 / 0.372 / 0.886 ms。每组只计审核调用的 CPU 时间为 69.52 → 43.63 ms。
+
+普通 MCP 兼容入口两组各完成 3 轮 32 张夹具单，均为 96/96，包含通知、成组审核和验收。整组耗时 6.385 → 6.473 s，原格式回传字节相同。上述时延收益来自独立的审核数据库测量。
+
+~~~sh
+python3 -B tests/benchmark_review_protocol.py --checkout /path/to/baseline --encoding o200k_base --count 8
+python3 -B tests/benchmark_review_protocol.py --checkout /path/to/candidate --encoding o200k_base --count 8
+node tests/benchmark_review_transactions.mjs /path/to/f885bd4 8 201
+node tests/benchmark_review_transactions.mjs /path/to/candidate 8 201
+python3 -B tests/benchmark_lifecycle.py --checkout /path/to/candidate --case parallel --count 32 --rounds 3 --group-review --group-accept
 ~~~
 
 ### 明确指定的只读输入
