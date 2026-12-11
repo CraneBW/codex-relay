@@ -345,14 +345,20 @@ test('rollback rejects a legacy archive whose receipt omitted its declared Stop 
   { skip: !previousArchive }, t => {
     const f = fixture(t);
     const old = extract(previousArchive, join(f.dir, 'old'));
-    if (json(join(old, 'hooks.json'))['codex-relay-context'].Stop?.length) {
+    const hooks = json(join(old, 'hooks.json'));
+    const group = hooks['codex-relay-context'];
+    if (group.Stop?.length) {
       t.skip('the previous release already declares the Stop hook');
       return;
     }
-    cpSync(join(f.source, 'hooks.json'), join(old, 'hooks.json'));
+    // Alter only the legacy Stop entry. Its launcher is present, while its handler is absent.
+    group.Stop = [{ hooks:[{ type:'command', command:'/bin/sh ./scripts/run-node.sh ./scripts/handoff.mjs' }] }];
+    put(old, 'hooks.json', JSON.stringify(hooks));
     success(f.install(old));
     assert.equal(existsSync(join(f.installed, 'scripts/handoff.mjs')), false);
-    assert.ok(!Object.hasOwn(json(join(f.installed, receipt)), 'scripts/handoff.mjs'));
+    const oldFiles = json(join(f.installed, receipt));
+    assert.ok(Object.hasOwn(oldFiles, 'scripts/run-node.sh'));
+    assert.ok(!Object.hasOwn(oldFiles, 'scripts/handoff.mjs'));
     success(f.install());
     const rollback = f.install(f.source, ['--rollback']);
     assert.equal(rollback.status, 1, rollback.stdout);
