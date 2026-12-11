@@ -100,6 +100,35 @@ function refuseUpdate(store, faultId, status) {
   return () => store.db.exec('DROP TRIGGER refuse_control');
 }
 
+test('opening a review group rolls back a refused row and still opens healthy members', async t => {
+  const f = fixture(t);
+  const ids = [];
+  for (const [key, outcome] of [['ready','done'], ['block','blocked'], ['stale','done']]) {
+    const { id } = await f.dispatch(key, { mode:'read' });
+    f.supervisor.finish(id, outcome);
+    ids.push(id);
+  }
+  const [ready, block, stale] = ids;
+  const context = { origin, roots:[f.dir], hostProof:sign(origin, [f.dir]), include:[] };
+  const review = id => ({ id, expectedNotice:f.inspect(id).noticeId, action:'review' });
+  const acknowledge = { ...review(block), action:'acknowledge' };
+  const before = f.snapshot([block, stale]);
+  const allow = refuseUpdate(f.store, block, 'blocked');
+  try {
+    const { tasks } = f.supervisor.inspect({ ...context,
+      items:[review(ready), acknowledge, { ...review(stale), expectedNotice:randomUUID() }] });
+    assert.equal(tasks[0].task.handoffState, 'started');
+    assert.equal(tasks[0].task.noticeId, review(ready).expectedNotice);
+    assert.match(tasks[1].error, /control write refused/);
+    assert.match(tasks[2].error, /通知已过期/);
+    assert.deepEqual(f.snapshot([block, stale]), before);
+    assert.deepEqual(f.reopened([block, stale]), before);
+    assert.equal(f.reopened([ready])[0].task.handoffState, 'started');
+  } finally { allow(); }
+  const retried = f.supervisor.inspect({ ...context, items:[acknowledge, review(stale)] });
+  assert.deepEqual(retried.tasks.map(row => [row.id, row.task.handoffState]), [[block, 'started'], [stale, 'started']]);
+});
+
 async function checkRefusedControl(f, ids, faultId, status, control) {
   const before = f.snapshot(ids);
   const revision = f.store.revision;

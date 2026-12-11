@@ -17,27 +17,51 @@ export const inspection = {
         throw Error('items 需要 1 至 10 笔不同任务，每笔须带当前通知事件和处理操作。');
       let cachedGuide, reviewPrompt;
       const loadGuide = () => cachedGuide ??= readReviewPrompt();
-      const tasks = a.items.map(({ id, expectedNotice, action }) => {
+      const rows = a.items.map(({ id, expectedNotice, action }) => {
         try {
-          const { reviewPrompt:guide, ...task } = this.inspectTask({ ...a, id, expectedNotice, [action]:true }, caller, loadGuide);
-          if (guide) reviewPrompt = guide;
-          return { id, task };
+          return { id, prepared:this.prepareInspection({ ...a, id, expectedNotice, [action]:true }, caller, loadGuide) };
         } catch (error) {
           return { id, error:error.message };
+        }
+      });
+      const writes = rows.filter(row => row.prepared?.change);
+      try {
+        const committed = this.store.persistAll(writes.map(({ prepared }) => prepared.change));
+        committed.forEach((task, index) => { writes[index].prepared.task = task; });
+      } catch (error) {
+        if (!Number.isInteger(error.errcode)) throw error;
+        // A rolled-back SQLite write must not prevent a healthy member from opening.
+        for (const row of writes) {
+          try { [row.prepared.task] = this.store.persistAll([row.prepared.change]); }
+          catch (failure) { row.error = failure.message; }
+        }
+      }
+      const tasks = rows.map(({ id, prepared, error }) => {
+        if (error !== undefined) return { id, error };
+        try {
+          const { reviewPrompt:guide, ...task } = this.inspectionResult(prepared);
+          if (guide) reviewPrompt = guide;
+          return { id, task };
+        } catch (failure) {
+          return { id, error:failure.message };
         }
       });
       return { tasks, ...(reviewPrompt ? { reviewPrompt } : {}) };
     }
     if (a.waitForUser !== undefined && (!a.review || !a.expectedNotice || !a.id || typeof a.waitForUser !== 'boolean'))
       throw Error('设置人工验收等待时须提供任务 ID、review: true 和当前 expectedNotice。');
-    if (a.id) return this.inspectTask(a, caller);
+    if (a.id) {
+      const prepared = this.prepareInspection(a, caller);
+      if (prepared.change) [prepared.task] = this.store.persistAll([prepared.change]);
+      return this.inspectionResult(prepared);
+    }
     if (a.review || a.acknowledge) throw Error('开始处理需要指定单个任务 ID。');
     const all = this.store.conversationTasks(caller);
     const offset = a.offset || 0;
     return { total:all.length, offset, tasks:all.slice(offset,offset+40).map(t => this.store.view(t)) };
   },
 
-  inspectTask(a, caller, loadGuide = readReviewPrompt) {
+  prepareInspection(a, caller, loadGuide = readReviewPrompt) {
     const t = this.store.tasks.get(a.id);
     if (!t || t.origin !== caller && t.delegateOrigin !== caller) throw Error(isDshReplyRoute(a.replyRoute)
       ? '当前 DSH 对话没有这项派单。要接手旧对话的任务，请明确要求查看之前派出的任务。'
@@ -51,20 +75,23 @@ export const inspection = {
         throw Error('开始验收时请提供这笔任务的当前事件 ID。');
       const reviewPrompt = discussion ? loadGuide() : null;
       const fields = discussion ? { reviewedRunKey:t.runKey } : { reviewedNoticeId:t.noticeId };
-      const reviewed = this.beginHandoff(t, caller, a, fields);
-      const result = this.store.view(reviewed, true, a);
-      return discussion ? { ...result, reviewPrompt } : result;
+      return { task:t, args:a, change:this.prepareHandoff(t, caller, a, fields), reviewPrompt };
     }
     if (a.acknowledge) {
       if (!actionableNotice(t) || !a.expectedNotice) throw Error('开始处理时请提供这笔任务的当前事件 ID。');
       if (noticeRecipient(t) !== caller) throw Error('这条通知应由当前负责的对话处理。');
       if (t.status === 'review' && !t.delegateOrigin) throw Error('主对话请使用 review: true 开始审核或验收。');
-      return this.store.view(this.beginHandoff(t, caller, a), true, a);
+      return { task:t, args:a, change:this.prepareHandoff(t, caller, a) };
     }
-    return this.store.view(t, true, a);
+    return { task:t, args:a };
   },
 
-  beginHandoff(task, caller, { waitForUser, replyRoute, expectedNotice }, fields = {}) {
+  inspectionResult({ task, args, reviewPrompt }) {
+    const result = this.store.view(task, true, args);
+    return reviewPrompt ? { ...result, reviewPrompt } : result;
+  },
+
+  prepareHandoff(task, caller, { waitForUser, replyRoute, expectedNotice }, fields = {}) {
     const recordedRoute = noticeReplyRoute(task);
     // Only the authenticated recipient handling the current event can repair a queued route.
     const routeChanged = replyRoute && replyRoute !== recordedRoute && (!recordedRoute ||
@@ -76,7 +103,7 @@ export const inspection = {
     if (actionableNotice(task)) {
       const waiting = waitForUser ?? task.handoffState === 'waiting_user';
       if (waiting && task.handoffState === 'waiting_user' && task.handoffSession === caller &&
-          task.handoffNoticeId === task.noticeId && Object.entries(fields).every(([key, value]) => task[key] === value)) return task;
+          task.handoffNoticeId === task.noticeId && Object.entries(fields).every(([key, value]) => task[key] === value)) return null;
       const progress = Date.now();
       const deadline = handoffDeadline(progress);
       const handoffState = waiting ? 'waiting_user' : 'started';
@@ -95,6 +122,6 @@ export const inspection = {
         state = { retryAt:!waiting && ['sent', 'failed'].includes(task.delivery) ? deadline : 0 };
       else if (routeChanged) state = { retryAt:0 };
     }
-    return this.store.persist(next, false, null, state);
+    return { task:next, noticeState:state };
   },
 };
