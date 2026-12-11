@@ -143,6 +143,7 @@ export class Store {
   #indexed = new WeakMap();
   #nextPosition = 0;
   #scheduling = new Set();
+  #dependents = new Map();
   #movedReceipts = new Map();
   #ownedRequest;
   #topology;
@@ -236,6 +237,7 @@ export class Store {
       this.#patchSources.delete(task.id);
       this.#scheduling.delete(task);
       this.#removeMovedReceipt(this.#indexed.get(task)?.movedReceipt, task);
+      for (const id of this.#indexed.get(task)?.parents ?? []) this.#removeDependent(id, task);
     }
     this.#topology = this.#global = this.#ordered = undefined;
     this.#storageRecovered(removed);
@@ -288,6 +290,18 @@ export class Store {
   #removeMovedReceipt(key, task) {
     const receipts = this.#movedReceipts.get(key);
     if (receipts?.delete(task) && !receipts.size) this.#movedReceipts.delete(key);
+  }
+
+  dependents(id, origin) {
+    const tasks = this.#dependents.get(id);
+    if (!tasks) return [];
+    return [...tasks].filter(task => task.origin === origin)
+      .sort((a, b) => this.#indexed.get(a).position - this.#indexed.get(b).position);
+  }
+
+  #removeDependent(id, task) {
+    const tasks = this.#dependents.get(id);
+    if (tasks?.delete(task) && !tasks.size) this.#dependents.delete(id);
   }
 
   hasDiff(task) {
@@ -779,6 +793,16 @@ export class Store {
 
   #indexChange(task, message) {
     const previous = this.#indexed.get(task);
+    const parents = task.dependsOn ?? [];
+    const oldParents = previous?.parents ?? [];
+    const parentsChanged = oldParents.length !== parents.length || parents.some((id, i) => id !== oldParents[i]);
+    if (parentsChanged) {
+      for (const id of oldParents) this.#removeDependent(id, task);
+      for (const id of parents) {
+        if (!this.#dependents.has(id)) this.#dependents.set(id, new Set());
+        this.#dependents.get(id).add(task);
+      }
+    }
     const originalOrigin = task.originalOrigin ?? task.origin;
     const originalKey = task.originalRequestKey ?? task.requestKey;
     const movedReceipt = originalOrigin !== task.origin || originalKey !== task.requestKey ?
@@ -794,7 +818,7 @@ export class Store {
       this.#scheduling.add(task);
     else this.#scheduling.delete(task);
     const next = { topology:topologyKey(task), stats:statsKey(task), updated:task.updated, status:task.status,
-      movedReceipt, position:previous?.position ?? this.#nextPosition++ };
+      movedReceipt, parents:parentsChanged ? [...parents] : oldParents, position:previous?.position ?? this.#nextPosition++ };
     this.#indexed.set(task, next);
     this.#invalidateView(task);
     const entry = this.#derived.get(task);
@@ -841,8 +865,7 @@ export class Store {
     let include = options.include;
     if (include && (options.discussionLimit !== undefined || options.discussionOffset !== undefined))
       include = [...include, 'discussion'];
-    return this.#detail(task, summary, discussionLimit, discussionOffset,
-      [...this.tasks.values()].filter(t => t.origin === task.origin && t.dependsOn?.includes(task.id)), undefined, include);
+    return this.#detail(task, summary, discussionLimit, discussionOffset, this.dependents(task.id, task.origin), { include });
   }
 
   #discussionRows() {
@@ -875,7 +898,7 @@ export class Store {
     return acceptedDiscussionConclusion(task);
   }
 
-  #detail(task, summary, limit, discussionOffset, downstreams, pages, include, primaryPatch = true) {
+  #detail(task, summary, limit, discussionOffset, downstreams, { pages, include, primaryPatch = true } = {}) {
     const full = include === undefined || include.includes('full');
     const wants = section => full || include.includes(section);
     let transcript;
@@ -912,16 +935,11 @@ export class Store {
 
   #boardTopology() {
     if (this.#topology?.maxConcurrent === this.maxConcurrent) return this.#topology;
-    const snapshot = this.queueSnapshot(), workspaces = new Set(), locations = new Map(), downstreams = new Map(), groups = new Map();
+    const snapshot = this.queueSnapshot(), workspaces = new Set(), locations = new Map(), groups = new Map();
     for (const task of this.tasks.values()) {
       if (task.cwd) workspaces.add(task.cwd);
       const host = task.host ?? null, cwd = boardCwd(task);
       if (cwd) locations.set(JSON.stringify([host, cwd]), { host, cwd });
-      for (const id of new Set(task.dependsOn)) {
-        if (this.tasks.get(id)?.origin !== task.origin) continue;
-        if (!downstreams.has(id)) downstreams.set(id, []);
-        downstreams.get(id).push(task);
-      }
       if (!task.graphId) continue;
       const key = JSON.stringify([task.origin, task.graphId]);
       if (!groups.has(key)) groups.set(key, { origin:task.origin, graphId:task.graphId, graphTitle:null, members:[] });
@@ -932,7 +950,7 @@ export class Store {
     const workspaceLocations = [...locations.values()].sort((a, b) =>
       (a.host ?? '').localeCompare(b.host ?? '') || a.cwd.localeCompare(b.cwd));
     return this.#topology = { maxConcurrent:this.maxConcurrent, snapshot, workspaces:[...workspaces].sort(), workspaceLocations,
-      downstreams, groups, graphsByTask:new Map() };
+      groups, graphsByTask:new Map() };
   }
 
   graphs() {
@@ -1022,7 +1040,7 @@ export class Store {
       let cached = entry.detail;
       if (cached?.snapshot !== snapshot || cached.limit !== discussionLimit || cached.offset !== discussionOffset) {
         const view = this.#detail(task, this.#boardSummary(task, snapshot), discussionLimit, discussionOffset,
-          topology.downstreams.get(task.id) ?? [], entry.pages, undefined, false);
+          this.dependents(task.id, task.origin), { pages:entry.pages, primaryPatch:false });
         cached = entry.detail = { snapshot, limit:discussionLimit, offset:discussionOffset,
           view:Object.freeze({ ...view, diff:'' }) };
       }

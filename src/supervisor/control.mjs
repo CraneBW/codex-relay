@@ -67,18 +67,10 @@ export const control = {
 
   queuedCancellations(root) {
     const changes = [];
-    const downstreams = new Map();
-    for (const task of this.store.tasks.values()) {
-      if (task.origin !== root.origin) continue;
-      for (const id of task.dependsOn || []) {
-        if (!downstreams.has(id)) downstreams.set(id, []);
-        downstreams.get(id).push(task);
-      }
-    }
     const visited = new Set([root.id]);
     const details = `从上游任务「${taskLabel(root)}」(${root.id}) 级联取消排队任务。`;
     for (const id of visited) {
-      for (const task of downstreams.get(id) || []) {
+      for (const task of this.store.dependents(id, root.origin)) {
         if (visited.has(task.id)) continue;
         visited.add(task.id);
         if (task.status !== 'queued') continue;
