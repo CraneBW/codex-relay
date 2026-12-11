@@ -57,9 +57,12 @@ export const relayTools = {
   },
   templates: { description: '列出可用于 relay_dispatch 的内置和自定义任务模板，包含 ID、默认派单参数和可复制的派单短句。', shape: {} },
   inspect: {
-    description: '读取本对话派发或当前委托给本对话的任务。省略 id 查看列表，指定 id 查看结果、证据与活动。按事件或用户请求查询。',
+    description: '读取本对话的任务。指定 id 查看单笔结果，指定 items 核对同条通知的多笔结果，省略两者查看列表。',
     shape: {
       id:taskId.optional(), offset:z.number().int().nonnegative().optional(),
+      items:z.array(z.object({ id:taskId, expectedNotice:taskId,
+        action:z.enum(['review','acknowledge']) })).min(1).max(10).optional()
+        .describe('按通知批量开始处理。逐笔填写事件和操作。验收选择 review，阻塞或子代理回报选择 acknowledge。'),
       review:z.boolean().optional().describe('由当前负责的主对话开始核对。编码任务使用 true 和当前事件 expectedNotice 开始逐项验收，Astra 讨论交回后使用 true 开始审核。'),
       waitForUser:z.boolean().optional().describe('用户指定亲自验收时，与 review: true 和当前 expectedNotice 一起传 true 暂停催办。传 false 恢复主对话审核。'),
       acknowledge:z.boolean().optional().describe('负责的对话开始处理阻塞或子代理讨论回报时使用 true，并提供该任务当前的 expectedNotice。'),

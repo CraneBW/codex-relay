@@ -89,6 +89,8 @@ def main():
     parser.add_argument("--case", action="append", dest="cases", choices=CASES)
     parser.add_argument("--count", type=int, default=32, help="Tasks in the fixture parallel workload.")
     parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument("--group-review", action="store_true",
+                        help="Compare grouped review against individual calls on older workers.")
     parser.add_argument("--disable-cli-feature", action="append", default=[], help="Local native ablation only.")
     opts = parser.parse_args()
     if opts.count < 1 or opts.rounds < 1:
@@ -160,6 +162,9 @@ def main():
     client = None
     try:
         client = probe.MCP(on_frame=on_frame)
+        tools = client.req("tools/list", {})["tools"]
+        inspect_schema = next(tool["inputSchema"] for tool in tools if tool["name"] == "relay_inspect")
+        batch_supported = "items" in inspect_schema.get("properties", {})
 
         def one(case, key, recipient):
             mode = "write" if case == "complex" and opts.native else "read"
@@ -191,6 +196,8 @@ def main():
                 elif case == "long":
                     goal += "\n" + "参考材料供核查，保留边界并附证据。\n" * 900
             args = dict(requestKey=key, title="Relay " + case, **({"host":opts.host, "cwd":target} if opts.host else {}))
+            if case == "parallel" and opts.group_review:
+                args["notifyGroup"] = "benchmark-batch"
             if case == "discussion":
                 args.update(question="实验 A 有 3 次误报，B 有 1 次，各 8 次。给出可报告现象及配对对照。 QUICK",
                             position="两个组的材料不同，次数差异也可能由材料解释。")
@@ -207,28 +214,30 @@ def main():
                     "at":at, "atNs":at_ns, "receiptMs":elapsed(at), "hookMs":(signed_at - at) * 1000,
                     "relayReceiptMs":elapsed(signed_at)}
 
-        def finish(row):
+        def received(row, except_event=None):
+            def matching():
+                for packet in probe.messages():
+                    match = re.search(r"^id " + row["id"] + r" · expectedNotice ([0-9a-f-]{36})$", packet[2], re.M)
+                    if match:
+                        assert packet[:2] == ["send-message", row["owner"]]
+                        event = match.group(1)
+                        if event != except_event:
+                            return event
+            return probe.until(matching, timeout=240 if opts.native else 40)
+
+        def finish(row, reviewed=None):
             identifier, owner, case = (row[k] for k in ("id", "owner", "case"))
-
-            def received(except_event=None):
-                def matching():
-                    for packet in probe.messages():
-                        if identifier not in packet[2]:
-                            continue
-                        assert packet[:2] == ["send-message", owner]
-                        if except_event and except_event in packet[2]:
-                            continue
-                        return packet
-                return probe.until(matching, timeout=240 if opts.native else 40)
-
-            first = received()
-            view = client.scoped("relay_inspect", {"id":identifier}, owner)
-            assert view["noticeId"] in first[2]
+            if reviewed is None:
+                first = received(row)
+                view = client.scoped("relay_inspect", {"id":identifier}, owner)
+                assert view["noticeId"] == first
+            else:
+                view = reviewed
             if case == "recovery":
                 assert view["status"] == "blocked"
                 client.scoped("relay_control", dict(id=identifier, action="resume",
                     resumeIntent="recover", expectedNotice=view["noticeId"], note="核对原轮次的完成记录。"), owner)
-                received(view["noticeId"])
+                received(row, view["noticeId"])
                 recovered = client.scoped("relay_inspect", {"id":identifier}, owner)
                 assert recovered["id"] == identifier and recovered["threadId"] == view["threadId"]
                 assert recovered["turns"] == 1
@@ -253,8 +262,9 @@ def main():
             assert len(arrivals) == 1, "Expected one first delivery of the current notice"
             notice_ms = (arrivals[0] - row["atNs"]) / 1e6
             assert notice_ms >= 0, "Expected the delivery clock to follow dispatch"
-            checked = client.scoped("relay_inspect", dict(id=identifier, review=True, expectedNotice=event), owner)
-            assert checked["result"] == view["result"]
+            if reviewed is None:
+                checked = client.scoped("relay_inspect", dict(id=identifier, review=True, expectedNotice=event), owner)
+                assert checked["result"] == view["result"]
             accepted = client.scoped("relay_control", dict(id=identifier, action="accept", expectedNotice=event,
                 note="基准核对通过，结果与固定夹具一致。"), owner)
             assert accepted["status"] == "done"
@@ -272,14 +282,33 @@ def main():
                                          datetime.fromisoformat(view["startedAt"].replace('Z','+00:00'))).total_seconds() * 1000
             cases_rows.append(data)
 
+        def finish_group(owner, jobs):
+            entries = [dict(id=row["id"], expectedNotice=received(row), action="review") for row in jobs]
+            if batch_supported:
+                outcomes = client.scoped("relay_inspect", {"items":entries}, owner)["tasks"]
+                assert len(outcomes) == len(entries)
+                views = [entry["task"] for entry in outcomes]
+            else:
+                views = [client.scoped("relay_inspect", {"id":entry["id"], "expectedNotice":entry["expectedNotice"],
+                                                       "review":True}, owner) for entry in entries]
+            for row, entry, view in zip(jobs, entries, views):
+                assert view["noticeId"] == entry["expectedNotice"] and view["id"] == row["id"]
+                finish(row, view)
+
         start = time.monotonic()
         for iteration in range(opts.rounds):
             for case in cases:
                 if case == "parallel":
                     owners = [str(uuid4()) for _ in range(4)]
                     jobs = [one("parallel", f"{iteration}-{i}", owners[i % 4]) for i in range(opts.count)]
-                    for job in jobs:
-                        finish(job)
+                    if opts.group_review:
+                        for owner in owners:
+                            relevant = [job for job in jobs if job["owner"] == owner]
+                            for index in range(0, len(relevant), 10):
+                                finish_group(owner, relevant[index:index + 10])
+                    else:
+                        for job in jobs:
+                            finish(job)
                     assert len({row["session"] for row in cases_rows[-len(jobs):]}) == len(jobs)
                 else:
                     finish(one(case, f"{case}-{iteration}", probe.ORIGIN))
@@ -299,6 +328,7 @@ def main():
     print(json.dumps({
         "revision":subprocess.check_output(["git","rev-parse","HEAD"], cwd=probe.ROOT, text=True).strip(),
         "engine":"native" if opts.native else "fixture", "host":opts.host or "local",
+        "groupReview":opts.group_review, "batchSupported":batch_supported,
         "disabledCliFeatures":opts.disable_cli_feature, "platform":sys.platform, "successes":len(cases_rows),
         "wallMs":wall, "tasksPerSecond":len(cases_rows) * 1000 / wall,
         "latency":{name:percentiles([row[name] for row in cases_rows if name in row]) for name in (

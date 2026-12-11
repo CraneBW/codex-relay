@@ -29,19 +29,18 @@ export function handoffDeadline(progress) {
   return progress + (leaseMs && leaseMs <= 2147483647 ? leaseMs : 15 * 60000);
 }
 
-function noticeText(task, notice) {
+function noticeText(task, notice, grouped = false) {
   const review = notice.status === 'review';
   const discussion = task.kind === 'discussion';
   const delegated = !!task.delegateOrigin;
   const speaker = discussion ? 'Astra Max' : 'Codex';
   const subject = speaker + (review ? discussion ? ' 已回应' : ' 已交付' : ' 遇到阻塞');
-  const inspect = review && !delegated
-    ? 'relay_inspect(review: true)'
-    : 'relay_inspect(acknowledge: true)';
+  const action = review && !delegated ? 'review' : 'acknowledge';
+  const inspect = grouped ? action : `relay_inspect(${action}: true)`;
   return [subject + ' · ' + inspect, 'id ' + task.id + ' · expectedNotice ' + notice.id,
     task.handoffStartedAt && '接续已有核对进度。',
-    delegated && '核对后 resume 或 handover。',
-    review && !delegated && '逐项核对后用 relay_control(accept) 记录依据，需补充时 resume。',
+    !grouped && delegated && '核对后 resume 或 handover。',
+    !grouped && review && !delegated && '逐项核对后用 relay_control(accept) 记录依据，需补充时 resume。',
     task.host && '执行位置 ' + executionLocation(task)].filter(Boolean).join('\n');
 }
 
@@ -197,9 +196,11 @@ export class Notices {
   }
 
   async deliver(notices, target, signal, route) {
+    const grouped = notices.length > 1;
     const messages = notices.map(notice => (notice.delivered !== 0 ? '待处理结果提醒\n' : '') +
-      noticeText(this.store.tasks.get(notice.task_id), notice));
-    const text = hostGuide('Codex 调度台 · 跳过过期或已处理事件。\n\n' + messages.join('\n\n'));
+      noticeText(this.store.tasks.get(notice.task_id), notice, grouped));
+    const guide = grouped ? '一次调用 relay_inspect(items) 打开下列结果。每项填 id、expectedNotice、action。逐项核对后分别操作。\n' : '';
+    const text = hostGuide('Codex 调度台 · 跳过过期或已处理事件。\n' + guide + '\n' + messages.join('\n\n'));
     let failure;
     try { await this.transport(route, target, text, signal, this.routeRequired); }
     catch (error) { failure = error; }

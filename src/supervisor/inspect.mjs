@@ -7,40 +7,62 @@ import { owner } from './task.mjs';
 export const inspection = {
   inspect(a) {
     const caller = owner(a);
+    if (a.items !== undefined) {
+      if (a.id || a.review !== undefined || a.acknowledge !== undefined || a.expectedNotice !== undefined ||
+          a.waitForUser !== undefined || a.offset !== undefined)
+        throw Error('批量处理请在 items 内逐笔填写 ID、事件和操作。');
+      if (!Array.isArray(a.items) || !a.items.length || a.items.length > 10 ||
+          a.items.some(item => !item?.id || !item.expectedNotice || !['review','acknowledge'].includes(item.action)) ||
+          new Set(a.items.map(item => item.id)).size !== a.items.length)
+        throw Error('items 需要 1 至 10 笔不同任务，每笔须带当前通知事件和处理操作。');
+      let cachedGuide, reviewPrompt;
+      const loadGuide = () => cachedGuide ??= readReviewPrompt();
+      const tasks = a.items.map(({ id, expectedNotice, action }) => {
+        try {
+          const { reviewPrompt:guide, ...task } = this.inspectTask({ ...a, id, expectedNotice, [action]:true }, caller, loadGuide);
+          if (guide) reviewPrompt = guide;
+          return { id, task };
+        } catch (error) {
+          return { id, error:error.message };
+        }
+      });
+      return { tasks, ...(reviewPrompt ? { reviewPrompt } : {}) };
+    }
     if (a.waitForUser !== undefined && (!a.review || !a.expectedNotice || !a.id || typeof a.waitForUser !== 'boolean'))
       throw Error('设置人工验收等待时须提供任务 ID、review: true 和当前 expectedNotice。');
-    const visible = t => t && (t.origin === caller || t.delegateOrigin === caller);
-    if (a.id) {
-      const t = this.store.tasks.get(a.id);
-      if (!visible(t)) throw Error(isDshReplyRoute(a.replyRoute)
-        ? '当前 DSH 对话没有这项派单。要接手旧对话的任务，请明确要求查看之前派出的任务。'
-        : '当前反重力对话没有这项派单。');
-      if (a.expectedNotice && a.expectedNotice !== t.noticeId) throw Error('这条通知已过期，请检查任务的最新状态。');
-      if (a.review) {
-        const discussion = t.kind === 'discussion';
-        if (caller !== t.origin || t.status !== 'review' || t.delegateOrigin || t.awaitingDelegate)
-          throw Error(discussion ? '讨论完成并交回控制权后，由发起派单的主对话开始审核。' : '任务交付后，由当前负责的对话开始验收。');
-        if (!discussion && (!t.noticeId || a.expectedNotice !== t.noticeId))
-          throw Error('开始验收时请提供这笔任务的当前事件 ID。');
-        const reviewPrompt = discussion ? readReviewPrompt() : null;
-        const fields = discussion ? { reviewedRunKey:t.runKey } : { reviewedNoticeId:t.noticeId };
-        const reviewed = this.beginHandoff(t, caller, a, fields);
-        const result = this.store.view(reviewed, true, a);
-        return discussion ? { ...result, reviewPrompt } : result;
-      }
-      if (a.acknowledge) {
-        if (!actionableNotice(t) || !a.expectedNotice) throw Error('开始处理时请提供这笔任务的当前事件 ID。');
-        if (noticeRecipient(t) !== caller) throw Error('这条通知应由当前负责的对话处理。');
-        if (t.status === 'review' && !t.delegateOrigin) throw Error('主对话请使用 review: true 开始审核或验收。');
-        return this.store.view(this.beginHandoff(t, caller, a), true, a);
-      }
-      return this.store.view(t, true, a);
-    }
+    if (a.id) return this.inspectTask(a, caller);
     if (a.review || a.acknowledge) throw Error('开始处理需要指定单个任务 ID。');
-    const all = [...this.store.tasks.values()].filter(visible)
+    const all = [...this.store.tasks.values()].filter(t => t.origin === caller || t.delegateOrigin === caller)
       .sort((a,b) => Number(terminal.has(a.status)) - Number(terminal.has(b.status)) || b.updated.localeCompare(a.updated));
     const offset = a.offset || 0;
     return { total:all.length, offset, tasks:all.slice(offset,offset+40).map(t => this.store.view(t)) };
+  },
+
+  inspectTask(a, caller, loadGuide = readReviewPrompt) {
+    const t = this.store.tasks.get(a.id);
+    if (!t || t.origin !== caller && t.delegateOrigin !== caller) throw Error(isDshReplyRoute(a.replyRoute)
+      ? '当前 DSH 对话没有这项派单。要接手旧对话的任务，请明确要求查看之前派出的任务。'
+      : '当前反重力对话没有这项派单。');
+    if (a.expectedNotice && a.expectedNotice !== t.noticeId) throw Error('这条通知已过期，请检查任务的最新状态。');
+    if (a.review) {
+      const discussion = t.kind === 'discussion';
+      if (caller !== t.origin || t.status !== 'review' || t.delegateOrigin || t.awaitingDelegate)
+        throw Error(discussion ? '讨论完成并交回控制权后，由发起派单的主对话开始审核。' : '任务交付后，由当前负责的对话开始验收。');
+      if (!discussion && (!t.noticeId || a.expectedNotice !== t.noticeId))
+        throw Error('开始验收时请提供这笔任务的当前事件 ID。');
+      const reviewPrompt = discussion ? loadGuide() : null;
+      const fields = discussion ? { reviewedRunKey:t.runKey } : { reviewedNoticeId:t.noticeId };
+      const reviewed = this.beginHandoff(t, caller, a, fields);
+      const result = this.store.view(reviewed, true, a);
+      return discussion ? { ...result, reviewPrompt } : result;
+    }
+    if (a.acknowledge) {
+      if (!actionableNotice(t) || !a.expectedNotice) throw Error('开始处理时请提供这笔任务的当前事件 ID。');
+      if (noticeRecipient(t) !== caller) throw Error('这条通知应由当前负责的对话处理。');
+      if (t.status === 'review' && !t.delegateOrigin) throw Error('主对话请使用 review: true 开始审核或验收。');
+      return this.store.view(this.beginHandoff(t, caller, a), true, a);
+    }
+    return this.store.view(t, true, a);
   },
 
   beginHandoff(task, caller, { waitForUser, replyRoute, expectedNotice }, fields = {}) {

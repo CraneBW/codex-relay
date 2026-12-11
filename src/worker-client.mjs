@@ -48,6 +48,7 @@ export class WorkerClient {
   #path() { return typeof this.path === 'function' ? this.path() : this.path; }
 
   request(method, args, signal) {
+    const requiresV9 = method === 'inspect' && args.items !== undefined;
     const requiresV8 = method === 'dispatch' && args.goalMode === true;
     const requiresV7 = args.replyRoute !== undefined;
     const requiresV6 = (method === 'control' && (args.waitForMerge !== undefined || args.resumeIntent !== undefined)) ||
@@ -61,10 +62,10 @@ export class WorkerClient {
       method === 'inspect' && args.review && args.expectedNotice;
     const requiresUpdatedWorker = (['dispatch', 'discuss'].includes(method) && args.host && args.host !== 'local') ||
       (method === 'control' && args.action === 'resume') || (method === 'inspect' && args.review) || method === 'adopt';
-    const wireMethod = requiresV8 ? 'v8/' + method : requiresV7 ? 'v7/' + method : requiresV6 ? 'v6/' + method : requiresV5 ? 'v5/' + method : requiresV4 ? 'v4/' + method :
+    const wireMethod = requiresV9 ? 'v9/' + method : requiresV8 ? 'v8/' + method : requiresV7 ? 'v7/' + method : requiresV6 ? 'v6/' + method : requiresV5 ? 'v5/' + method : requiresV4 ? 'v4/' + method :
       requiresV3 ? 'v3/' + method : requiresUpdatedWorker ? 'v2/' + method : method;
     const replayable = method === 'templates' || method === 'board' ||
-      (method === 'inspect' && !args.review && !args.acknowledge) || (method === 'adopt' && !requiresV5 && !args.fromOrigin && !args.id);
+      (method === 'inspect' && !requiresV9 && !args.review && !args.acknowledge) || (method === 'adopt' && !requiresV5 && !args.fromOrigin && !args.id);
     return new Promise((resolve, reject) => {
       if (this.#closed) { reject(disconnected()); return; }
       if (signal?.aborted) { reject(Error('视图或请求已关闭。')); return; }

@@ -54,8 +54,8 @@ test('matching fingerprints surface protocol drift and missing capabilities inde
     capabilities: ['health', 'inspect.acknowledge', 'adopt.scope', 'dispatch.worktree'] };
   const wire = diagnoseRuntime('worker', installed, { runtime });
   assert.equal(wire.status, 'incompatible');
-  assert.match(wire.detail, /v1–v7/);
-  const host = { ...runtime, protocol: { ...runtime.protocol, max: 7 }, capabilities: ['relay_health'] };
+  assert.match(wire.detail, /v1–v9/);
+  const host = { ...runtime, protocol: { ...runtime.protocol, max: 9 }, capabilities: ['relay_health'] };
   const features = diagnoseRuntime('mcp', installed, hostObservation({ mcp: host }));
   assert.equal(features.status, 'incompatible');
   assert.match(features.detail, /缺少能力 .*inspect\.acknowledge/);
@@ -183,7 +183,7 @@ test('live bundled MCP, sidecar and doctor distinguish upgrades, legacy host, of
     assert.ok(first.worker.capabilities.includes('health'));
     assert.ok(first.mcp.mcpProtocolVersions.includes('2025-11-25'));
     assert.deepEqual(first.mcp.protocol, first.worker.protocol);
-    assert.equal(first.worker.protocol.max, 7);
+    assert.equal(first.worker.protocol.max, 9);
     for (const [name, field, capability] of [
       ['relay_inspect', 'waitForUser', 'inspect.waitForUser'],
       ['relay_control', 'resumeIntent', 'control.resumeIntent'],

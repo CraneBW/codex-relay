@@ -1048,12 +1048,29 @@ def check_grouped_outbox(m):
         members = set(tasks[1:4])
         bundle, = [packet for packet in own if sum(task in packet[2] for task in tasks) > 1]
         assert {task for task in tasks if task in bundle[2]} == members
+        assert 'relay_inspect(items)' in bundle[2]
+        group = [dict(id=task, expectedNotice=inspect(origin, task)['noticeId'], action='review')
+                 for task in tasks[1:4]]
+        other = next(key for key in recipients if key != origin)
+        opened = m.scoped('relay_inspect', {'items': [
+            {**group[0], 'expectedNotice': str(uuid.uuid4())},
+            *group[1:],
+            dict(id=recipients[other][0], expectedNotice=str(uuid.uuid4()), action='review'),
+        ]}, origin)['tasks']
+        assert '已过期' in opened[0]['error'] and '没有这项派单' in opened[-1]['error']
+        assert [item['task']['noticeId'] for item in opened[1:-1]] == [item['expectedNotice'] for item in group[1:]]
+        assert all(item['task']['handoffState'] == 'started' for item in opened[1:-1])
         for task in tasks:
             view = inspect(origin, task)
             matches = [packet for packet in packets if task in packet[2]]
             assert len(matches) == 1 and matches[0][1] == origin and view['noticeId'] in matches[0][2]
             assert view.get('notifyGroup') == (group_name if task in members else None)
-            assert accept(origin, task)['status'] == 'done'
+            if task in tasks[2:4]:
+                result = m.scoped('relay_control', {'id':task, 'expectedNotice':view['noticeId'],
+                    'action':'accept', 'note':'已分别核对本批次的测试结果'}, origin)
+                assert result['status'] == 'done'
+            else:
+                assert accept(origin, task)['status'] == 'done'
     print('PASS four conversations group selected results and deliver direct tasks separately with original event IDs')
 
     origin = str(uuid.uuid4())
@@ -1413,12 +1430,6 @@ def check_telemetry(m):
             assert persisted[key] == second[key]
         assert 'diff' not in persisted
         assert db.execute('SELECT diff FROM task_diffs WHERE id=?', (task,)).fetchone() == (second['diff'],)
-    review = m.review(task, expected_notice=second['noticeId'])
-    signed = m.scoped_args('relay_control', dict(id=task, action='accept', note='已核对变更与用量记录',
-                            expectedNotice=review['noticeId']), ORIGIN)
-    receipt = m.req('tools/call', {'name':'relay_control', 'arguments':signed})['structuredContent']
-    assert receipt['status'] == 'done' and receipt['threadId'] == second['threadId']
-    assert {'result', 'diff', 'goal', 'commands', 'events', 'discussion'}.isdisjoint(receipt)
     large = m.scoped('relay_dispatch', dict(requestKey='telemetry-large', title='telemetry-large',
         cwd=str(large_cwd), goal='BLOCK TELEMETRY_LARGE', graphId='telemetry', difficulty='browser'))['id']
     notice(large, timeout=8)
@@ -1434,7 +1445,12 @@ def check_telemetry(m):
     assert panel['changedFiles'][-1] == dict(path='deleted.txt', kind='delete', additions=0, deletions=1)
     assert 'deleted.txt' not in panel['diff'] and board['tasks'][0]['changedFilesCount'] == 3
     m.control(large, 'cancel')
-    assert m.control(task, 'accept')['status'] == 'done'
+    review = m.review(task, expected_notice=second['noticeId'])
+    signed = m.scoped_args('relay_control', dict(id=task, action='accept', note='已核对变更与用量记录',
+                            expectedNotice=review['noticeId']), ORIGIN)
+    receipt = m.req('tools/call', {'name':'relay_control', 'arguments':signed})['structuredContent']
+    assert receipt['status'] == 'done' and receipt['threadId'] == second['threadId']
+    assert {'result', 'diff', 'goal', 'commands', 'events', 'discussion'}.isdisjoint(receipt)
     print('PASS panel telemetry, initial selection and incremental MCP payload, including truncated Diff metadata')
 
 
