@@ -17,7 +17,7 @@ export function conversationReceipt(method, args, reply) {
   const control = method === 'control';
   if ((method === 'dispatch' || method === 'discuss' || control && args.action === 'resume') && active.has(reply.status)) {
     const receipt = pick(reply, queuedFields);
-    if (!receipt.executionCwd && reply.cwd) receipt.executionCwd = reply.cwd;
+    if (!receipt.executionCwd && reply.cwd) receipt.cwd = reply.cwd;
     return receipt;
   }
   if (control && args.action === 'accept' && reply.status === 'done')

@@ -11,7 +11,7 @@ test('queued task receipts keep execution, ownership, and permission decisions',
   const { cwd, usage, result, noticeId, ...expected } = task;
   assert.deepEqual(conversationReceipt('dispatch', {}, task), expected);
   assert.deepEqual(conversationReceipt('control', { action:'resume', include:[] }, task), expected);
-  assert.equal(conversationReceipt('dispatch', {}, { id:'task', status:'queued', cwd:'/project' }).executionCwd,
+  assert.equal(conversationReceipt('dispatch', {}, { id:'task', status:'queued', cwd:'/project' }).cwd,
     '/project');
 });
 
