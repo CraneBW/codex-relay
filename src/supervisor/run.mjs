@@ -58,8 +58,9 @@ export const execution = {
       const rpc = new Codex(cwd, packet => this.message(t, run, packet), reason => end({ error: reason }),
         () => { if (!t.intent && !run.fallbackStop) run.idleTimer?.refresh(); }, t.host, sharedWrite ? t : null);
       run.rpc = rpc;
-      t.pid = rpc.child.pid || null; t.birth = t.pid ? birth(t.pid) : null;
+      t.pid = rpc.child.pid || null; t.birth = await birth(t.pid);
       this.store.persist(t);
+      if (t.intent || run.fallbackStop) return;
       await rpc.init();
       if (sharedWrite && !t.targetId) { t.targetId = rpc.targetId; this.store.persist(t); }
       if (t.intent || run.fallbackStop) return;
@@ -103,7 +104,6 @@ export const execution = {
       if (t.sessionName && !t.namedSession) {
         await rpc.request('thread/name/set', { threadId: t.threadId, name: t.sessionName });
         t.namedSession = true;
-        this.store.persist(t);
       }
       if (t.intent || run.fallbackStop) return;
       if (t.goalMode) {

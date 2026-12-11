@@ -1,15 +1,17 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { promisify } from 'node:util';
 import { active, terminal } from '../store.mjs';
 import { delay } from './timeouts.mjs';
 import { worktreeBlocked } from './worktree.mjs';
 
-export function birth(pid) {
+const runFile = promisify(execFile);
+export async function birth(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 1) return null;
   try {
     if (process.platform === 'darwin') {
-      const entry = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'pgid=', '-o', 'lstart='], {
-        encoding: 'utf8', env: { LC_ALL: 'C', TZ: 'UTC0' }, timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'],
+      const { stdout:entry } = await runFile('/bin/ps', ['-p', String(pid), '-o', 'pgid=', '-o', 'lstart='], {
+        encoding: 'utf8', env: { LC_ALL: 'C', TZ: 'UTC0' }, timeout: 1000,
       });
       const match = /^(\d+)\s+(.+)$/.exec(entry.trim());
       return match && Number(match[1]) === pid ? 'darwin:' + match[2] : null;
@@ -17,6 +19,14 @@ export function birth(pid) {
     return readFileSync('/proc/' + pid + '/stat', 'utf8').split(') ').at(-1).split(' ')[19];
   }
   catch { return null; }
+}
+
+async function stopRecordedProcess({ pid, birth: recorded }) {
+  if (!pid || !recorded || await birth(pid) !== recorded) return;
+  // A PID may have been reused while the worker was down.
+  try { process.kill(-pid, 'SIGTERM'); } catch { return; }
+  await delay(200);
+  if (await birth(pid) === recorded) { try { process.kill(-pid, 'SIGKILL'); } catch {} }
 }
 
 export function hasRunMarker(turn, marker) {
@@ -47,6 +57,7 @@ export function needsReconciliation(task) {
 
 export const recovery = {
   async recover() {
+    await Promise.all(this.store.schedulingTasks().filter(t => active.has(t.status)).map(stopRecordedProcess));
     for (const t of this.store.tasks.values()) {
       if (t.recoveryWorktree) {
         this.retireRestoredAcceptance(t);
@@ -69,12 +80,6 @@ export const recovery = {
           this.settle(t, true);
         }
         continue;
-      }
-      // A PID may have been reused while the worker was down.
-      if (t.pid && t.birth && birth(t.pid) === t.birth) {
-        try { process.kill(-t.pid, 'SIGTERM'); } catch {}
-        await delay(200);
-        if (birth(t.pid) === t.birth) { try { process.kill(-t.pid, 'SIGKILL'); } catch {} }
       }
       if (t.targetActive) await this.confirmStop(t);
       else if (t.host && t.mode === 'write' && (t.turnPending || t.turnId) && !t.targetEpoch) this.legacyStopPending(t);
