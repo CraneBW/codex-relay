@@ -9,7 +9,7 @@ def main():
             "question":"针对 toy-observations.txt，用简短中文给出目前可以直接报告的现象和一个最值得做的对照。",
             "position":"反重力认为 A 的误报次数更高，但每组的材料不同。",
             "materials":"直接读取 toy-observations.txt。这里是集成测试使用的合成数据。"})["id"]
-        notice(task,timeout=260); a=m.inspect(task)
+        notice(task,timeout=260); a=m.scoped("relay_inspect", {"id":task, "include":["discussion"]})
         assert a["model"]=="gpt-6.2-astra" and a["mode"]=="read" and a["effort"]=="max",a
         assert a["status"]=="review" and a["result"]["disagreement"],a["result"]
         print("Astra round 1",a["result"]["summary"],flush=True)

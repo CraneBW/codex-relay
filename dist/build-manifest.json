@@ -31,7 +31,7 @@
   "src/dsh-adoption.mjs": "3bd73df6a89037c27782c605e12ea29547717e9d59ce3cddb020d33f41731645",
   "src/dsh-board.mjs": "98ee6ee953ebaeefaeff624ad52850e64933d88a5c83bc6e9200d56149e6f3a2",
   "src/dsh-client.mjs": "87ab7857a9e81ec9fb3e9149b306dc31c631821ec437f0381cfa6357593a62f6",
-  "src/dsh.mjs": "563a1386201a1619e572ec39b6c0a68dfd03d81bcc6912dfcb56d5c69e792408",
+  "src/dsh.mjs": "ccc68a7bc5f00deabdad45e8e9d9e9dfbacd158145465901021e61d8ceb42e4e",
   "src/execution-location.mjs": "b6bf9e313f5aca93456b2ff6da6e07380b1302922e8284475962039070079847",
   "src/execution.mjs": "de0ee63c7799fd53817bd8e323a37fc822356d69d70ff83cf9b049dc7263fa5f",
   "src/file-cleanup.mjs": "9c0ae40a69a716ba1946f5a816fa4c2494195793be35c6e2570c5ce7ff84a4c3",
@@ -49,7 +49,7 @@
   "src/runtime-health.mjs": "f626ac4748de5f8a3a2098ef5bbf7ee710fbc2cd9355755a6f9f158cd2f4cd0a",
   "src/server.mjs": "54eae61450f9cedc444b358401d0fbea8206cfd0af0b73be23213cd64d5f6f6a",
   "src/store-schema.mjs": "2e3a5c33402f9e053f0faea1cbbe1f1deff9a738657b6aa38970ecc60c65c2c8",
-  "src/store.mjs": "c81a690b55049d1af66755629e3fd2f55a2b0f3ac5f18170cb2fdb3260212203",
+  "src/store.mjs": "f198cd92ee8fbcadf3a80c4cef835b9c210546bd2110b7a959f4e93e89db9af8",
   "src/supervisor.mjs": "e75f0222c67e56d24b57696932f39e13da13941ad9f0408ea8aaebced1a654f5",
   "src/supervisor/adoption.mjs": "bcf0b9e67996bf275168a0772f762fb7dc2a6ef55fa90ca711e57934e3128d06",
   "src/supervisor/control.mjs": "88e011b2adca519a46a14fe7a67512c50ec63b5339e48b4c2f4fff374c46411d",
@@ -65,7 +65,7 @@
   "src/supervisor/worktree.mjs": "7ea7c4b053feca16f093366455d01c71108eef7902719bd98ec013208e75a078",
   "src/target-runner.cjs": "5ff4f9f6ef644bfd25495f4fa1466b293a04c64d371ba80a61fb495e1e2988b5",
   "src/templates.mjs": "d9aa88762f48a224f7fd2b8f960f5863f86fde1bbf2d8b7c2f672b37649755fd",
-  "src/tool-specs.mjs": "494c1b4391f8aea13d6126746f38dc722c9d708d0e38c6dce987e4c4d0628cc5",
+  "src/tool-specs.mjs": "ba260e2149f00bfd3f5f2689b75c2369e8dc0e80dde7c1b4890b25f5a12636a3",
   "src/version.mjs": "9c844d20f7c7770557407e7fe52f4c3b0e2e9ffb770d4c3783eda336e71bc5d1",
   "src/worker-client.mjs": "56d6857b7924fc31ecfb57b661fb55c431f752ad67f8439f49c16d6c047723b4",
   "src/worktree-job.mjs": "2a9c15ecd1ee058e40fcb708edd9e8e91a73cfc9d6a43a6fe54ed6aade0d1239",
@@ -75,6 +75,6 @@
   "dist/board.html": "f3c6bba3720c70cd9b0569f648d8d847ae47c0d878bc4c19cac1d40a97fa3088",
   "dist/desktop-notice.cjs": "079e318f659507abc3db1e7cf3fc08d7e60e92464f0e0d0a432dbf55db6ad8ef",
   "dist/dsh-client.js": "cf3764f1256d39041cd457437348b2f0396d373778b6673b00bd8c6b504cb67a",
-  "dist/dsh.mjs": "d02ea8ae8277909b4929898b6cdf36dfd825d38dd75fe88105c545b0f8ed7883",
-  "dist/server.cjs": "56a77a8be7eec6629b030d386025c94c2d4d59d083f4283c397de9fe923e7dad"
+  "dist/dsh.mjs": "e7e00e6bce8b5d47590d10e20c1a1b09c54976496cd46dceab9c5f08cb9d0940",
+  "dist/server.cjs": "09b746213186d6ec5ca48df3344106d7ea130065ce35cb3a098b9388f339c04a"
 }

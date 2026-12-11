@@ -139,7 +139,7 @@ Linux 上的反重力桌面和 SSH 后台可以共用一份任务队列。派单
 
 待验收、阻塞和 Astra 子代理回报按同一事件 ID 提醒。负责对话打开结果后有 15 分钟处理时间，可用 `CODEX_RELAY_HANDOFF_LEASE_MS` 调整。再次用 `review: true` 或 `acknowledge: true` 核对该事件会续期。对话报错、空闲或处理期限届满时，Relay 再次提示继续核对。配额错误附有重置时间时，提醒排在重置之后。重启沿用已保存的期限。用户指定亲自验收时，在审核调用中传入 `waitForUser: true` 和当前 `expectedNotice` 暂停催办；用户确认后可沿用原事件验收，或用 `waitForUser: false` 恢复核对。
 
-编码结果由原对话调用 `relay_inspect(id, review: true, expectedNotice)` 开始核对。阻塞或子代理收到 Astra 回报时，负责的对话用 `relay_inspect(id, acknowledge: true, expectedNotice)` 开始处理。验收需要在 `relay_control(action: 'accept')` 提交同一事件 ID 和实际核对依据。续跑可更换 `notifyGroup`，传 `null` 时本轮独立回传。
+编码结果由原对话调用 `relay_inspect(id, review: true, expectedNotice)` 开始核对。阻塞或子代理收到 Astra 回报时，负责的对话用 `relay_inspect(id, acknowledge: true, expectedNotice)` 开始处理。默认返回结论、证据、变更文件和末条命令状态。用 `include` 按需读取 `goal`、`diff`、`activity`、`discussion`，或用 `["full"]` 读取完整详情。验收需要在 `relay_control(action: 'accept')` 提交同一事件 ID 和实际核对依据。续跑可更换 `notifyGroup`，传 `null` 时本轮独立回传。
 
 更换反重力账号后，在同一调度台的项目里打开新对话并发送「查看之前派出去的任务」。Relay 能唯一确认原会话时，新对话立即接管这条会话的全部未结束任务。需要选择原会话时，按提示回复「接手『[标题]』」，用最近任务的标题选一次。
 

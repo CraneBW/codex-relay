@@ -107,7 +107,8 @@ test('a delayed release reply from the first epoch also drains the reopened task
   writeFileSync(ssh, '#!/bin/sh\nfor command; do :; done\nanswer=$(/bin/sh -c "$command") || exit 1\n' +
     'if [ ! -e "$CODEX_RELAY_TARGET_DATA/old-ack" ]; then touch "$CODEX_RELAY_TARGET_DATA/old-ack"; ' +
     'while [ ! -e "$CODEX_RELAY_TARGET_DATA/deliver" ]; do sleep 0.05; done; fi\nprintf "%s\n" "$answer"\n');
-  const store = {tasks:new Map(), persist(next){this.tasks.set(next.id,next);},writeOwners:()=>[]};
+  const store = {tasks:new Map(), persist(next){this.tasks.set(next.id,next);},writeOwners:()=>[],
+    schedulingTasks(){ return [...this.tasks.values()]; }};
   const sup = new Supervisor(store), id='reopened';
   const task = epoch => ({id,host:'fixture',cwd:project,status:'done',targetEpoch:epoch,targetReleasePending:true});
   const ack = join(tmp,'registry','old-ack'), deliver = join(tmp,'registry','deliver');

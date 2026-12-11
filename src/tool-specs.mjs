@@ -62,6 +62,8 @@ export const relayTools = {
       review:z.boolean().optional().describe('由当前负责的主对话开始核对。编码任务使用 true 和当前事件 expectedNotice 开始逐项验收，Astra 讨论交回后使用 true 开始审核。'),
       waitForUser:z.boolean().optional().describe('用户指定亲自验收时，与 review: true 和当前 expectedNotice 一起传 true 暂停催办。传 false 恢复主对话审核。'),
       acknowledge:z.boolean().optional().describe('负责的对话开始处理阻塞或子代理讨论回报时使用 true，并提供该任务当前的 expectedNotice。'),
+      include:z.array(z.enum(['goal','diff','activity','discussion','full'])).max(5).default([])
+        .describe('默认返回结论、证据、变更文件和末条命令状态。按需附加任务原文、补丁、日志、讨论记录或全部详情。'),
       expectedNotice:taskId.optional().describe('从通知进入时可填写当前事件 ID。'), ...discussionWindow,
     },
   },

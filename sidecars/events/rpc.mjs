@@ -32,7 +32,7 @@ export function createRpcServer({ supervisor, store, notices, runtime, sockets, 
           const signal = AbortSignal.any([controller.signal, deadline]);
           for (;;) {
             const revision = store.revision;
-            result = supervisor.inspect(args);
+            result = supervisor.inspect({ ...args, include:[] });
             if (signal.aborted || !['queued','starting','running','stopping'].includes(result.status)) break;
             await store.wait(revision, signal);
           }

@@ -1,7 +1,14 @@
 import hashlib, json, shutil, socket, sqlite3, subprocess, sys, threading, uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from probe import ENV, MCP, NOTICES, ORIGIN, PROJECT, ROOT, TEMP, messages, notice, start_worker, until
+from probe import ENV, MCP as ProbeMCP, NOTICES, ORIGIN, PROJECT, ROOT, TEMP, messages, notice, start_worker, until
+
+
+class MCP(ProbeMCP):
+    def call(self, name, args):
+        if name == "relay_inspect" and args.get("id") and "include" not in args:
+            args = {**args, "include": ["full"]}
+        return super().call(name, args)
 
 ENV["CODEX_RELAY_CODEX"]=str(Path(__file__).parent.resolve()/"fake_codex.py")
 REVIEW_FILE = TEMP / 'review-instructions.md'
@@ -1352,6 +1359,16 @@ def check_telemetry(m):
     assert first['contextTokens'] == first['modelUsage'][luna]['contextTokens'] == 18
     assert first['changedFiles'] == [dict(path='telemetry.txt', kind='add', additions=1, deletions=0)]
     assert first['diff'].endswith('+latest\n') and not first['diffTruncated']
+    signed = m.scoped_args('relay_inspect', {'id': task}, ORIGIN)
+    default = m.req('tools/call', {'name':'relay_inspect', 'arguments':signed})['structuredContent']
+    assert default['result'] == first['result'] and default['noticeId'] == first['noticeId']
+    assert default['changedFiles'] == first['changedFiles'] and default['diffAvailable']
+    assert {'diff', 'goal', 'commands', 'events', 'discussion'}.isdisjoint(default)
+    assert default['command'] == {k:v for k, v in first['command'].items() if k != 'output'}
+    patch = m.scoped('relay_inspect', {'id': task, 'include': ['diff']})
+    assert patch['diff'] == first['diff'] and 'events' not in patch
+    activity = m.scoped('relay_inspect', {'id': task, 'include': ['activity']})
+    assert activity['commands'] == first['commands'] and 'diff' not in activity
 
     start = len(messages())
     m.control(task, 'resume', 'TELEMETRY KEEP_DIFF', difficulty='standard', idleTimeoutMs=0)

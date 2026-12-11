@@ -795,11 +795,20 @@ export class Store {
     return entry.summary;
   }
 
-  view(task, detail = false, { discussionLimit = defaultDiscussionLimit, discussionOffset = 0 } = {}, snapshot) {
+  view(task, detail = false, options = {}, snapshot) {
     const summary = this.#summary(task, snapshot);
     if (!detail) return summary;
+    const { discussionLimit = defaultDiscussionLimit, discussionOffset = 0 } = options;
+    let include = options.include;
+    if (include && (options.discussionLimit !== undefined || options.discussionOffset !== undefined))
+      include = [...include, 'discussion'];
     return this.#detail(task, summary, discussionLimit, discussionOffset,
-      [...this.tasks.values()].filter(t => t.origin === task.origin && t.dependsOn?.includes(task.id)));
+      [...this.tasks.values()].filter(t => t.origin === task.origin && t.dependsOn?.includes(task.id)), undefined, include);
+  }
+
+  #discussionRows() {
+    return this.#discussionPage ??= this.db.prepare(
+      `SELECT ${discussionColumns} FROM discussion_messages WHERE task_id=? ORDER BY rowid DESC LIMIT ? OFFSET ?`);
   }
 
   #discussion(task, limit, offset, pages) {
@@ -808,9 +817,7 @@ export class Store {
     if (pages?.has(key)) return pages.get(key);
     const discussionTotal = (this.#discussionCount ??= this.db.prepare(
       'SELECT COUNT(*) AS total FROM discussion_messages WHERE task_id=?')).get(task.id).total;
-    const discussion = (this.#discussionPage ??= this.db.prepare(
-      `SELECT ${discussionColumns} FROM discussion_messages WHERE task_id=? ORDER BY rowid DESC LIMIT ? OFFSET ?`
-    )).all(task.id, limit, offset).reverse();
+    const discussion = this.#discussionRows().all(task.id, limit, offset).reverse();
     const page = { discussion, discussionTotal };
     if (pages) {
       if (pages.size === 4) pages.delete(pages.keys().next().value);
@@ -824,25 +831,38 @@ export class Store {
     // A reopened discussion keeps the previous run's conclusion in its transcript.
     const row = task.runKey ? (this.#discussionByKey ??= this.db.prepare(
       `SELECT ${discussionColumns} FROM discussion_messages WHERE task_id=? AND message_key=?`
-    )).get(task.id, task.runKey + '/conclusion') : this.#discussionPage.get(task.id, 1, 0);
+    )).get(task.id, task.runKey + '/conclusion') : this.#discussionRows().get(task.id, 1, 0);
     if (row?.messageKey.endsWith('/conclusion') && row.body.trim()) return row;
     return acceptedDiscussionConclusion(task);
   }
 
-  #detail(task, summary, limit, discussionOffset, downstreams, pages) {
-    const { discussion, discussionTotal } = this.#discussion(task,
-      Math.min(maxDiscussionLimit, Math.max(1, limit)), discussionOffset, pages);
+  #detail(task, summary, limit, discussionOffset, downstreams, pages, include) {
+    const full = include === undefined || include.includes('full');
+    const wants = section => full || include.includes(section);
+    let transcript;
+    if (wants('discussion')) {
+      const { discussion, discussionTotal } = this.#discussion(task,
+        Math.min(maxDiscussionLimit, Math.max(1, limit)), discussionOffset, pages);
+      transcript = { discussion, discussionTotal, discussionOffset,
+        discussionTruncated:discussionOffset + discussion.length < discussionTotal };
+    }
+    const patch = wants('diff');
+    const delta = task.worktreeReviewDelta;
+    const activity = wants('activity') ? { command:task.command, commands:task.commands, events:task.events } :
+      { command:task.command ? { ...task.command, output:undefined } : null };
     const upstreams = summary.dependsOn.map(id => this.tasks.get(id)).filter(t => t?.origin === task.origin).map(reference);
-    return { ...summary, ...(task.worktreeReviewDelta ? { worktreeReviewDelta:task.worktreeReviewDelta } : {}), goal: task.goal, threadId: task.threadId, upstreams, downstreams: downstreams.map(reference),
+    return { ...summary, ...(delta ? { worktreeReviewDelta:patch ? delta : { ...delta, diff:undefined } } : {}),
+      ...(wants('goal') || task.originalOrigin || task.delegateOrigin ? { goal:task.goal } : {}),
+      threadId: task.threadId, upstreams, downstreams: downstreams.map(reference),
       ...(task.template ? { acceptanceCriteria: task.acceptanceCriteria } : {}),
       ...(task.originalOrigin ? { originalOrigin: task.originalOrigin, adoptedAt: task.adoptedAt } : {}),
-      result: task.result, command: task.command, commands: task.commands, events: task.events, noticeId: task.noticeId,
-      discussion, discussionTotal, discussionOffset,
+      result: task.result, ...activity, noticeId: task.noticeId, ...transcript,
       ...(task.kind === 'discussion' ? { discussionConclusion:this.#discussionConclusion(task) } : {}),
-      discussionTruncated: discussionOffset + discussion.length < discussionTotal, handoff: task.handoff || null,
+      handoff: task.handoff || null,
       deliveryError: task.deliveryError || '', turnId: task.turnId, turns: task.turns ?? null,
       startedAt: task.startedAt ?? null, finishedAt: task.finishedAt ?? null, durationMs: task.durationMs ?? null,
-      timeouts: task.timeouts ?? {}, diff: task.diff ?? '', diffTruncated: !!task.diffTruncated, changedFiles: task.changedFiles ?? [] };
+      timeouts: task.timeouts ?? {}, ...(patch ? { diff:task.diff ?? '' } : { diffAvailable:!!task.diff }),
+      diffTruncated: !!task.diffTruncated, changedFiles: task.changedFiles ?? [] };
   }
 
   #boardState() {
