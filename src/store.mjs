@@ -17,6 +17,7 @@ const defaultDiscussionLimit = 8;
 const maxDiscussionLimit = 100;
 const discussionColumns = "message_key AS messageKey, speaker, body, at, CASE WHEN speaker='Astra Max' THEN 'astra' ELSE actor END AS actor";
 const previewFlushDelays = [250, 1000, 4000];
+const historyFields = ['goal', 'prompt', 'events', 'commands', 'command'];
 export const clip = (value, size = 2400) => String(value ?? '').slice(0, size);
 export const tail = (value, size = 2400) => String(value ?? '').slice(-size);
 export const now = () => new Date().toISOString();
@@ -131,6 +132,12 @@ function statsKey(task) {
 const taskOrder = (a, b) => Number(terminal.has(a.status)) - Number(terminal.has(b.status)) ||
   b.updated.localeCompare(a.updated);
 
+function normalizeCommands(task) {
+  task.commands ??= task.command ? [task.command] : [];
+  if (task.commands.length) task.command = task.commands.at(-1);
+  return task;
+}
+
 export class Store {
   #syncMode = 'FULL';
   #previewFailures = new Map();
@@ -139,6 +146,10 @@ export class Store {
   #patchSources = new Map();
   #readArchivedPatch;
   #readLegacyPatch;
+  #history = new WeakMap();
+  #selectHistory;
+  #selectGoal;
+  #historyView;
   #derived = new WeakMap();
   #indexed = new WeakMap();
   #nextPosition = 0;
@@ -167,9 +178,13 @@ export class Store {
     this.pruneAdoptionBindings();
     this.tasks = new Map();
     const localPaths = new Map();
+    const finished = "json_extract(tasks.body,'$.status') IN ('done','cancelled')";
+    const historyPaths = historyFields.map(key => "'$." + key + "'").join(', ');
     const rows = iterateRows(this.db, `
-      SELECT CASE WHEN json_type(tasks.body,'$.diff') IS NULL THEN tasks.body
+      SELECT CASE WHEN ${finished} THEN json_remove(tasks.body,'$.diff',${historyPaths})
+                  WHEN json_type(tasks.body,'$.diff') IS NULL THEN tasks.body
                   ELSE json_remove(tasks.body,'$.diff') END AS body,
+        CASE WHEN ${finished} THEN json_remove(coalesce(tasks.body->'$.commands[#-1]',tasks.body->'$.command'),'$.output') END AS command,
         CASE WHEN json_type(tasks.body,'$.diff') = 'text' AND json_extract(tasks.body,'$.diff') <> '' THEN 'legacy'
              WHEN json_type(tasks.body,'$.diff') IS NULL AND task_diffs.id IS NOT NULL THEN 'archive' END AS patch
       FROM tasks LEFT JOIN task_diffs USING(id) ORDER BY tasks.rowid`);
@@ -180,8 +195,8 @@ export class Store {
         if (!localPaths.has(task.cwd)) localPaths.set(task.cwd, localWorkspace(task.cwd));
         task.cwd = localPaths.get(task.cwd);
       }
-      task.commands ??= task.command ? [task.command] : [];
-      if (task.commands.length) task.command = task.commands.at(-1);
+      if (terminal.has(task.status)) this.#compactHistory(task, row.command && JSON.parse(row.command));
+      else normalizeCommands(task);
       this.#rememberCommit(task);
       this.#indexChange(task, false);
       this.tasks.set(task.id, task);
@@ -233,6 +248,7 @@ export class Store {
     for (const task of removed) {
       clearTimeout(this.previewTimers.get(task.id));
       this.previewTimers.delete(task.id);
+      if (this.#historyView?.task === task) this.#historyView = undefined;
       this.tasks.delete(task.id);
       this.#patchSources.delete(task.id);
       this.#scheduling.delete(task);
@@ -348,6 +364,35 @@ export class Store {
     else this.#patchSources.delete(task.id);
   }
 
+  #compactHistory(task, command = Object.hasOwn(task, 'command') ? task.command : this.#history.get(task)) {
+    if (terminal.has(task.status)) {
+      this.#history.set(task, command ? { ...command, output:undefined } : null);
+      for (const key of historyFields) delete task[key];
+      this.#derived.get(task)?.pages.clear();
+    } else this.#history.delete(task);
+  }
+
+  #readHistory(task) {
+    const row = (this.#selectHistory ??= this.db.prepare('SELECT ' + historyFields.map(key =>
+      "body->'$." + key + "' AS " + key).join(', ') + ' FROM tasks WHERE id=?')).get(task.id);
+    if (!row) throw Error('任务历史已不存在。');
+    const details = {};
+    for (const key of historyFields) if (row[key] !== null) details[key] = JSON.parse(row[key]);
+    return normalizeCommands(details);
+  }
+
+  readGoal(task) {
+    if (Object.hasOwn(task, 'goal') || !this.#history.has(this.tasks.get(task.id))) return task.goal;
+    const row = (this.#selectGoal ??= this.db.prepare("SELECT body->'$.goal' AS goal FROM tasks WHERE id=?")).get(task.id);
+    return row?.goal ? JSON.parse(row.goal) : undefined;
+  }
+
+  #writeSnapshot(task) {
+    // An old or compact live record keeps its payload in the original SQLite row.
+    const details = this.#history.has(this.tasks.get(task.id)) ? this.#readHistory(task) : null;
+    return { ...details, ...task };
+  }
+
   #rememberCommit(task) {
     this.#persisted.set(task, { version:(this.#persisted.get(task)?.version ?? 0) + 1,
       status:task.status, noticeId:task.noticeId, delivery:task.delivery, lease:task.lease,
@@ -401,6 +446,7 @@ export class Store {
       clearTimeout(this.previewTimers.get(task.id));
       this.previewTimers.delete(task.id);
       this.#publishDiff(live, diffSource);
+      this.#compactHistory(live);
       this.tasks.set(task.id, live);
       this.#indexChange(live, !!message);
       if (!streaming) this.#rememberCommit(live);
@@ -417,7 +463,8 @@ export class Store {
   #writeTask({ task: proposed, notice, message, noticeState, preserveUpdated }, streaming) {
     const live = this.tasks.get(proposed.id) ?? proposed;
     const previous = this.#persisted.get(live);
-    const task = { ...proposed, updated: preserveUpdated ? proposed.updated : now() };
+    const task = this.#writeSnapshot(proposed);
+    if (!preserveUpdated) task.updated = now();
     if (!previous && !task.host && task.cwd) task.cwd = localWorkspace(task.cwd);
     const invalidatedNotice = !!previous?.noticeId && (task.status !== previous.status || task.noticeId !== previous.noticeId);
     const resetHandoff = notice || !streaming && !actionableNotice(task) && (task.handoffState || task.handoffContinued);
@@ -562,14 +609,14 @@ export class Store {
         const waitingForUser = task.status === 'review' && task.handoffState === 'waiting_user';
         clearHandoff(task);
         if (waitingForUser) task.handoffState = 'waiting_user';
-        task.events = [...task.events];
+        task.events = task.events ? [...task.events] : this.#readHistory(task).events;
         this.log(task, 'adopted', `已由对话 ${newOrigin} 从原对话 ${fromOrigin} 接管`);
         if (task.noticeId && updateNotice.run(newOrigin, task.id, task.noticeId, task.status).changes > 0) {
           pendingNotices = true;
           task.delivery = 'pending';
           task.deliveryError = '';
         }
-        const draft = { ...task };
+        const draft = this.#writeSnapshot(task);
         diffSources.set(task.id, this.#writeDiff(draft));
         upsert.run(task.id, task.origin, task.requestKey, JSON.stringify(draft));
       }
@@ -589,6 +636,7 @@ export class Store {
       clearTimeout(this.previewTimers.get(task.id));
       this.previewTimers.delete(task.id);
       this.#publishDiff(task, diffSources.get(task.id));
+      this.#compactHistory(task);
       this.#indexChange(task, false);
       this.#rememberCommit(task);
     }
@@ -639,7 +687,8 @@ export class Store {
 
   log(task, kind, text) {
     if (!text) return;
-    task.events.push({ time: now(), kind, text: clip(text) });
+    if (!task.events && this.#history.has(this.tasks.get(task.id))) task.events = this.#readHistory(task).events;
+    (task.events ??= []).push({ time: now(), kind, text: clip(text) });
     if (task.events.length > 36) task.events.shift();
   }
 
@@ -809,6 +858,7 @@ export class Store {
   #invalidateView(task) {
     const entry = this.#derived.get(task);
     if (entry) entry.summary = entry.detail = undefined;
+    if (this.#historyView?.task === task) this.#historyView = undefined;
   }
 
   #indexChange(task, message) {
@@ -908,14 +958,15 @@ export class Store {
     return page;
   }
 
-  #discussionConclusion(task) {
+  #discussionConclusion(task, history) {
     if (task.status !== 'done') return null;
     // A reopened discussion keeps the previous run's conclusion in its transcript.
     const row = task.runKey ? (this.#discussionByKey ??= this.db.prepare(
       `SELECT ${discussionColumns} FROM discussion_messages WHERE task_id=? AND message_key=?`
     )).get(task.id, task.runKey + '/conclusion') : this.#discussionRows().get(task.id, 1, 0);
     if (row?.messageKey.endsWith('/conclusion') && row.body.trim()) return row;
-    return acceptedDiscussionConclusion(task);
+    const details = history ?? (this.#history.has(task) ? this.#readHistory(task) : task);
+    return acceptedDiscussionConclusion(task, details.events);
   }
 
   #detail(task, summary, limit, discussionOffset, downstreams, { pages, include, primaryPatch = true } = {}) {
@@ -930,16 +981,19 @@ export class Store {
     }
     const patch = wants('diff');
     const delta = task.worktreeReviewDelta;
-    const activity = wants('activity') ? { command:task.command, commands:task.commands, events:task.events } :
-      { command:task.command ? { ...task.command, output:undefined } : null };
+    const archived = this.#history.has(task);
+    const history = archived && wants('activity') ? this.#readHistory(task) : null;
+    const details = history ?? task;
+    const activity = wants('activity') ? { command:details.command, commands:details.commands, events:details.events } :
+      { command:archived ? this.#history.get(task) : task.command ? { ...task.command, output:undefined } : null };
     const upstreams = summary.dependsOn.map(id => this.tasks.get(id)).filter(t => t?.origin === task.origin).map(reference);
     return { ...summary, ...(delta ? { worktreeReviewDelta:patch ? delta : { ...delta, diff:undefined } } : {}),
-      ...(wants('goal') || task.originalOrigin || task.delegateOrigin ? { goal:task.goal } : {}),
+      ...(wants('goal') || task.originalOrigin || task.delegateOrigin ? { goal:history ? history.goal : this.readGoal(task) } : {}),
       threadId: task.threadId, upstreams, downstreams: downstreams.map(reference),
       ...(task.template ? { acceptanceCriteria: task.acceptanceCriteria } : {}),
       ...(task.originalOrigin ? { originalOrigin: task.originalOrigin, adoptedAt: task.adoptedAt } : {}),
       result: task.result, ...activity, noticeId: task.noticeId, ...transcript,
-      ...(task.kind === 'discussion' ? { discussionConclusion:this.#discussionConclusion(task) } : {}),
+      ...(task.kind === 'discussion' ? { discussionConclusion:this.#discussionConclusion(task, history) } : {}),
       handoff: task.handoff || null,
       deliveryError: task.deliveryError || '', turnId: task.turnId, turns: task.turns ?? null,
       startedAt: task.startedAt ?? null, finishedAt: task.finishedAt ?? null, durationMs: task.durationMs ?? null,
@@ -1056,7 +1110,12 @@ export class Store {
     let task = this.tasks.get(selected);
     const detail = () => {
       if (!task || (scopedHost && !inWorkspace(task))) return null;
-      const entry = this.#entry(task);
+      let entry;
+      if (this.#history.has(task)) {
+        // Opening older tasks must not accumulate their full transcripts in the board cache.
+        if (this.#historyView?.task !== task) this.#historyView = { task, pages:new Map() };
+        entry = this.#historyView;
+      } else entry = this.#entry(task);
       let cached = entry.detail;
       if (cached?.snapshot !== snapshot || cached.limit !== discussionLimit || cached.offset !== discussionOffset) {
         const view = this.#detail(task, this.#boardSummary(task, snapshot), discussionLimit, discussionOffset,

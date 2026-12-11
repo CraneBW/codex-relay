@@ -209,7 +209,7 @@ export const control = {
       const reconciling = needsReconciliation(t) || a.resumeIntent === 'recover';
       if (reconciling && !t.threadId) throw Error('原任务还没有可核对的 Codex 会话。');
       // An existing native thread already contains its original task.
-      const prompt = (t.threadId ? '' : t.goal + '\n\n') + (discussion ? '追问：' : '继续指令：') + a.note;
+      const prompt = (t.threadId ? '' : this.store.readGoal(t) + '\n\n') + (discussion ? '追问：' : '继续指令：') + a.note;
       const handedBack = ['host', 'waiting_user'].includes(t.status) ||
         t.result?.summary?.startsWith('Codex 正在等待处理 ');
       const followup = a.resumeIntent === 'followup' || (!a.resumeIntent && (!reconciling || handedBack));

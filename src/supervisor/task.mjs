@@ -6,7 +6,7 @@ import { isDesktopReplyRoute } from '../reply-route.mjs';
 
 export const stoppedResult = (summary, evidence = '', next = '') => ({ outcome: 'blocked', summary: clip(summary), evidence: clip(evidence), next: clip(next) });
 
-export const taskDraft = task => ({ ...task, events:[...(task.events ?? [])] });
+export const taskDraft = task => task.events ? { ...task, events:[...task.events] } : { ...task };
 
 export function canonicalPath(path) {
   try { return realWorkspacePath(path); } catch { return path; }

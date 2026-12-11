@@ -576,7 +576,8 @@ test('cancel cascade stops queued descendants only within the conversation', asy
   f.supervisor.finish(root.id, 'blocked');
   await f.control(root.id, 'cancel', { cascade: true });
   assert.deepEqual([root, child, grandchild].map(t => f.status(t.id)), ['cancelled', 'cancelled', 'cancelled']);
-  assert.match(f.store.tasks.get(grandchild.id).events.at(-1).text, /级联取消/);
+  const cancelled = f.store.view(f.store.tasks.get(grandchild.id), true, { include:['activity'] });
+  assert.match(cancelled.events.at(-1).text, /级联取消/);
   assert.notEqual(f.status(unrelated.id), 'cancelled');
 });
 

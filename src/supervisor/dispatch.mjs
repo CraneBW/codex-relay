@@ -115,7 +115,8 @@ export const dispatch = {
       if ((known.kind ?? 'execution') !== kind || (known.template ?? null) !== template ||
           !!known.goalMode !== (a.goalMode === true) ||
           (templated && (known.title !== title || known.initialDifficulty !== difficulty)) ||
-          (known.host ?? null) !== host || dispatchCwd !== cwd || known.goal !== goal || known.mode !== mode || (known.initialModel ?? known.model) !== model ||
+          (known.host ?? null) !== host || dispatchCwd !== cwd || this.store.readGoal(known) !== goal || known.mode !== mode ||
+          (known.initialModel ?? known.model) !== model ||
           (known.initialEffort ?? known.effort) !== effort || (known.graphId ?? null) !== graphId ||
           (known.graphTitle ?? null) !== graphTitle || (known.nodeLabel ?? null) !== nodeLabel ||
           originalParents.length !== dependsOn.length || dependsOn.some(parent => !originalParents.includes(parent)))

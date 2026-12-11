@@ -53,6 +53,38 @@ test('persist round-trips tasks, notices and discussion messages across reopen',
   assert.deepEqual(detail.discussion.map(m => [m.speaker, m.body, m.actor]), [['反重力', 'why?', 'main']]);
 });
 
+test('cold history stays lossless through reload, failed writes, adoption and reopening', t => {
+  const f = fixture(t);
+  const store = f.open();
+  const goal = '原始目标\0\ud800';
+  const command = { id:'command', status:'completed', output:'日志\0\ud800' };
+  const events = [{ kind:'accepted', time:'2026-01-15T12:00:00Z', text:'已核对' }];
+  const record = task({ status:'done', goal, prompt:'原生轮次输入', commands:[command], command, events });
+  store.persist(record);
+  assert.equal(record.goal, undefined);
+  assert.equal(record.events, undefined);
+  store.close();
+
+  const reopened = f.open();
+  const cold = reopened.tasks.get(record.id);
+  const detail = () => reopened.view(cold, true, { include:['full'] });
+  assert.equal(reopened.readGoal(cold), goal);
+  assert.deepEqual(detail().commands, [command]);
+  assert.deepEqual(detail().events, events);
+  assert.throws(() => reopened.persist({ ...cold, origin:null }));
+  assert.deepEqual(detail().command, command);
+
+  reopened.adoptTasks([cold], 'new-origin');
+  assert.equal(reopened.view(cold, true, { include:[] }).command.id, command.id);
+  const next = { ...cold, status:'queued' };
+  reopened.log(next, 'host', '请复核');
+  reopened.persist(next);
+  assert.equal(cold.goal, goal);
+  assert.equal(cold.prompt, '原生轮次输入');
+  assert.deepEqual(cold.commands, [command]);
+  assert.deepEqual(cold.events.slice(-3).map(event => event.kind), ['accepted', 'adopted', 'host']);
+});
+
 test('completed discussion keeps its attributed conclusion outside each live and reopened history window', t => {
   const f = fixture(t);
   const store = f.open();
