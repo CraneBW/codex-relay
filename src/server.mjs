@@ -22,10 +22,10 @@ const uri = 'ui://codex-relay/board.html';
 const panelPath = join(serverDir, 'board.html');
 let panelHtml;
 const context = {
-  origin: z.string().optional().describe('由反重力钩子写入当前对话 ID。'),
-  roots: z.array(z.string()).max(100).optional().describe('由反重力钩子写入挂载的目录。'),
-  hostProof: z.string().optional().describe('由宿主钩子填写，调用方省略。'),
-  replyRoute: z.string().regex(replyRoutePattern).optional().describe('由宿主钩子填写回传后台，调用方省略。'),
+  origin: z.string().optional(),
+  roots: z.array(z.string()).max(100).optional(),
+  hostProof: z.string().optional().describe('身份和回传字段由宿主填写。'),
+  replyRoute: z.string().regex(replyRoutePattern).optional(),
 };
 const appOnly = { ui: { visibility: ['app'] } };
 const modelOnly = { ui: { visibility: ['model'] } };
@@ -74,24 +74,24 @@ server.registerTool('relay_health', { description: '只读检查当前宿主 MCP
 });
 registerShared('dispatch');
 registerShared('templates');
-if (!desktop) register('relay_discuss', '邀请 Astra Max 讨论实验、结果或方案。在只读工作目录中核对材料，返回结论、证据与分歧，唤醒当前控制讨论的对话。', {
+if (!desktop) register('relay_discuss', '请 Astra Max 只读讨论。结论、证据与分歧回到负责对话。', {
   requestKey:z.string().trim().min(1).max(140), title:z.string().trim().min(1).max(160),
-  question:z.string().trim().min(1).max(6000), position:z.string().trim().min(1).max(7000).describe('对当前问题的初步判断或疑点。'),
-  materials:z.string().max(10000).optional().describe('相关文件路径、已运行的结果或约束。'),
-  delegate:z.enum(['subagent']).optional().describe('待直系子代理 claim 后启动首轮。与 delegateOrigin 互斥。'),
-  delegateOrigin:taskId.optional().describe('直接绑定已知的直系子代理对话 ID，通过谱系校验后启动。与 delegate 互斥。'),
-  worktree:z.boolean().optional().describe('讨论为只读。传 true 会拒绝。'),
+  question:z.string().trim().min(1).max(6000), position:z.string().trim().min(1).max(7000).describe('当前判断或疑点。'),
+  materials:z.string().max(10000).optional().describe('证据、路径和约束。'),
+  delegate:z.enum(['subagent']).optional().describe('等直系子代理 claim。与 delegateOrigin 互斥。'),
+  delegateOrigin:taskId.optional().describe('已就绪的直系子代理对话 ID。与 delegate 互斥。'),
+  worktree:z.boolean().optional().describe('只读讨论须省略或为 false。'),
   ...execution, ...graph, ...notification, ...context,
 }, 'discuss');
 registerShared('inspect');
 registerShared('control');
-if (!desktop) register('relay_adopt', '原对话负责派单。用户在新对话明确说「查看之前派出去的任务」时，传 scope: conversation 接管同一项目原会话中所有未结束的任务。多个候选时让用户按返回的 sourceTitle 点名，再带该标题调用。已结束的任务列为历史。无参数是只读查找。传 id 接管一张明确指定的任务。', {
-  id: taskId.optional().describe('用户明确指定要接管的单笔任务 UUID。省略时只读列出候选会话。'),
-  fromOrigin: taskId.optional().describe('与 id 一起提供时，核对任务当前所属对话。'),
-  scope: z.literal('conversation').optional().describe('按原会话整批接管。仅当用户明确要求查看旧会话之前派出的任务或选择候选时填写。'),
-  sourceTitle: z.string().trim().min(1).max(260).optional().describe('scope 为 conversation 时使用。多个候选由用户点名后填写返回的完整标题。首次调用省略。'),
-  includeRemote: z.boolean().optional().describe('只读查找或接管单张任务时筛选远端 SSH 任务。'),
-  adoptionProof: z.string().optional().describe('由宿主钩子填写，调用方省略。'),
+if (!desktop) register('relay_adopt', '用户明确说「查看之前派出去的任务」或要求接手时使用。新对话接收后续结果。无参数只查候选。', {
+  id: taskId.optional().describe('用户点名的单笔任务。'),
+  fromOrigin: taskId.optional().describe('与 id 一起校对当前所属对话。'),
+  scope: z.literal('conversation').optional().describe('接管同项目原对话的全部未结束任务。'),
+  sourceTitle: z.string().trim().min(1).max(260).optional().describe('接管会话时填用户选定的候选完整标题。首次省略。'),
+  includeRemote: z.boolean().optional().describe('单笔接管或只读查找时筛选 SSH 任务。'),
+  adoptionProof: z.string().optional().describe('宿主签发。'),
   ...context,
 }, 'adopt');
 

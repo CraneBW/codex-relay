@@ -47,7 +47,7 @@
   "src/reply-route.mjs": "309146481ef5041be712498e1cf90edbbcb18512b7f9baa42e14d9fa35528f1f",
   "src/review.mjs": "5da3ba51502cceb956444ed5fb6c074d39f145500b4cedf54dcc5746dee2df58",
   "src/runtime-health.mjs": "09a8a521ce190408188b8fc0e669df93c4e6c6e0ee6487ede71ef0eef45a8438",
-  "src/server.mjs": "54eae61450f9cedc444b358401d0fbea8206cfd0af0b73be23213cd64d5f6f6a",
+  "src/server.mjs": "3ace11bf6373a6708a5e570390c9ad402b352cc512b94fc35fdac5fa66af7788",
   "src/store-schema.mjs": "f0c7037acaf932dbdf98aeaaee5662bdaff5d7b9f5e9ad314bf3bec7cbdc05e8",
   "src/store.mjs": "517b0908fde53a97733b90d1c0f92dc95b1d6ca89a083f89132b116284e727ea",
   "src/supervisor.mjs": "e75f0222c67e56d24b57696932f39e13da13941ad9f0408ea8aaebced1a654f5",
@@ -66,7 +66,7 @@
   "src/target-runner.cjs": "5ff4f9f6ef644bfd25495f4fa1466b293a04c64d371ba80a61fb495e1e2988b5",
   "src/task-inputs.mjs": "1746cad222f37ac80d07aa1eb0e4b2f8296076c48e35f966e29c169fb07b3bde",
   "src/templates.mjs": "d9aa88762f48a224f7fd2b8f960f5863f86fde1bbf2d8b7c2f672b37649755fd",
-  "src/tool-specs.mjs": "48433252df6a37f7dfba7352657317c8964b6fcdb26146bc4ab3413cacbaf94c",
+  "src/tool-specs.mjs": "9ab8cf2a4675380d2e25f10fdea5b0bd9e96e84c00db707d5a9bb6db006d4da1",
   "src/version.mjs": "9c844d20f7c7770557407e7fe52f4c3b0e2e9ffb770d4c3783eda336e71bc5d1",
   "src/worker-client.mjs": "632afa4cae3c5c9193992cfa916ee1d5604fcefb1d3cf25a25b8216276bc5c5a",
   "src/worktree-job.mjs": "2a9c15ecd1ee058e40fcb708edd9e8e91a73cfc9d6a43a6fe54ed6aade0d1239",
@@ -76,6 +76,6 @@
   "dist/board.html": "33db3eb3c5f25fc05cefdbf11e1559bf11142a8001ad631d59916deaecfda2d3",
   "dist/desktop-notice.cjs": "079e318f659507abc3db1e7cf3fc08d7e60e92464f0e0d0a432dbf55db6ad8ef",
   "dist/dsh-client.js": "cf3764f1256d39041cd457437348b2f0396d373778b6673b00bd8c6b504cb67a",
-  "dist/dsh.mjs": "2d82b581b4315a9e8caea9aa191710438eee8f52fdb17e61780b96f085729af4",
-  "dist/server.cjs": "40639cf04bdb5be1c30bd32095bc8fd3bd7d776eb687619b4cdf651fdfcf69df"
+  "dist/dsh.mjs": "55df96734e19716bd7b15666c31f8101444d48f393211b016b3ee3fe4224a5d7",
+  "dist/server.cjs": "16da84273162e7b700e351769f11af832dec02c6e5948cacea5e7c84c2b522fd"
 }
