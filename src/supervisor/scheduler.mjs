@@ -6,7 +6,25 @@ import { executionText } from '../prompt-scope.mjs';
 import { stoppedResult } from './task.mjs';
 
 const dependencyHeader = '\n\n已验收的上游产出。以下内容供本任务引用。\n';
+const rowHeader = '\n\n已验收的上游产出。每行按列名排列，空文本表示缺项，数字引用本行对应列（从 1 开始）。\n';
 const maxDependencyContext = 12000;
+
+function encodeDependencyContext(sources) {
+  const records = dependencyHeader + JSON.stringify(sources);
+  const columns = [...new Set(sources.flatMap(Object.keys))];
+  const rows = sources.map(source => {
+    const first = new Map();
+    return columns.map((key, column) => {
+      const text = source[key] || '';
+      if (!text) return '';
+      if (first.has(text)) return first.get(text);
+      first.set(text, column + 1);
+      return text;
+    });
+  });
+  const compact = rowHeader + JSON.stringify({ columns, rows });
+  return compact.length < records.length ? compact : records;
+}
 
 export const scheduler = {
   controlResult(task, options) {
@@ -142,14 +160,17 @@ export const scheduler = {
       }
       return Object.fromEntries(Object.entries(source).filter(([, value]) => value));
     });
-    const budget = maxDependencyContext - dependencyHeader.length;
-    let payload = JSON.stringify(sources);
-    // Shorten all sources together so a long first result cannot crowd out later dependencies.
-    for (let fieldLimit = 1600; payload.length > budget;) {
-      fieldLimit = Math.floor(fieldLimit * budget / payload.length);
-      payload = JSON.stringify(sources.map(source => Object.fromEntries(
-        Object.entries(source).map(([key, value]) => [key, clip(value, fieldLimit)]))));
+    const encoded = encodeDependencyContext(sources);
+    if (encoded.length <= maxDependencyContext) return encoded;
+    // Find the longest common field limit that fits, after deduplication.
+    const sized = limit => encodeDependencyContext(sources.map(source => Object.fromEntries(
+      Object.entries(source).map(([key, value]) => [key, clip(value, limit)]))));
+    let low = 0, high = 1600;
+    while (low < high) {
+      const limit = Math.ceil((low + high) / 2);
+      if (sized(limit).length <= maxDependencyContext) low = limit;
+      else high = limit - 1;
     }
-    return dependencyHeader + payload;
+    return sized(low);
   },
 };

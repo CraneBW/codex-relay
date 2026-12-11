@@ -650,9 +650,14 @@ def check_context_budget():
         }]));
         const context = new Supervisor({ tasks }).dependencyContext({ dependsOn: [...tasks.keys()] });
         assert.ok(context.length <= 12000, context.length);
-        const sources = JSON.parse(context.slice(context.indexOf('[')));
+        const packed = JSON.parse(context.trim().split('\n').at(-1));
+        assert.ok(packed.rows.some(row => row.some(value => Number.isInteger(value))));
+        const sources = packed.rows.map(row => Object.fromEntries(packed.columns.map((key, i) => [
+          key, typeof row[i] === 'number' ? row[row[i] - 1] : row[i],
+        ])));
         assert.deepEqual(sources.map(source => source.节点), [...tasks.values()].map(task => task.title));
         assert.ok(sources.every(source => source.结论 && source.证据 && source.验收结论 && source.分歧与限制 && source.子代理交接纪要));
+        assert.ok(sources.every(source => source.证据.length > 250));
     '''], check=True, cwd=ROOT, env=ENV)
     print('PASS serialized DAG context stays within 12000 characters with all 24 upstreams')
 

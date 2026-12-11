@@ -107,6 +107,22 @@ try {
       diffBytes:bytes(expanded),
       latency:measure(() => bytes(inspect())),
     };
+    const repeated = line.trim();
+    const dependencyTasks = new Map(Array.from({ length:24 }, (_, i) => [i, {
+      title:'Upstream ' + i, kind:'discussion', current:repeated,
+      result:{ summary:repeated, evidence:repeated, disagreement:repeated },
+      handoff:{ note:repeated },
+    }]));
+    const dependent = { dependsOn:[...dependencyTasks.keys()] };
+    const pack = () => new Supervisor({ tasks:dependencyTasks }).dependencyContext(dependent);
+    const context = pack();
+    const wireContext = JSON.parse(context.trim().split('\n').at(-1));
+    const restored = Array.isArray(wireContext) ? wireContext : wireContext.rows.map(row =>
+      Object.fromEntries(wireContext.columns.map((key, i) => [key,
+        typeof row[i] === 'number' ? row[row[i] - 1] : row[i]])));
+    assert.equal(restored.length, dependencyTasks.size);
+    for (const source of restored) assert.equal(source.子代理交接纪要, repeated);
+    const dependencies = { bytes:Buffer.byteLength(context), latency:measure(pack) };
     const idleSchedule = measure(() => supervisor.schedule());
     const dispatchReplay = measure(() => supervisor.dispatch(args));
     const admission = [];
@@ -137,7 +153,7 @@ try {
       open:{ ms:+openTime.toFixed(3), cpuMs:(openCpu.user + openCpu.system) / 1000,
         rssChangeBytes:afterOpen.rss - beforeOpen.rss, heapChangeBytes:afterOpen.heapUsed - beforeOpen.heapUsed },
       idleSchedule, dispatchReplay, dispatchFresh:{ samples, p50Ms:admit(.5), p95Ms:admit(.95), p99Ms:admit(.99) },
-      outbox, reports, taskWaiters:{ count:waiters.length, unrelatedWakeups:unrelatedWakeupsBeforeAbort },
+      outbox, reports, dependencies, taskWaiters:{ count:waiters.length, unrelatedWakeups:unrelatedWakeupsBeforeAbort },
       processPeakRssKiB:process.resourceUsage().maxRSS,
     }, null, 2));
   } finally {
