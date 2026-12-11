@@ -52,7 +52,7 @@
   "src/store.mjs": "517b0908fde53a97733b90d1c0f92dc95b1d6ca89a083f89132b116284e727ea",
   "src/supervisor.mjs": "e75f0222c67e56d24b57696932f39e13da13941ad9f0408ea8aaebced1a654f5",
   "src/supervisor/adoption.mjs": "bcf0b9e67996bf275168a0772f762fb7dc2a6ef55fa90ca711e57934e3128d06",
-  "src/supervisor/control.mjs": "81ea61db2a7dbca6736f563319e876e1d44ee30df70bba0ee6ce2b6eea9c5b09",
+  "src/supervisor/control.mjs": "b28b6376b0e2be16722c7512bc70adceccb2b7f657736de0a049ed6093e9290c",
   "src/supervisor/discussion.mjs": "32e8ec56731197b0121ed7795d1eac9e7c669b1384da248f5a543a23cd1ccfcc",
   "src/supervisor/dispatch.mjs": "1db3e332b74ae96bc6dca644bed7f2e49b8e096659aa324e5cd6b8a335113acc",
   "src/supervisor/goal.mjs": "b3b07c197520d4dc95def6b4e178fafc99f27ddd2fab61224534ce54d1e9f22c",

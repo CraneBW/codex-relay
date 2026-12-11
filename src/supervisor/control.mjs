@@ -163,7 +163,8 @@ export const control = {
       if (a.action === 'accept' && t.status !== 'done' && a.mergeStrategy !== 'skip') assertMergeSource(t);
     }
     if (this.acceptances.has(t.id)) {
-      if (a.action === 'accept' && a.mergeStrategy !== 'skip' && a.expectedNotice === t.noticeId)
+      // The merge can already be durable while cleanup and the lease release are still in flight.
+      if (a.action === 'accept' && (t.status === 'done' || a.mergeStrategy !== 'skip' && a.expectedNotice === t.noticeId))
         return this.acceptanceResult(t, a);
       throw Error('这项工作树验收正在进行，请用 relay_inspect 查看操作状态。');
     }

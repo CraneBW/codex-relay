@@ -182,6 +182,30 @@ test('batch acceptance checks each owner, review, and event and keeps successful
   assert.equal(f.inspect(first.id).events.filter(event => event.kind === 'accepted').length, 1);
 });
 
+test('an acceptance retry joins worktree cleanup after the merge is already done', async t => {
+  const f = fixture(t);
+  const { id } = await f.dispatch('worktree merge', { mode:'read' });
+  f.supervisor.finish(id, 'done');
+  const task = f.store.tasks.get(id);
+  const expectedNotice = task.noticeId;
+  const pending = Promise.withResolvers();
+  f.supervisor.acceptances.set(id, pending.promise);
+  try {
+    await assert.rejects(f.control(id, 'accept'), /验收正在进行/);
+    const merged = f.store.persist({ ...task, mode:'write', worktree:true, status:'done', mergeStatus:'merged' });
+    await assert.rejects(f.control(id, 'accept', { expectedNotice:randomUUID() }), /通知已过期/);
+    const batched = await f.supervisor.control({ origin, roots:[f.dir], hostProof:sign(origin, [f.dir]),
+      action:'accept', items:[{ id, expectedNotice, note:'Checked merge result' }] });
+    assert.equal(batched.tasks[0].status, 'done');
+    const retried = f.control(id, 'accept');
+    pending.resolve(merged);
+    assert.equal((await retried).mergeStatus, 'merged');
+  } finally {
+    pending.resolve(f.store.tasks.get(id));
+    f.supervisor.acceptances.delete(id);
+  }
+});
+
 test('a claim awaiting lineage cannot revive a discussion cancelled by its upstream', async t => {
   const f = fixture(t);
   const { id:root } = await f.dispatch('upstream', { delegate:'subagent' }, true);
