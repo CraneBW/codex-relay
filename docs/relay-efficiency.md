@@ -20,7 +20,7 @@
 2. Supervisor 验证派单身份和执行路径，通过当前或原始对话的 requestKey 保证幂等。SQLite 保存任务、通知和独立讨论记录。调度器按写锁、依赖和并发额度准入。
 3. Codex App Server 在本机或 SSH 目标执行，创建或恢复原生线程。共享写任务另有目标机写租约。轮次提交前保存恢复凭据。重连按原线程和轮次标记核对，保护用户文件和其他运行任务。
 4. 完成与阻塞先提交状态和 outbox，再按投递路由发送给原对话或显式接管后的对话。通知包含任务 ID 和事件 ID。当前纳入验收的事件与实际核对依据共同决定能否通过验收。
-5. 任务详情默认返回结论、证据、变更文件和末条命令状态。审核需要的补丁、日志、原文和讨论记录可在同一次读取时指定。成组回传用一次 relay_inspect(items) 打开多个任务的结果，每张单各自核对和验收。Astra 的专用审核提示词在负责的主对话开始审核时读取，同批共享一份。
+5. 任务详情默认返回结论、证据、变更文件和末条命令状态。审核需要的补丁、日志、原文和讨论记录可在同一次读取时指定。成组回传用一次 `relay_inspect(items)` 打开审核。逐笔核对后，可用同一次 `relay_control(action: 'accept', items)` 提交每笔的事件和依据。工作树合并在后台按仓库排队。Astra 的专用审核提示词在负责的主对话开始审核时读取，同批共享一份。
 
 已经接入回传的宿主在收到交付或阻塞时唤醒负责的对话。依赖结果时，提供 `relay_wait` 的桌面接入和私有网关可以在当前轮等待指定任务，单次上限 18 秒。超时后执行端继续运行。需要在对话空闲时自动开新一轮的客户端应接入宿主回传。Community 和 DSH 的真实空闲验收记录见 [Relay 故障回归](relay-incidents.md#chatgpt-community-与-dsh-空闲自动验收实测)。
 
@@ -32,6 +32,8 @@
 node --expose-gc tests/benchmark_core.mjs /path/to/checkout 10000 151
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case parallel --group-review --rounds 3
+python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case parallel --group-review --group-accept --count 32
+python3 -B tests/benchmark_hooks.py --checkout /path/to/checkout --samples 41
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --native --case simple --case complex
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --native --host arch --case simple
 python3 -B tests/benchmark_prompt_wire.py --checkout /path/to/checkout --builtin-provider
@@ -87,6 +89,37 @@ npm test
 Arch 候选版 60 轮连续并发共 1,920 张夹具单，全部通过，耗时 218.26 s。Relay 回执 P50 / P95 / P99 为 1.10 / 1.83 / 5.93 ms，进程峰值 RSS 154.5 MiB。采样 RSS 从启动时 52.7 MiB 增至结束时 149.9 MiB。这个样本记录了历史积累时的常驻内存增长。
 
 Arch 的 Firefox 看板样本包含 200 张单与 128 KiB 补丁。两版首次打开都是 185,943 B，后端 P50 为 0.330 → 0.341 ms，首次 Markdown 渲染 P50 都是 0.8 ms。持久化 P50 为 0.272 → 0.0246 ms。看板读取的尾延迟仍有波动，首开 P95 在这次对照里由 0.433 增至 0.524 ms。
+
+### 宿主钩子与成组验收
+
+Antigravity 的钩子按工具名匹配。懒加载的 `call_mcp_tool` 同时承载其他服务的调用。6de5d83 让能明确排除 Relay 的 broker 请求和常规 Stop 事件在启动 Node 前返回。可能属于 Relay 的事件仍由同一 JSON 处理器签名或处理，转义输入也走该处理器。使用安装配置指定的命令和相同输入，在 Mac、Node 26.12.1 上每类测 41 次。 [Antigravity 钩子匹配规则](https://antigravity.google/docs/hooks/#matcher)
+
+| 钩子事件 | P50 / P95 / P99，毫秒 | 进程树 CPU P50，毫秒 |
+| --- | ---: | ---: |
+| 与 Relay 无关的 broker 调用 | 47.88 / 49.10 / 50.48 → 5.12 / 5.23 / 5.25 | 46.30 → 3.99 |
+| 与 Relay 无关的调用，使用默认运行目录 | 51.13 / 52.74 / 54.22 → 4.60 / 5.08 / 5.18 | 48.73 → 3.59 |
+| 无需处理的 Stop | 48.06 / 49.90 / 50.24 → 3.84 / 4.05 / 4.12 | 46.75 → 2.81 |
+| Relay 直接调用 | 48.56 / 50.29 / 51.06 → 47.81 / 48.55 / 50.36 | 47.09 → 47.72 |
+| Relay 懒加载调用 | 49.01 / 50.48 / 50.74 → 50.44 / 51.97 / 52.60 | 47.50 → 49.27 |
+
+共同宿主开销的收益集中于无需进入 Relay 的事件。实际懒加载派单的中位数增加 1.43 ms。接管确认、签名及转义载荷通过安装入口回归。
+
+146e193 让负责对话在一组结果均已核对后用一次调用提交。每张单仍经过原有的归属、当前事件与审核检查。单张单失败会返回这一项的错误。工作树先回报排队或处理中，实际合入后才进入 `done`。
+
+每组使用相同的 32 张任务和 4 个对话，三轮轮换执行顺序。各组均验收 96/96 张。基线和候选均已启用成组打开审核。使用同一候选分支省略或添加 `--group-accept`，可独立测量合并验收调用的收益。延迟分位数取每组 96 张任务，其余数据为每轮中位数。
+
+| 指标 | 6f254c0 逐笔验收 | 146e193 逐笔验收 | 146e193 成组验收 |
+| --- | ---: | ---: | ---: |
+| 验收工具调用 | 32 | 32 | 4 |
+| 验收请求与响应总字节 | 125,536 | 125,536 | 16,384 |
+| 验收返回文本字节 | 49,920 | 49,920 | 3,628 |
+| 全流程秒数 | 3.362 | 3.347 | 2.066 |
+| 验收延迟 P50 / P95 / P99，秒 | 1.789 / 2.738 / 2.907 | 1.796 / 2.730 / 2.917 | 1.148 / 1.872 / 1.933 |
+| 任务每秒 | 9.52 | 9.56 | 15.49 |
+| Relay worker CPU，毫秒 | 218.0 | 218.5 | 210.1 |
+| Relay worker 峰值 RSS，MiB | 65.69 | 65.66 | 65.41 |
+
+验收工具调用减少 87.5%，该夹具的全流程耗时减少约 38%。结果来自本机的 MCP、签名、worker、SQLite 和 CLI 夹具。模型计费用量由真实模型实验另行记录。桌面回归让一次 `relay_wait` 保持等待至任务交付，并检查其他对话无法等到本单结果。Git 工作树回归检查同一分支的两张单依次合入。此轮 Mac 完成验证，Arch 发布测量受主机离线限制。
 
 ### 历史数据与检查点
 
