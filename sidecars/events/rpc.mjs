@@ -1,5 +1,6 @@
 import net from 'node:net';
 import { listTemplates } from '../../src/templates.mjs';
+import { conversationReceipt } from '../../src/receipts.mjs';
 
 export function createRpcServer({ supervisor, store, notices, runtime, sockets, desktopRoute }) {
   return net.createServer(socket => {
@@ -11,7 +12,7 @@ export function createRpcServer({ supervisor, store, notices, runtime, sockets, 
       sockets.delete(socket);
       for (const controller of active.values()) controller?.abort();
     });
-    async function respond({ id, method: wireMethod, args = {} }, legacy) {
+    async function respond({ id, method: wireMethod, args = {}, compact }, legacy) {
       const method = typeof wireMethod === 'string' ? wireMethod.replace(/^v(?:[2-9]|1[01])\//, '') : wireMethod;
       const controller = (method === 'board' && args?.revision || method === 'desktopWait') ? new AbortController() : null;
       active.set(id, controller);
@@ -42,7 +43,8 @@ export function createRpcServer({ supervisor, store, notices, runtime, sockets, 
           if (controller?.signal.aborted) return;
           result = store.board(args);
         } else throw Error('未知方法。');
-        response = { result };
+        const receipt = compact === true ? conversationReceipt(method, args, result) : result;
+        response = receipt === result ? { result } : { result:receipt, compact:true };
       } catch (e) { response = { error: e.message, errorDetails: e.details }; }
       finally { active.delete(id); }
       if (socket.destroyed || socket.writableEnded) return;

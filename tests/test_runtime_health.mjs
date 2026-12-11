@@ -117,6 +117,41 @@ test('health uses one read-only socket frame and distinguishes a pre-health work
   } finally { await new Promise(resolve => server.close(resolve)); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('a worker that ignores the compact envelope still returns an equivalent conversation receipt', async () => {
+  const dir = temp(), path = join(dir, 'events.sock'), requests = [];
+  const task = { id:'task', status:'review', noticeId:'event', result:{ evidence:'evidence' }, usage:{ totalTokens:44 } };
+  const server = net.createServer(socket => {
+    let input = '';
+    socket.setEncoding('utf8').on('data', data => {
+      input += data;
+      const frames = input.split('\n');
+      input = frames.pop();
+      for (const frame of frames) {
+        const request = JSON.parse(frame);
+        if (request.id) requests.push(request);
+        socket.write(JSON.stringify({ id:request.id, result:request.id ? task : {} }) + '\n');
+      }
+    });
+  });
+  const client = new WorkerClient(path);
+  try {
+    server.listen(path);
+    await once(server, 'listening');
+    const args = { id:'task', review:true, expectedNotice:'event' };
+    const compact = await client.request('inspect', args, undefined, { compact:true });
+    const { usage, ...expected } = task;
+    assert.deepEqual(compact, expected);
+    assert.deepEqual(await client.request('inspect', args), task);
+    assert.deepEqual(requests, [
+      { id:1, method:'v3/inspect', args, compact:true }, { id:2, method:'v3/inspect', args },
+    ]);
+  } finally {
+    client.close();
+    await new Promise(resolve => server.close(resolve));
+    rmSync(dir, { recursive:true, force:true });
+  }
+});
+
 test('live bundled MCP, sidecar and doctor distinguish upgrades, legacy host, offline and matching builds', async () => {
   const root = temp(), socketDir = join(root, 'socket'), data = join(root, 'data');
   const env = { ...process.env, HOME: root, XDG_STATE_HOME: root, CODEX_RELAY_SOCKET_DIR: socketDir,

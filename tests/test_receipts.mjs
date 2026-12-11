@@ -44,3 +44,34 @@ test('full detail, unresolved operations and exceptional receipts are preserved'
   assert.equal(conversationReceipt('dispatch', {}, transferred), transferred);
   assert.equal(conversationReceipt('control', { action:'accept' }, batch), batch);
 });
+
+test('review receipts retain evidence, permission, active handoff and explicit evidence requests', () => {
+  const evidence = { summary:'summary', evidence:'production test', disagreement:'other explanation' };
+  const task = { id:'task', status:'review', kind:'discussion', noticeId:'current', executionCwd:'/workspace',
+    sessionName:'Relay session', mode:'read', permission:'default', sandbox:'read-only', goal:'question',
+    result:evidence, reviewPrompt:'review instructions', handoffState:'waiting_user', handoffNoticeId:'current',
+    handoff:{ note:'delegate position' }, acceptanceCriteria:['check output'], command:{ status:'completed', code:0 },
+    changedFiles:[], current:evidence.summary, created:'earlier', usage:{ totalTokens:5 }, dependsOn:[],
+    worktreeReviewDelta:{ changedFiles:['test.js'] }, diffAvailable:true, diffTruncated:false };
+  const receipt = conversationReceipt('inspect', { review:true }, task);
+  const { current, created, usage, dependsOn, handoffNoticeId, ...expected } = task;
+  assert.deepEqual(receipt, expected);
+  assert.equal(conversationReceipt('inspect', { review:true, include:['activity'] }, task), task);
+  const patch = { ...task, diff:'patch content' };
+  assert.equal(conversationReceipt('inspect', { review:true }, patch), patch);
+  assert.equal(conversationReceipt('inspect', { id:task.id }, task), task);
+});
+
+test('grouped handoff keeps the shared review guide and each member’s result or error', () => {
+  const failure = { id:'stale', error:'expired notice' };
+  const blocked = { id:'block', status:'blocked', result:{ evidence:'fatal error', summary:'missing input' },
+    current:'needs a user decision', deliveryError:'route unavailable', timeouts:{ idleTimeoutMs:500 },
+    created:'old timestamp' };
+  const batch = { tasks:[{ id:'block', task:blocked }, failure], reviewPrompt:'one shared guide' };
+  const result = conversationReceipt('inspect', { items:[{},{}] }, batch);
+  assert.equal(result.reviewPrompt, batch.reviewPrompt);
+  assert.equal(result.tasks[1], failure);
+  const { created, ...expected } = blocked;
+  assert.deepEqual(result.tasks[0].task, expected);
+  assert.equal(conversationReceipt('inspect', { items:[], include:['full'] }, batch), batch);
+});

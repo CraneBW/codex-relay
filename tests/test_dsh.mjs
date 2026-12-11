@@ -104,7 +104,10 @@ test('DSH dispatches in its session workspace and returns delivery and blockers 
   await assert.rejects(call('inspect', { id:task.id, origin:first.id }), /Unrecognized key/);
   const accept = { id:task.id, action:'accept', expectedNotice:review.noticeId, note:'Checked hostname and workspace' };
   await assert.rejects(call('control', accept), /核对这笔任务/);
-  await call('inspect', { id:task.id, review:true, expectedNotice:review.noticeId });
+  const started = await call('inspect', { id:task.id, review:true, expectedNotice:review.noticeId });
+  assert.deepEqual(started.result, review.result);
+  assert.equal(started.handoffState, 'started');
+  assert.equal(started.usage, undefined);
   const accepted = await call('control', accept);
   assert.equal(accepted.status, 'done');
   assert.equal(accepted.id, task.id);

@@ -8,7 +8,6 @@ import { resolveSocketPath } from './paths.mjs';
 import { graph, execution, taskId, notification, boardFields, relayTools } from './tool-specs.mjs';
 import { version } from './version.mjs';
 import { WorkerClient } from './worker-client.mjs';
-import { conversationReceipt } from './receipts.mjs';
 import { diagnoseRuntime, installedBuild, probeWorker, runningRuntime } from './runtime-health.mjs';
 import { checkContext, sign } from './context.mjs';
 import { currentReplyRoute, isDesktopReplyRoute, replyRoutePattern } from './reply-route.mjs';
@@ -53,14 +52,11 @@ async function callWorker(method, args, signal) {
       if (method === 'control') throw Error('当前处于规划模式，可查看任务。');
     }
   }
-  return worker.request(method, addReplyRoute(args), signal);
+  return worker.request(method, addReplyRoute(args), signal, { compact:conversation });
 }
 function register(name, description, shape, method) {
   server.registerTool(name, { description, inputSchema: shape, _meta: modelOnly }, async (a, extra) => {
-    try {
-      const value = await callWorker(method, a, extra.signal);
-      return result(conversation ? conversationReceipt(method, a, value) : value);
-    } catch (e) { return failure(e); }
+    try { return result(await callWorker(method, a, extra.signal)); } catch (e) { return failure(e); }
   });
 }
 function registerShared(method) {

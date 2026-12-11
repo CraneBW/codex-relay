@@ -102,6 +102,9 @@ test('Codex desktop wakes the signed original conversation with review and block
   assert.match(hook('SessionStart').hookSpecificOutput.additionalContext,/空闲时会自动唤醒/);
   const started = await call('inspect',args({ id, review:true, expectedNotice:task.noticeId }));
   assert.equal(started.isError,undefined);
+  assert.deepEqual(started.structuredContent.result, task.result);
+  assert.equal(started.structuredContent.noticeId, task.noticeId);
+  assert.equal(started.structuredContent.usage, undefined);
   const acceptance = { action:'accept', items:[{ id, expectedNotice:task.noticeId, note:'Verified fixture output.' }] };
   assert.equal((await call('control',args(acceptance,owner,'plan'))).isError,true);
   assert.equal((await call('control',args(acceptance))).structuredContent.tasks[0].status,'done');

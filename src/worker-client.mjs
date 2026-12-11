@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
+import { conversationReceipt } from './receipts.mjs';
 
 const disconnected = () => Error('任务进程连接已断开。');
 const frame = packet => JSON.stringify(packet) + '\n';
@@ -47,7 +48,7 @@ export class WorkerClient {
 
   #path() { return typeof this.path === 'function' ? this.path() : this.path; }
 
-  request(method, args, signal) {
+  request(method, args, signal, { compact = false } = {}) {
     const requiresV11 = method === 'control' && args.items !== undefined;
     const requiresV10 = method === 'dispatch' && args.inputFiles !== undefined;
     const requiresV9 = method === 'inspect' && args.items !== undefined;
@@ -72,7 +73,7 @@ export class WorkerClient {
       if (this.#closed) { reject(disconnected()); return; }
       if (signal?.aborted) { reject(Error('视图或请求已关闭。')); return; }
       const id = ++this.#index;
-      const entry = { id, method: wireMethod, args, replayable, retried: false };
+      const entry = { id, method: wireMethod, args, compact, replayable, retried: false };
       const finish = error => {
         clearTimeout(timer);
         signal?.removeEventListener('abort', abort);
@@ -97,7 +98,10 @@ export class WorkerClient {
         if (wireMethod !== method && response.error === '未知方法。')
           finish(Error('后台组件仍在使用旧版。请重新连接或打开本次派单的反重力应用，再重试原任务。'));
         else if (response.error) finish(Object.assign(Error(response.error), { details: response.errorDetails }));
-        else { finish(); resolve(response.result); }
+        else {
+          finish();
+          resolve(compact && response.compact !== true ? conversationReceipt(method, args, response.result) : response.result);
+        }
       };
       signal?.addEventListener('abort', abort, { once: true });
       this.#enqueue(entry);
@@ -116,8 +120,8 @@ export class WorkerClient {
   }
 
   #send(entry) {
-    const { id, method, args } = entry;
-    entry.connection.socket.write(frame({ id, method, args }));
+    const { id, method, args, compact } = entry;
+    entry.connection.socket.write(frame({ id, method, args, ...(compact ? { compact:true } : {}) }));
     entry.sent = true;
   }
 
@@ -172,7 +176,8 @@ export class WorkerClient {
       replied = true;
       entry.receive(response);
     });
-    socket.once('connect', () => socket.write(frame({ method: entry.method, args: entry.args })));
+    socket.once('connect', () => socket.write(frame({ method: entry.method, args: entry.args,
+      ...(entry.compact ? { compact:true } : {}) })));
     socket.once('error', error => entry.finish(socketError(error)));
     socket.once('close', () => {
       this.#legacySockets.delete(socket);
