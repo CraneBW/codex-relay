@@ -2685,6 +2685,7 @@ def check():
         worker.terminate(); worker.wait(timeout=10)
         with sqlite3.connect(TEMP / 'state' / 'tasks.sqlite') as db:
             legacy = json.loads(db.execute('SELECT body FROM tasks WHERE id=?', (held,)).fetchone()[0])
+            legacy['command'] = legacy['commands'][-1]
             for field in ('graphId', 'graphTitle', 'nodeLabel', 'dependsOn', 'commands', 'turns', 'startedAt', 'finishedAt', 'durationMs'):
                 legacy.pop(field)
             db.execute('UPDATE tasks SET body=? WHERE id=?', (json.dumps(legacy), held))

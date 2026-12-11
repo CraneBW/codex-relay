@@ -129,7 +129,10 @@ test('worker serves board requests under a SQLite writer lock and saves buffered
       requestKey:'heartbeat', title:'Heartbeat', goal:'HOLD HEARTBEAT', mode:'read' });
     db = new DatabaseSync(join(dir, 'tasks.sqlite'));
     const row = db.prepare('SELECT body FROM tasks WHERE id=?');
-    const saved = () => JSON.parse(row.get(id).body);
+    const saved = () => {
+      const checkpoint = JSON.parse(row.get(id).body);
+      return { ...checkpoint, command:checkpoint.commands?.at(-1) ?? checkpoint.command };
+    };
     await until(() => { const t = saved(); return t.status === 'running' && t.command?.status === 'inProgress'; });
     db.exec('BEGIN IMMEDIATE');
     const before = saved().command.output;

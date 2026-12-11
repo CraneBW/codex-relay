@@ -186,7 +186,10 @@ for raw in sys.stdin:
                 event("item/started", dict(threadId=thread, turnId=turn["id"], item=item))
                 pending.append(item)
             for step, item in reversed(list(enumerate(pending, 1))):
-                event("item/commandExecution/outputDelta", dict(threadId=thread, turnId=turn["id"], itemId=item["id"], delta=f"output-{step}\n"))
+                output = f"output-{step}\n"
+                if "BENCH_LONG_STATE" in text:
+                    output = f"fixture command {step} verified a section of retained output.\n" * 180 + output
+                event("item/commandExecution/outputDelta", dict(threadId=thread, turnId=turn["id"], itemId=item["id"], delta=output))
                 item.update(status="failed" if step == 1 else "completed", exitCode=7 if step == 1 else 0)
                 event("item/completed", dict(threadId=thread, turnId=turn["id"], item=item))
         if 'DROP_ACTIVE' in text and '继续指令：' not in text:

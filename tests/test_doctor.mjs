@@ -39,7 +39,7 @@ async function seed(data, env) {
     ];
     for (const row of rows) {
       store.persist(row);
-      if (row.id !== 'fresh-done') store.db.prepare('UPDATE tasks SET body=? WHERE id=?').run(JSON.stringify({ ...row, updated: old }), row.id);
+      if (row.id !== 'fresh-done') store.db.prepare("UPDATE tasks SET body=json_set(body,'$.updated',?) WHERE id=?").run(old, row.id);
     }
     store.close();`;
   const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', script],

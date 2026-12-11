@@ -18,7 +18,10 @@ import probe
 WORKER_METRICS = """import { writeFileSync } from 'node:fs';
 if (process.argv[1]?.endsWith('/sidecars/events/worker.mjs')) {
   const start = performance.now(), samples = [];
-  const record = () => samples.push({ elapsedMs:performance.now() - start, rssBytes:process.memoryUsage.rss() });
+  const record = () => {
+    const { rss, heapUsed, heapTotal } = process.memoryUsage();
+    samples.push({ elapsedMs:performance.now() - start, rssBytes:rss, heapUsedBytes:heapUsed, heapTotalBytes:heapTotal });
+  };
   record();
   setInterval(record, 5000).unref();
   process.on('exit', () => {
@@ -96,6 +99,8 @@ def main():
     parser.add_argument("--case", action="append", dest="cases", choices=CASES)
     parser.add_argument("--count", type=int, default=32, help="Tasks in the fixture parallel workload.")
     parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument("--parallel-activity", action="store_true",
+                        help="Use long task goals and five nontrivial command outputs in each parallel fixture task.")
     parser.add_argument("--group-review", action="store_true",
                         help="Compare grouped review against individual calls on older workers.")
     parser.add_argument("--disable-cli-feature", action="append", default=[], help="Local native ablation only.")
@@ -215,7 +220,9 @@ def main():
                 goal = goals.get(case)
             else:
                 goal = ("DROP_START_ACK" if case == "recovery" else "QUICK") + " TELEMETRY"
-                if case == "complex":
+                if case == "parallel" and opts.parallel_activity:
+                    goal += " MULTI_COMMAND BENCH_LONG_STATE\n" + "参考记录供核查。请保留证据和边界。\n" * 384
+                elif case == "complex":
                     goal += " MULTI_COMMAND"
                 elif case == "long":
                     goal += "\n" + "参考材料供核查，保留边界并附证据。\n" * 900
@@ -350,6 +357,7 @@ def main():
         "revision":subprocess.check_output(["git","rev-parse","HEAD"], cwd=probe.ROOT, text=True).strip(),
         "engine":"native" if opts.native else "fixture", "host":opts.host or "local",
         "groupReview":opts.group_review, "batchSupported":batch_supported,
+        "parallelActivity":opts.parallel_activity,
         "disabledCliFeatures":opts.disable_cli_feature, "platform":sys.platform, "successes":len(cases_rows),
         "wallMs":wall, "tasksPerSecond":len(cases_rows) * 1000 / wall,
         "latency":{name:percentiles([row[name] for row in cases_rows if name in row]) for name in (

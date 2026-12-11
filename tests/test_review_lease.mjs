@@ -212,7 +212,7 @@ test('recovery arms a legacy opened discussion using its original progress time 
   assert.equal(f.count(), 2);
   assert.equal(f.task().noticeId, f.event);
   assert.equal((await f.accept()).status, 'done');
-  assert.equal(f.task().events.filter(e => e.kind === 'accepted').length, 1);
+  assert.equal(f.inspect({ include:['activity'] }).events.filter(e => e.kind === 'accepted').length, 1);
 });
 
 test('manual review before first delivery keeps its deadline on success and permanent send failure', async t => {

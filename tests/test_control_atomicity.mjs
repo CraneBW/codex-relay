@@ -78,8 +78,10 @@ function fixture(t, Worker = TestSupervisor) {
   const inspect = (id, worker = supervisor) => worker.inspect({ ...context(), id });
 
   function snapshot(ids, worker = supervisor) {
+    const checkpoint = worker.store.db.prepare('SELECT body FROM tasks WHERE id=?');
     return structuredClone(ids.map(id => ({
       detail:inspect(id, worker), task:worker.store.tasks.get(id),
+      checkpoint:JSON.parse(checkpoint.get(id).body),
       notices:worker.store.db.prepare('SELECT * FROM notices WHERE task_id=? ORDER BY id').all(id),
     })));
   }
@@ -148,7 +150,7 @@ test('a claim awaiting lineage cannot revive a discussion cancelled by its upstr
   assert.equal(final.detail.delegateOrigin, null);
   assert.equal(final.detail.awaitingDelegate, false);
   assert.equal(final.task.runKey, original.task.runKey);
-  assert.equal(final.task.prompt, original.task.prompt);
+  assert.equal(final.checkpoint.prompt, original.checkpoint.prompt);
   assert.deepEqual(final.detail.discussion, original.detail.discussion);
   assert.deepEqual(final.detail.events.map(e => e.kind), [...original.detail.events.map(e => e.kind), 'cancelled']);
   assert.deepEqual(f.reopened([id]), [final]);
