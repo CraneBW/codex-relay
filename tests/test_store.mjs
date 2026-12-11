@@ -620,6 +620,35 @@ test('board filters by status, query words and workspace boundary', t => {
   assert.deepEqual(board.workspaces, ['/w/app', '/w/app/api', '/w/application', '/x']);
 });
 
+test('board pages across open and archived tasks and refreshes totals after moves', t => {
+  const store = fixture(t).open();
+  const date = '2026-01-15T12:00:00.000Z';
+  const [first, second, third, fourth] = ['done', 'review', 'done', 'blocked']
+    .map((status, index) => task({ status, title:'Fixture ' + index, created:date, updated:date, durationMs:index + 1 }));
+  store.persistAll([first, second, third, fourth].map(task => ({ task, preserveUpdated:true })));
+  const options = { query:'fixture', offset:1, limit:2 };
+  const before = store.board(options);
+  assert.deepEqual(before.tasks.map(row => row.id), [fourth.id, first.id]);
+  assert.equal(before.filteredTotal, 4);
+
+  store.persist({ ...fourth, durationMs:40 });
+  const changed = store.board(options);
+  assert.deepEqual(changed.tasks.map(row => row.id), [second.id, first.id]);
+  assert.equal(changed.stats.filtered.durationMs, 46);
+  assert.equal(changed.stats.timeline.filtered[0].durationMs, 46);
+  assert.equal(before.stats.filtered.durationMs, 10);
+
+  store.persistAll([{ task:{ ...fourth, status:'done', updated:date }, preserveUpdated:true },
+    { task:{ ...first, status:'queued', updated:date }, preserveUpdated:true }]);
+  const moved = store.board({ ...options, offset:0, limit:4 });
+  assert.deepEqual(moved.tasks.map(row => row.id), [first.id, second.id, third.id, fourth.id]);
+  assert.deepEqual(moved.stats.filtered.statuses, { queued:1, review:1, done:2 });
+  assert.equal(store.prune(1, Date.parse(date) + 2 * day), 2);
+  const pruned = store.board({ ...options, offset:0, limit:4 });
+  assert.deepEqual(pruned.tasks.map(row => row.id), [first.id, second.id]);
+  assert.equal(pruned.stats.filtered.durationMs, 3);
+});
+
 const usage = (n, modelContextWindow = 100000) => ({ totalTokens: 9 * n, inputTokens: 6 * n, cachedInputTokens: 2 * n,
   cacheWriteInputTokens: n, outputTokens: 3 * n, reasoningOutputTokens: n, modelContextWindow });
 const tokens = n => { const { modelContextWindow, ...counts } = usage(n); return counts; };

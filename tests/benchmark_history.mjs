@@ -74,7 +74,9 @@ function time(samples, operation) {
 
 function browseBoard(store, replay, memory) {
   const pages = [], searches = [], repeated = [];
-  const record = ({ tasks, stats, filteredTotal, graphs }) => replay.update(JSON.stringify({ tasks, stats, filteredTotal, graphs }));
+  const record = ({ tasks, stats, filteredTotal, graphs }) => replay.update(JSON.stringify({ tasks, stats, filteredTotal, graphs },
+    (key, value) => ['statuses', 'difficulties', 'models'].includes(key) ?
+      Object.fromEntries(Object.keys(value).sort().map(name => [name, value[name]])) : value));
   for (let offset = 0; offset < count; offset += 40) {
     const view = time(pages, () => store.board({ limit:40, offset, includeGraphs:false }));
     assert.equal(view.filteredTotal, count);
@@ -85,15 +87,15 @@ function browseBoard(store, replay, memory) {
   for (const query of ['verify', 'verify item 11', 'verify item 17', 'verify absent'])
     record(time(searches, () => store.board({ query, limit:40, includeGraphs:false })));
   const afterSearch = sampleMemory(memory);
-  const query = historyIndex => ({ query:'verify item ' + historyIndex, limit:40 });
+  const options = { query:'verify item 11', limit:40 };
   const report = { pages:timing(pages), searches:timing(searches), afterPages, afterSearch };
   const start = Math.min(count - 1, 19);
   const task = store.tasks.get('history-' + start);
   for (let iteration = 1; iteration <= 41; iteration++) {
     const usage = { ...task.usage, totalTokens:task.usage.totalTokens + 1, inputTokens:task.usage.inputTokens + 1 };
     const bucket = { ...task.modelUsage[task.model], usage };
-    store.persist({ ...task, usage, modelUsage:{ [task.model]:bucket } }, false, null, null);
-    const view = time(repeated, () => store.board(query(11)));
+    store.persist({ ...task, usage, modelUsage:{ [task.model]:bucket } });
+    const view = time(repeated, () => store.board(options));
     assert.equal(view.stats.global.total, count);
     assert.equal(view.stats.global.usage.totalTokens, count * 2728 + count * (count - 1) / 2 + iteration);
     assert.equal(view.stats.global.models[task.model].usage.totalTokens, view.stats.global.usage.totalTokens);

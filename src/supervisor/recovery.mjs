@@ -89,7 +89,7 @@ export async function findOriginalTurn(rpc, task, marker) {
 }
 
 // Older local workers only recorded turnPending after receiving a completion (false).
-export function needsReconciliation(task, result) {
+export function needsReconciliation(task, result = task.result) {
   if (task.turnPending || task.resumePlan || task.targetStopPending && task.threadId) return true;
   return !task.turnIntent && !!task.threadId &&
     ['Codex 执行中断。', 'Codex 需要反重力处理。', '执行意外停止。'].includes(result?.summary);

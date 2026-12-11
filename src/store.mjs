@@ -15,6 +15,7 @@ export const active = new Set(['starting', 'running', 'stopping']);
 const choiceHash = label => createHash('sha256').update(label).digest('hex');
 const defaultDiscussionLimit = 8;
 const maxDiscussionLimit = 100;
+const archivedSummaryLimit = 100;
 const discussionColumns = "message_key AS messageKey, speaker, body, at, CASE WHEN speaker='Astra Max' THEN 'astra' ELSE actor END AS actor";
 const previewFlushDelays = [250, 1000, 4000];
 const historyFields = ['goal', 'prompt', 'events', 'commands', 'command', 'result'];
@@ -175,6 +176,7 @@ export class Store {
   #indexed = new WeakMap();
   #nextPosition = 0;
   #scheduling = new Set();
+  #openTasks = new Set();
   #dependents = new Map();
   #movedReceipts = new Map();
   #conversations = new Map();
@@ -182,6 +184,8 @@ export class Store {
   #topology;
   #global;
   #ordered;
+  #archived;
+  #archivedSummaries = new Map();
   #boardCache;
   #upsertTask;
   #updatePreview;
@@ -274,6 +278,7 @@ export class Store {
       if (this.#historyView?.task === task) this.#historyView = undefined;
       this.tasks.delete(task.id);
       this.#patchSources.delete(task.id);
+      this.#archivedSummaries.delete(task);
       this.#scheduling.delete(task);
       const indexed = this.#indexed.get(task);
       removeIndexedTask(this.#movedReceipts, indexed?.movedReceipt, task);
@@ -281,7 +286,7 @@ export class Store {
       removeIndexedTask(this.#conversations, indexed?.delegateOrigin, task);
       for (const id of indexed?.parents ?? []) removeIndexedTask(this.#dependents, id, task);
     }
-    this.#topology = this.#global = this.#ordered = undefined;
+    this.#topology = this.#global = this.#archived = undefined;
     this.#storageRecovered(removed);
     this.sequence++;
     this.changes.emit('change');
@@ -954,6 +959,7 @@ export class Store {
   }
 
   #invalidateView(task) {
+    this.#archivedSummaries.delete(task);
     const entry = this.#derived.get(task);
     if (entry) entry.summary = entry.detail = undefined;
     if (this.#historyView?.task === task) this.#historyView = undefined;
@@ -961,6 +967,8 @@ export class Store {
 
   #indexChange(task, message) {
     const previous = this.#indexed.get(task);
+    const archived = terminal.has(task.status), wasArchived = terminal.has(previous?.status);
+    const archiveChanged = archived || wasArchived;
     const parents = task.dependsOn ?? [];
     const oldParents = previous?.parents ?? [];
     const parentsChanged = oldParents.length !== parents.length || parents.some((id, i) => id !== oldParents[i]);
@@ -986,7 +994,11 @@ export class Store {
     if (task.status === 'queued' || active.has(task.status) || reservesWritePath(task) || task.targetReleasePending)
       this.#scheduling.add(task);
     else this.#scheduling.delete(task);
-    const next = { topology:topologyKey(task), stats:statsKey(task), updated:task.updated, status:task.status,
+    if (archived) this.#openTasks.delete(task);
+    else this.#openTasks.add(task);
+    const next = { topology:archived ? undefined : topologyKey(task), stats:archived ? undefined : statsKey(task),
+      updated:task.updated, status:task.status, created:task.created,
+      day:previous?.created === task.created ? previous?.day : undefined,
       movedReceipt, origin:task.origin, delegateOrigin:task.delegateOrigin, parents:parentsChanged ? [...parents] : oldParents,
       position:previous?.position ?? this.#nextPosition++ };
     this.#indexed.set(task, next);
@@ -996,10 +1008,12 @@ export class Store {
       entry.search = undefined;
       if (message) entry.pages.clear();
     }
-    if (previous?.updated !== next.updated || previous?.status !== next.status) this.#ordered = undefined;
-    const statsChanged = previous?.stats !== next.stats;
+    if ((!archived || !wasArchived) && (previous?.updated !== next.updated || previous?.status !== next.status))
+      this.#ordered = undefined;
+    if (archiveChanged) this.#archived = undefined;
+    const statsChanged = archiveChanged || previous?.stats !== next.stats;
     if (statsChanged) this.#global = undefined;
-    if (previous?.topology !== next.topology) this.#topology = undefined;
+    if (archiveChanged || previous?.topology !== next.topology) this.#topology = undefined;
     else if (this.#topology) {
       for (const graph of this.#topology.graphsByTask.get(task.id) ?? []) {
         graph.view = undefined;
@@ -1010,8 +1024,8 @@ export class Store {
   }
 
   #day(task) {
-    const entry = this.#entry(task);
-    if (!Object.hasOwn(entry, 'day') || entry.created !== task.created) {
+    const entry = this.#indexed.get(task);
+    if (entry.day === undefined || entry.created !== task.created) {
       entry.created = task.created;
       entry.day = taskDay(task.created);
     }
@@ -1019,6 +1033,16 @@ export class Store {
   }
 
   #boardSummary(task, snapshot) {
+    if (terminal.has(task.status)) {
+      let summary = this.#archivedSummaries.get(task);
+      if (!summary) {
+        if (this.#archivedSummaries.size >= archivedSummaryLimit)
+          this.#archivedSummaries.delete(this.#archivedSummaries.keys().next().value);
+        summary = Object.freeze(this.#summary(task, snapshot));
+        this.#archivedSummaries.set(task, summary);
+      }
+      return summary;
+    }
     const entry = this.#entry(task);
     const queue = task.status === 'queued' ? snapshot : null;
     if (!entry.summary || entry.queue !== queue) {
@@ -1157,14 +1181,21 @@ export class Store {
     });
   }
 
-  #globalBoard() {
-    if (this.#global) return this.#global;
-    const stats = taskStats(), days = new Map();
-    for (const task of this.tasks.values()) {
+  #boardTotals(tasks, base) {
+    const stats = base ? structuredClone(base.stats) : taskStats();
+    const days = new Map(base?.timeline.map(day => [day.date, { ...day, usage:{ ...day.usage } }]));
+    for (const task of tasks) {
       addTaskStats(stats, task);
       addDailyStats(days, this.#day(task), task);
     }
-    return this.#global = { stats, timeline:recentDays(days) };
+    return { stats, timeline:recentDays(days) };
+  }
+
+  #boardArchive() {
+    if (this.#archived) return this.#archived;
+    const tasks = [...this.tasks.values()].filter(task => terminal.has(task.status));
+    const totals = this.#boardTotals(tasks);
+    return this.#archived = { tasks:tasks.sort(taskOrder), totals };
   }
 
   #diffKey(task, read) {
@@ -1199,11 +1230,11 @@ export class Store {
     const topology = this.#boardTopology();
     const { snapshot } = topology;
     const scopedHost = workspaceHost !== undefined;
-    let localRoot;
+    const localRoot = workspace && (workspaceHost == null) ? localWorkspace(workspace) : workspace;
     const inWorkspace = task => {
       if (scopedHost && (task.host ?? null) !== workspaceHost) return false;
       if (!workspace) return true;
-      const root = task.host ? workspace : (localRoot ??= localWorkspace(workspace));
+      const root = task.host ? workspace : localRoot;
       const cwd = scopedHost ? boardCwd(task) : task.cwd;
       return !!cwd && inside(root, cwd);
     };
@@ -1244,37 +1275,39 @@ export class Store {
     if (!autoSelect && knownRevision === this.revision) return { ...metadata, selected:detail() };
 
     const words = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
-    const global = this.#globalBoard();
+    const archived = this.#boardArchive();
+    const global = this.#global ??= this.#boardTotals(this.#openTasks, archived.totals);
     const filtered = filter !== 'all' || !!workspace || scopedHost || words.length > 0;
-    const ordered = this.#ordered ??= [...this.tasks.values()].sort(taskOrder);
-    let matches = ordered, filteredStats = global.stats, timeline = global.timeline;
+    const ordered = this.#ordered ??= [...this.#openTasks].sort((a, b) =>
+      taskOrder(a, b) || this.#indexed.get(a).position - this.#indexed.get(b).position);
+    let open = ordered, finished = archived.tasks, totals = global;
     if (filtered) {
       const cache = this.#boardState();
-      const key = JSON.stringify({ filter, workspace, workspaceHost, words });
+      const key = JSON.stringify({ filter, workspace, localRoot, workspaceHost, words });
       if (cache.list?.key !== key) {
-        matches = [];
-        filteredStats = taskStats();
-        const filteredDays = new Map();
-        for (const task of ordered) {
-          if (!matchesStatus(task.status, filter) || !inWorkspace(task)) continue;
-          if (words.length) {
-            const entry = this.#entry(task);
-            const text = entry.search ??= searchText(task);
-            if (!words.every(word => text.includes(word))) continue;
-          }
-          matches.push(task);
-          addTaskStats(filteredStats, task);
-          addDailyStats(filteredDays, this.#day(task), task);
+        const matches = task => {
+          if (!matchesStatus(task.status, filter) || !inWorkspace(task)) return false;
+          if (!words.length) return true;
+          const entry = this.#entry(task);
+          const text = entry.search ??= searchText(task);
+          return words.every(word => text.includes(word));
+        };
+        if (archived.list?.key !== key) {
+          const finished = archived.tasks.filter(matches);
+          archived.list = { key, finished, totals:this.#boardTotals(finished) };
         }
-        cache.list = { key, matches, filteredStats, timeline:recentDays(filteredDays) };
+        const open = ordered.filter(matches);
+        cache.list = { key, open, finished:archived.list.finished, totals:this.#boardTotals(open, archived.list.totals) };
       }
-      ({ matches, filteredStats, timeline } = cache.list);
+      ({ open, finished, totals } = cache.list);
     }
-    const stats = { global:global.stats, filtered:filteredStats,
-      timeline:{ global:global.timeline, filtered:timeline } };
-    const tasks = matches.slice(offset, offset + limit).map(t => this.#boardSummary(t, snapshot));
+    const stats = { global:global.stats, filtered:totals.stats,
+      timeline:{ global:global.timeline, filtered:totals.timeline } };
+    const end = offset + limit, page = open.slice(offset, end);
+    if (end > open.length) page.push(...finished.slice(Math.max(0, offset - open.length), end - open.length));
+    const tasks = page.map(t => this.#boardSummary(t, snapshot));
     if (autoSelect && selected == null && tasks.length) task = this.tasks.get(orderTasks(tasks)[0].id);
-    return { ...metadata, filteredTotal:matches.length, workspaces:topology.workspaces, workspaceLocations:topology.workspaceLocations,
+    return { ...metadata, filteredTotal:open.length + finished.length, workspaces:topology.workspaces, workspaceLocations:topology.workspaceLocations,
       hasGraphs:topology.groups.size > 0, stats, tasks, graphs:includeGraphs ? this.graphs() : [], selected:detail() };
   }
 }

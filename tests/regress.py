@@ -648,7 +648,7 @@ def check_context_budget():
           title: `上游 ${id}`, kind: 'discussion', current: text, handoff: { note: text },
           result: { summary: text, evidence: text, disagreement: text },
         }]));
-        const context = new Supervisor({ tasks }).dependencyContext({ dependsOn: [...tasks.keys()] });
+        const context = new Supervisor({ tasks, readResult:task => task.result }).dependencyContext({ dependsOn: [...tasks.keys()] });
         assert.ok(context.length <= 12000, context.length);
         const packed = JSON.parse(context.trim().split('\n').at(-1));
         assert.ok(packed.rows.some(row => row.some(value => Number.isInteger(value))));
