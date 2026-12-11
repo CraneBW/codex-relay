@@ -3,6 +3,7 @@ import { executionLocation } from './execution.mjs';
 import { checkContext } from './context.mjs';
 import { routeUnavailable, sendNotice } from './notice-transport.mjs';
 import { hostGuide } from './prompt-scope.mjs';
+import { scheduledNotice } from './store-schema.mjs';
 
 const current = (task, notice) => task?.noticeId === notice.id && task.status === notice.status;
 const maxConcurrent = 4;
@@ -59,6 +60,7 @@ export class Notices {
 
   queueFlush(delay) {
     if (this.closed) return;
+    delay = Math.min(delay, 2147483647);
     const at = Date.now() + delay;
     if (this.timer && this.flushAt <= at) return;
     clearTimeout(this.timer);
@@ -123,8 +125,8 @@ export class Notices {
     const timestamp = Date.now();
     const batches = new Map();
     let earliest = Infinity;
-    const candidates = db.prepare(`SELECT rowid,* FROM notices WHERE delivered=0
-      UNION ALL SELECT rowid,* FROM notices WHERE delivered IN (1,2) AND retry_at>0 ORDER BY delivered,rowid`).all();
+    const candidates = (this.dueNotices ??= db.prepare(`SELECT * FROM notices WHERE ${scheduledNotice} AND retry_at<=?
+      ORDER BY delivered,rowid`)).all(timestamp);
     for (const notice of candidates) {
       const task = this.store.tasks.get(notice.task_id);
       if (!current(task, notice)) {
@@ -185,8 +187,13 @@ export class Notices {
         this.retryFlush(error);
       });
     }
-    if (earliest < Infinity && this.inFlight.size < maxConcurrent)
-      this.queueFlush(Math.max(1, earliest - Date.now()));
+    if (this.inFlight.size < maxConcurrent) {
+      // Only materialize due events. Peek at the index for the next retry/reminder.
+      const next = (this.nextNotice ??= db.prepare(`SELECT retry_at FROM notices
+        WHERE ${scheduledNotice} AND retry_at>? ORDER BY retry_at LIMIT 1`)).get(timestamp);
+      earliest = Math.min(earliest, next?.retry_at ?? Infinity);
+      if (earliest < Infinity) this.queueFlush(Math.max(1, earliest - Date.now()));
+    }
   }
 
   async deliver(notices, target, signal, route) {

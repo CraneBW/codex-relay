@@ -1,4 +1,5 @@
 export const criticalBusyTimeout = 5000;
+export const scheduledNotice = '(delivered=0 OR (delivered IN (1,2) AND retry_at>0))';
 
 export function initializeSchema(db) {
   db.exec(`
@@ -27,6 +28,7 @@ export function initializeSchema(db) {
       CREATE INDEX IF NOT EXISTS notices_by_task ON notices(task_id);
       CREATE INDEX IF NOT EXISTS pending_notices ON notices(delivered) WHERE delivered=0;
       CREATE INDEX IF NOT EXISTS reminder_notices ON notices(retry_at) WHERE delivered=1 AND retry_at>0;
+      CREATE INDEX IF NOT EXISTS scheduled_notices ON notices(retry_at) WHERE ${scheduledNotice};
       CREATE TABLE IF NOT EXISTS discussion_messages (
         task_id TEXT NOT NULL, message_key TEXT NOT NULL, speaker TEXT NOT NULL, body TEXT NOT NULL, at TEXT NOT NULL,
         actor TEXT NOT NULL DEFAULT 'main',
