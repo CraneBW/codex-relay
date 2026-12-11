@@ -17,8 +17,15 @@ import probe
 
 WORKER_METRICS = """import { writeFileSync } from 'node:fs';
 if (process.argv[1]?.endsWith('/sidecars/events/worker.mjs')) {
-  process.on('exit', () => writeFileSync(process.env.RELAY_BENCH_WORKER,
-    JSON.stringify({ cpu:process.cpuUsage(), peakRssKiB:process.resourceUsage().maxRSS })));
+  const start = performance.now(), samples = [];
+  const record = () => samples.push({ elapsedMs:performance.now() - start, rssBytes:process.memoryUsage.rss() });
+  record();
+  setInterval(record, 5000).unref();
+  process.on('exit', () => {
+    record();
+    writeFileSync(process.env.RELAY_BENCH_WORKER,
+      JSON.stringify({ cpu:process.cpuUsage(), peakRssKiB:process.resourceUsage().maxRSS, samples }));
+  });
 }
 """
 
@@ -129,6 +136,8 @@ def main():
     per_tool = defaultdict(Counter)
     requests = {}
     delivery_log = probe.TEMP / "delivery-clock.jsonl"
+    deliveries = defaultdict(list)
+    delivery_cursor = 0
     remote = []
     ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "--", opts.host] if opts.host else None
 
@@ -157,6 +166,21 @@ def main():
             per_tool[name]["responseBytes"] += len(line.encode())
             per_tool[name]["toolContentBytes"] += payload
             per_tool[name]["calls"] += 1
+
+    def read_deliveries():
+        nonlocal delivery_cursor
+        if not delivery_log.exists():
+            return
+        with delivery_log.open("rb") as stream:
+            stream.seek(delivery_cursor)
+            while line := stream.readline():
+                if not line.endswith(b"\n"):
+                    break
+                stamp, packet = json.loads(line)
+                entries = re.findall(r"^id ([0-9a-f-]{36}) · expectedNotice ([0-9a-f-]{36})$", packet[2], re.M)
+                for identifier, event in entries:
+                    deliveries[identifier].append((packet[:2], event, stamp))
+                delivery_cursor = stream.tell()
 
     worker = probe.start_worker()
     client = None
@@ -216,13 +240,11 @@ def main():
 
         def received(row, except_event=None):
             def matching():
-                for packet in probe.messages():
-                    match = re.search(r"^id " + row["id"] + r" · expectedNotice ([0-9a-f-]{36})$", packet[2], re.M)
-                    if match:
-                        assert packet[:2] == ["send-message", row["owner"]]
-                        event = match.group(1)
-                        if event != except_event:
-                            return event
+                read_deliveries()
+                for recipient, event, _ in deliveries[row["id"]]:
+                    assert recipient == ["send-message", row["owner"]]
+                    if event != except_event:
+                        return event
             return probe.until(matching, timeout=240 if opts.native else 40)
 
         def finish(row, reviewed=None):
@@ -257,8 +279,7 @@ def main():
             if ssh:
                 assert view["host"] == opts.host and Path(view["executionCwd"]).name == Path(row["target"]).name
             event = view["noticeId"]
-            arrivals = [chronology for time_row in delivery_log.read_text().splitlines()
-                        for chronology, packet in [json.loads(time_row)] if event in packet[2]]
+            arrivals = [stamp for _, delivered, stamp in deliveries[identifier] if event == delivered]
             assert len(arrivals) == 1, "Expected one first delivery of the current notice"
             notice_ms = (arrivals[0] - row["atNs"]) / 1e6
             assert notice_ms >= 0, "Expected the delivery clock to follow dispatch"

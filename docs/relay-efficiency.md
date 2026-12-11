@@ -1,0 +1,93 @@
+# Relay 性能基准与运行路径
+
+## 代码与依赖
+
+| 组件 | 可复查的起点 | 与 Relay 的接口 |
+| --- | --- | --- |
+| Codex Relay | Mac、Arch 与 GitHub main 均为 7fbc733。性能改动在独立 Git 工作树 | Mac 与 Linux 宿主共用 MCP、队列、执行和通知 |
+| Codex CLI | Mac 0.172.0，Arch 0.171.0。以安装版本生成的 App Server schema 校对接口 | JSON-RPC 原生线程、轮次、目标、输出和用量 |
+| Antigravity | 自有宿主二进制。Arch 桌面版 2.36.0-1 | PreToolUse 签发派单身份，Sidecar 管理 worker，Agent API 向原对话投递 |
+| DSH | Arch 的 dsh-cli 源码已同步到 dd3e3b8。DSH Web 从当前 profile 加载 Relay | 共用 worker，通过 agent.steer 唤醒负责对话 |
+| ChatGPT Community | Arch 安装的 codex-desktop-git 26.1117.41037.r2283.g2fd3d3d4-1。独立上游源码检出 57bc183 | 受信钩子签发身份，由桌面 App Server 唤醒原聊天 |
+| Server Control MCP | Arch 源码和其 GitHub main 均为 eb772fd。Arch 和 Mac 工作副本各有网关集成改动 | 私有本机套接字，外层 OAuth 与任务通知 outbox |
+| 构建依赖 | Relay 无 Git 子模块。Node 依赖由 package-lock.json 锁定 | npm ci，Node 22.13+，系统 OpenSSH、Git 和 Codex |
+
+同步保留了 Mac 原 Relay 工作区及各网关副本中的未提交编辑。网关工作副本的本地集成代码与 GitHub 提交需要分别标注版本。
+
+## 派单、执行和验收
+
+1. Antigravity 与 Community 的钩子，或 DSH 的工具适配器，为请求签发工作区、对话和投递路由。MCP 客户端复用到 worker 的 Unix 套接字。
+2. Supervisor 验证派单身份和执行路径，通过当前或原始对话的 requestKey 保证幂等。SQLite 保存任务、通知和独立讨论记录。调度器按写锁、依赖和并发额度准入。
+3. Codex App Server 在本机或 SSH 目标执行，创建或恢复原生线程。共享写任务另有目标机写租约。轮次提交前保存恢复凭据。重连按原线程和轮次标记核对，保护用户文件和其他运行任务。
+4. 完成与阻塞先提交状态和 outbox，再按投递路由发送给原对话或显式接管后的对话。通知包含任务 ID 和事件 ID。当前纳入验收的事件与实际核对依据共同决定能否通过验收。
+5. 任务详情默认返回结论、证据、变更文件和末条命令状态。审核需要的补丁、日志、原文和讨论记录可在同一次读取时指定。成组回传用一次 relay_inspect(items) 打开多个任务的结果，每张单各自核对和验收。Astra 的专用审核提示词在负责的主对话开始审核时读取，同批共享一份。
+
+## 如何复现
+
+先运行 npm ci 和 npm run build。比较同一机器、同一 Node 版本和同一文件系统内的两个检出。构建过的基线可以复用提交中的 dist。尽量顺序运行对照组。
+
+~~~sh
+node --expose-gc tests/benchmark_core.mjs /path/to/checkout 10000 151
+python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout
+python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case parallel --group-review --rounds 3
+python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --native --case simple --case complex
+python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --native --host arch --case simple
+python3 -B tests/benchmark_native_start.py --threads 8 --rounds 5
+npm test
+~~~
+
+- 核心基准固定历史和延期通知规模，测排队扫描、派单重试、新单准入、通知扫描、详情响应及 SQLite 载入。毫秒分位数使用 151 个样本。仅调度部分使用同步的执行替身，以便观察 Relay 本身。
+- 生命周期基准使用 MCP、宿主身份钩子、真实 worker、SQLite 和隔离通知接收端。普通模式用确定性 CLI 夹具复现简单任务、复杂任务、长上下文、Astra 讨论、4 个会话的 32 张并发任务及丢失回执后的恢复。多轮用 --rounds。真实模式使用执行端已登录的 Codex，结果按文件内容或预期证据核对。
+- 端到端报告分别记录宿主钩子、MCP 回执、排队、运行、首次通知和验收耗时。首次模型响应指 Codex 历史里记录的首条助手消息。MCP 传输按实际 JSON 行字节计量，模型供应商与 SSH 加密流量另有口径。CPU 和峰值 RSS 取 Relay worker 进程。
+- 真实模型输入、输出、缓存读写和推理 Token 取 Codex 用量事件，独立用原生历史的 response_id 去重核对。模型轮次和带用量的实际回复数分别记录。订阅计费和未带用量的失败请求需要供应商侧账单或请求日志。缓存输入仍按供应商计费口径处理。 [OpenAI 缓存指南](https://developers.openai.com/api/docs/guides/prompt-caching)
+
+## 数量级与消融
+
+以下核心样本来自同一台 Mac 和同一个 Node 26.12.1。SQLite 夹具包含 10,000 条历史、2,500 条延期通知。延迟按 P50 / P95 / P99 报告，单位为毫秒。
+
+| 路径 | 7fbc733 | cfb6b40 |
+| --- | ---: | ---: |
+| 空闲调度扫描 | 0.136 / 0.173 / 0.281 | 0.00021 / 0.00021 / 0.00096 |
+| 同键重试 | 0.223 / 0.236 / 0.246 | 0.0304 / 0.0370 / 0.0405 |
+| 新任务准入 | 0.560 / 0.779 / 1.068 | 0.247 / 0.311 / 0.950 |
+| 延期通知扫描 | 2.604 / 3.000 / 3.356 | 0.00258 / 0.00300 / 0.00450 |
+| 打开任务库 | 129.5 | 43.8 |
+| 打开任务库的 CPU | 163.3 | 59.1 |
+| 打开任务库时新增 RSS | 103.6 MB | 30.2 MB |
+| 核心基准进程峰值 RSS（含准备夹具） | 286 MiB | 141 MiB |
+| 默认查看长 Diff 任务的 JSON | 243,893 B | 1,865 B |
+| 24 个上游的同值证据上下文 | 11,454 B | 2,598 B |
+| 128 个指定任务等待者收到无关任务更新 | 128 次 | 0 次 |
+
+| 独立改动 | 与上一阶段比较 |
+| --- | --- |
+| f626a27 调度和派单索引 | 空闲扫描 0.136 → 0.00021 ms，同键重试 0.223 → 0.0301 ms |
+| d21732c 到期通知索引 | 延期通知扫描 2.548 → 0.00292 ms |
+| f39316b 默认详情按需展开 | JSON 243,893 → 1,865 B，完整补丁可以单独读取 |
+| c6b322d 补丁独立载入 | 打开任务库新增 RSS 103.1 → 24.0 MB |
+| 90d6203 复用依赖索引 | 默认查看的 P50 0.125 → 0.0123 ms |
+| 0481cd8 指定任务唤醒 | 无关更新触发的等待者从 128 → 0 |
+| cfb6b40 上游证据去重 | 上游证据 11,454 → 2,598 B，可还原相同字段和值 |
+
+111 张混合夹具任务两版均通过。MCP 响应累计 3,521,059 → 1,788,970 B，整组耗时 24.70 → 24.13 s。该组 Relay worker 的峰值 RSS 为 75,872 → 78,160 KiB，任务库载入的节省适用于较长的历史库。成组审核的 96 张任务中，打开审核从 96 次工具调用降到 12 次，整组耗时 15.22 → 10.34 s，验收 P95 从 4.40 → 2.82 s。Arch 另跑了 640 张连续并发夹具单，耗时 74.91 s，全部完成。
+
+### 两条独立分支
+
+- 私有网关工作树以 Arch 当前桥接脚本的 SHA-256 对照源码。36 张夹具任务从派单到网关收件的 P50 / P95 / P99 为 1001 / 1004 / 1004 ms → 29.0 / 30.6 / 188.3 ms。锁住 outbox 后成功补发，重启后仍只有一条同事件回执。网关以 SQLite 事务完成去重和批量发布。
+- 共享 App Server 在真实 Mac CLI 上创建 8 条临时线程。5 轮启动中位数 301.7 → 143.6 ms，App Server 合计 RSS 约 1,016 MiB → 170 MiB。MCP 路径的真实 4 张只读单两组均通过，App Server 进程 4 → 1，启动 P50 236 → 21 ms。带目标线程 ID 的正常中断保持另一任务运行，强制杀整个进程仍会使共享的任务断开。原型保留在独立分支，便于继续验证故障隔离。
+
+### 真实模型与平台
+
+- Mac 本机验证简单只读、分组计算并回写、长上下文、Astra 讨论及上游证据汇总。Arch 本机验证只读，Mac → Arch 与 Arch → Mac 均验证读取和写入。测试通过正常 MCP 工具入口发单，由隔离的接收端记录回传和验收。
+- 同模型、同任务的两条 Mac 真实对照中，基线输入 43,594–43,598 Token，当前输入 43,608–43,611 Token，每条均记录 2 次模型回复。输出分别为 125–127 和 156–158 Token。缓存读命中随请求变化。这组样本的执行端用量没有下降，前述 MCP 字节和工具调用收益各自计量。
+- 真实模型初步消融发现，关闭部分可选插件与上下文功能可降低首次输入，额外回复会抵消收益。继续以模型和任务固定的成对实验验证工具范围，再选择默认行为。
+- 运行时代码相对 7fbc733 增加 414 行、删除 201 行。新增代码集中在索引、按需详情和通知协调，减少全量扫描和重复消息。代码规模目前净增加 213 行。
+- Mac 和 Arch 的完整回归各通过 220 项单测与 50 组端到端回归，各有 3 项平台条件跳过。Node 22.13.0 的兼容验证覆盖 SQLite 游标在强制垃圾回收期间继续迭代。 [Node.js SQLite 游标缺陷](https://github.com/nodejs/node/issues/57493)
+
+## 实现依据与后续实测
+
+- 派单通过 SQLite 的现有唯一索引查找当前归属，只在内存索引保留发生过归属迁移的回执。调度只遍历有行动的任务，保持原有准入顺序。
+- 通知用 SQLite 局部索引读取已经到期的记录，并只看下一条延期时间。有通知发送空位时由定时器或新提交唤醒。 [SQLite 局部索引](https://sqlite.org/partialindex.html)
+- 默认详情和补丁读取分别度量。比较同一份完整内容时，使用 include: ["full"]。
+- 补丁正文保存在已有的 task_diffs 表，历史库内联补丁按需兼容读取。看板和启动先读任务正文的其余字段。关键状态和通知继续使用 WAL FULL。 [SQLite WAL](https://www.sqlite.org/wal.html)
+- 下一批基准覆盖原宿主模型实际启动的轮数和用量、独立线程硬停止与恢复、真实跨机流量、更长时间的稳定性、实际计费，以及网关与宿主的安装验证。
