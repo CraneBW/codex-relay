@@ -36,6 +36,10 @@ python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --native --
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --native --host arch --case simple
 python3 -B tests/benchmark_native_start.py --threads 8 --rounds 5
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case parallel --rounds 60
+python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case parallel --rounds 12 --parallel-activity
+node tests/benchmark_history.mjs /path/to/checkout 10000 256
+node tests/benchmark_checkpoints.mjs /path/to/checkout 151
+node tests/benchmark_ssh.mjs /path/to/checkout arch 8
 BENCH_FIREFOX=/usr/bin/firefox npm run bench -- /path/to/checkout
 npm test
 ~~~
@@ -79,6 +83,41 @@ Arch 候选版 60 轮连续并发共 1,920 张夹具单，全部通过，耗时 
 
 Arch 的 Firefox 看板样本包含 200 张单与 128 KiB 补丁。两版首次打开都是 185,943 B，后端 P50 为 0.330 → 0.341 ms，首次 Markdown 渲染 P50 都是 0.8 ms。持久化 P50 为 0.272 → 0.0246 ms。看板读取的尾延迟仍有波动，首开 P95 在这次对照里由 0.433 增至 0.524 ms。
 
+### 历史数据与检查点
+
+在相同的 225.5 MB SQLite 夹具中装入 1 万条任务，95% 已结束。e1193e3 将已结束任务的提示、命令输出和事件日志留在原有记录中，打开详情或续跑时读取。活跃任务保留完整对象。两台机器各比对 256 个完整详情，序列化哈希一致。
+
+| 量度 | Mac | Arch |
+| --- | ---: | ---: |
+| 打开任务库耗时 | 262.9 → 152.8 ms | 263.6 → 165.6 ms |
+| 打开后新增 JS 堆 | 175.3 → 21.6 MB | 175.3 → 21.6 MB |
+| 打开后新增 RSS | 266.7 → 51.0 MB | 246.1 → 50.8 MB |
+| 连续查看 256 个详情后新增 RSS | 268.5 → 88.4 MB | 247.6 → 85.2 MB |
+| 历史完整详情 P50 | 0.0046 → 0.033 ms | 0.0057 → 0.037 ms |
+
+打开和查看后的堆、RSS 分开采样。长历史启动的收益适用于带日志与正文的记录。相同 Arch 轻量压测的 1,920 张单两版全部通过，峰值 RSS 为 154.5 → 151.9 MiB，耗时 218.26 → 221.58 s。每单另加长目标与五条命令输出的 384 张单也全部通过，峰值 RSS 为 145.6 → 146.6 MiB，耗时 44.26 → 44.37 s。两组连续派单的峰值 RSS 变化很小。 [Node.js 进程内存指标](https://nodejs.org/api/process.html#processmemoryusage)
+
+c73a4cd 写检查点时复用了命令列表中的当前命令。151 次相同的 Mac 持久化更新中，单条正文由 33,277 降到 16,891 B，WAL 新增字节从 1,895,200 降到 1,260,720 B。重启后两种存储格式均能还原原始日志与当前命令。
+
+### 查找原对话的任务
+
+5d06107 在现有任务索引中维护对话的任务引用。归属和委托在同一处理路径更新，保留原有权限与同时间戳任务的顺序。1 万条全局历史中，查询仅有两张单的对话，Mac P50 为 0.160 → 0.0107 ms，Arch 为 0.180 → 0.0101 ms。查询约 1,400 张单的对话，Mac 为 0.525 → 0.405 ms，Arch 为 0.487 → 0.398 ms。该夹具的新增堆开销分别约为 1.0 MB 和 0.5 MB。
+
+同一轮 Arch 消融依次运行 9ebadeb、5d06107 和 1ac685a。三个版本对两张单的对话查询 P50 分别为 0.143、0.0101 和 0.0120 ms，对密集对话分别为 0.469、0.389 和 1.400 ms。1ac685a 使用 SQLite 归属索引作为对照。产品通过 5d06107 复用内存任务引用，以减少频繁查询中的结果行分配。
+
+### 双向 SSH
+
+9ebadeb 只压缩随写租约请求发送的固定 runner 程序，现有 SSH 设置、权限和过程回执沿用。每方向各测八次占用及释放，统一关闭连接复用和 SSH 层压缩以便对照。基准取 OpenSSH 连接的传输统计，接收端确认同一个目标身份和成功回执。 [OpenSSH 手册](https://man.openbsd.org/ssh)
+
+| 方向 | 操作 | 发送字节中位数 | 接收字节中位数 |
+| --- | --- | ---: | ---: |
+| Mac → Arch | 占用 | 15,168 → 8,384 | 1,652 |
+| Mac → Arch | 释放 | 15,200 → 8,416 | 1,636 |
+| Arch → Mac | 占用 | 16,692 → 9,908 | 4,264 |
+| Arch → Mac | 释放 | 16,724 → 9,948 | 4,240 |
+
+这组字节统计覆盖租约连接本身。调度、模型推理与外部链路延迟分别验证。同一候选代码用两个方向的真实远端 Codex 各跑了一张写单，核对了目标机、工作目录、回传事件和实际输出文件内容。执行端的原生会话索引和 SQLite 记录均有指定标题。
+
 ### 独立验证分支
 
 - 私有网关工作树以 Arch 当前桥接脚本的 SHA-256 对照源码。36 张夹具任务从派单到网关收件的 P50 / P95 / P99 为 1001 / 1004 / 1004 ms → 29.0 / 30.6 / 188.3 ms。锁住 outbox 后成功补发，重启后仍只有一条同事件回执。网关以 SQLite 事务完成去重和批量发布。
@@ -99,9 +138,10 @@ python3 -B tests/benchmark_gateway.py --checkout /path/to/relay-gateway --count 
 
 - Mac 本机验证简单只读、分组计算并回写、长上下文、Astra 讨论及上游证据汇总。Arch 本机验证只读，Mac → Arch 与 Arch → Mac 均验证读取和写入。测试通过正常 MCP 工具入口发单，由隔离的接收端记录回传和验收。
 - 同模型、同任务的两条 Mac 真实对照中，基线输入 43,594–43,598 Token，当前输入 43,608–43,611 Token，每条均记录 2 次模型回复。输出分别为 125–127 和 156–158 Token。缓存读命中随请求变化。这组样本的执行端用量没有下降，前述 MCP 字节和工具调用收益各自计量。
+- 候选版这两条真实短任务的首轮采样输入各约 21,737 Token，缓存读为零。第二次采样输入各约 21,873 Token，其中 21,504 来自缓存。CLI 记录的基础说明长约 18,000 字符，其余输入的各组成仍须在请求级别拆分。
 - 真实模型初步消融发现，关闭部分可选插件与上下文功能可降低首次输入，额外回复会抵消收益。继续以模型和任务固定的成对实验验证工具范围，再选择默认行为。
-- 运行时代码相对 7fbc733 增加 414 行、删除 201 行。新增代码集中在索引、按需详情和通知协调，减少全量扫描和重复消息。代码规模目前净增加 213 行。
-- Mac 和 Arch 的完整回归各通过 220 项单测与 50 组端到端回归，各有 3 项平台条件跳过。Node 22.13.0 的兼容验证覆盖 SQLite 游标在强制垃圾回收期间继续迭代。 [Node.js SQLite 游标缺陷](https://github.com/nodejs/node/issues/57493)
+- 运行时代码相对 7fbc733 增加 516 行、删除 221 行。新增代码集中在索引、按需详情、历史存储和通知协调。代码规模目前净增加 295 行。
+- Mac Node 26、Mac Node 22.13.0 和 Arch Node 26 的完整回归各通过 223 项单测与 50 组端到端回归，各有 3 项平台条件跳过。Node 22.13.0 的兼容验证覆盖 SQLite 游标在强制垃圾回收期间继续迭代。 [Node.js SQLite 游标缺陷](https://github.com/nodejs/node/issues/57493)
 
 ## 实现依据与后续实测
 
@@ -109,4 +149,4 @@ python3 -B tests/benchmark_gateway.py --checkout /path/to/relay-gateway --count 
 - 通知用 SQLite 局部索引读取已经到期的记录，并只看下一条延期时间。有通知发送空位时由定时器或新提交唤醒。 [SQLite 局部索引](https://sqlite.org/partialindex.html)
 - 默认详情和补丁读取分别度量。比较同一份完整内容时，使用 include: ["full"]。
 - 补丁正文保存在已有的 task_diffs 表，历史库内联补丁按需兼容读取。看板和启动先读任务正文的其余字段。关键状态和通知继续使用 WAL FULL。 [SQLite WAL](https://www.sqlite.org/wal.html)
-- 下一批基准覆盖原宿主模型实际启动的轮数和用量、独立线程硬停止与恢复、真实跨机流量、更长时间的稳定性、实际计费，以及网关与宿主的安装验证。
+- 独立模型推理耗时是整体时延的下限。衡量整单加速时，应使用同负载的外部推理时间和 Relay 处理时间。实际计费、原宿主模型启动后的用量、共享 App Server 硬停止的隔离与恢复、耐久内存行为和生产宿主安装验证仍待完成。
