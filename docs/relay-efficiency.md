@@ -255,6 +255,34 @@ Mac 上的 Node 26.12.1 和 22.13.0 分别通过 236 项单测和 50 组使用�
 
 一张只读夹具任务通过实际 MCP 派单和验收。`relay_dispatch` 的结构化回执为 1,184 B，常规 `relay_control(accept)` 为 1,524 B，对应约 362 和 490 个估算 Token。两者的旧客户端文本副本与结构化正文相同。仅保留状态、标识和结果位置的离线字段投影分别为 220 和 163 B，对应约 80 和 75 个估算 Token。该基准保留原工具行为，用于后续回执设计及真实模型验证。 [MCP 工具返回格式](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#structured-content)
 
+### 对话回执
+
+`a625e5d` 在宿主返回给模型时精简新任务、排队或运行中的续跑，以及已完成的验收回执。派单保留执行地点、原生会话名称、有效权限和排队原因。验收保留决定最终状态的合并结果和工作树位置。审核、阻塞、异常和显式 `include` 请求沿用原返回。Antigravity 通过插件 MCP 配置中的环境变量启用，Community 通过专用宿主入口启用，DSH 从原生工具返回。直接启动的 MCP 服务和私有网关旧协议兼容原来字段。 [Antigravity 插件 MCP 配置](https://antigravity.google/docs/build-plugins/#plugin-path-variables)
+
+在同一台 Mac 上按基线和候选交替做三对夹具任务，从 `mcp_config.json` 启动实际入口。每张单用相同四次工具调用走完派单、查看、审核和验收。下表记录结构化正文的 UTF‑8 字节和 `o200k_base` 的估算中位数。兼容文本同步采用相同正文。
+
+| 回执 | 字节 3d8124d → a625e5d | 估算 Token 3d8124d → a625e5d |
+| --- | ---: | ---: |
+| 派单 | 1,184 → 418 | 367 → 133 |
+| 查看 | 2,107 → 2,107 | 700 → 691 |
+| 开始审核 | 2,313 → 2,313 | 802 → 786 |
+| 验收完成 | 1,524 → 161 | 496 → 85 |
+| 派单与验收合计 | 2,708 → 579 | 863 → 218 |
+
+UUID 和时刻导致估算 Token 略有波动。派单与验收结构化字节下降 78.6%，估算 Token 中位数下降 74.7%。直接 `node dist/server.cjs` 的兼容入口实测仍分别返回 1,184 B 和 1,524 B。工作树冲突与阻塞证据在语义测试中完整保留。
+
+真实 GPT‑6.2 Sol（low）对从两个 MCP 入口捕获的五段记录回放，分别通过派单、审核、确认验收、原会话续跑和过期通知五项判断。评估进程使用 CLI 0.172.0，隔离用户配置和插件。两轮的输入 Token 为 18,941 → 17,990，输出为 378 → 374，缓存读写均为零。真实模型读取的是回放，工具调用、状态变更及错误校验由隔离环境中的实际 MCP 夹具完成。使用默认用户配置的探索样本也均通过，整轮输入波动较大，因此性能归因使用固定配置下的对照及正文的直接计量。
+
+Mac 上 Node 22.13.0 和 26.12.1 均通过 239 项常规单测和 50 组端到端回归。独立补跑使用 SHA‑256 校验通过的旧发行包，两套 Node 各通过全部 10 项发布测试，其中包括常规运行跳过的三项旧版升级回滚测试。私有网关 `2f6f1ac` 通过 12 张单、重启补发和确认回执兼容的自动化测试，普通派单和验收的结构化回执分别为 229 B 和 111 B。 [旧发行包 v0.2.0](https://github.com/CraneBW/codex-relay/releases/tag/v0.2.0)
+
+~~~sh
+python3 -B tests/benchmark_mcp_receipts.py --checkout /path/to/baseline --encoding o200k_base --plugin-entry
+python3 -B tests/benchmark_mcp_receipts.py --checkout /path/to/candidate --encoding o200k_base --plugin-entry
+python3 -B tests/benchmark_mcp_receipts.py --checkout /path/to/candidate --encoding o200k_base
+python3 -B tests/evaluate_mcp_receipts.py --checkout /path/to/baseline
+python3 -B tests/evaluate_mcp_receipts.py --checkout /path/to/candidate
+~~~
+
 ### 明确指定的只读输入
 
 真实 CLI 经正常派单入口连接隔离的本地供应商夹具。相同目标和固定内容下，Sol 首次请求约 79 KB，其中约 75.8 KB 是开发者上下文。原始两次请求平均 158,975 B，预读后一次请求平均 79,247 B。夹具通过实际 Codex 工具执行或首轮输入中的原始标识取得同一结果。可加 `--encoding o200k_base` 记录本地分段估算，真实用量以下表为准。

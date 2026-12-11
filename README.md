@@ -142,6 +142,8 @@ Linux 上的反重力桌面和 SSH 后台可以共用一份任务队列。派单
 
 编码结果由原对话调用 `relay_inspect(id, review: true, expectedNotice)` 开始核对。阻塞或子代理收到 Astra 回报时，负责的对话用 `relay_inspect(id, acknowledge: true, expectedNotice)` 开始处理。默认返回结论、证据、变更文件和末条命令状态。用 `include` 按需读取 `goal`、`diff`、`activity`、`discussion`，或用 `["full"]` 读取完整详情。验收需要在 `relay_control(action: 'accept')` 提交同一事件 ID 和实际核对依据。续跑可更换 `notifyGroup`，传 `null` 时本轮独立回传。
 
+对话中的派单回执带任务 ID、执行地点、原生会话名称和有效权限。验收完成回执带任务状态和工作树合入信息。需要交付证据或过程时，用 `relay_inspect` 查看原任务。
+
 同批回传可用 `relay_inspect(items)` 打开审核。逐笔核对后，用 `relay_control(action: 'accept', items)` 提交至多十笔，各自填写 `id`、`expectedNotice` 和 `note`。返回值逐项显示状态或错误。工作树合并在后台执行，状态为 `done` 时验收完成。
 
 更换反重力账号后，在同一调度台的项目里打开新对话并发送「查看之前派出去的任务」。Relay 能唯一确认原会话时，新对话立即接管这条会话的全部未结束任务。需要选择原会话时，按提示回复「接手『[标题]』」，用最近任务的标题选一次。
