@@ -103,7 +103,7 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 - **变更 Diff**。待验收和已完成任务的「概览」显示改动文件数及增删行数，点「查看变更 Diff」进入文件清单和着色补丁。每个文件可展开、折叠、复制或独立阅读。面板会提示 `diffTruncated`，Diff 正文最多保留 131,072 字符。
 - **独立 Worktree**。列表、任务头部和依赖图的徽章表示该任务使用 `worktree: true`。「详细信息」显示分支、路径、起始提交和合并状态。合并受阻时，「概览」显示错误及涉及文件，便于反重力处理后重新验收。工作树保存在 `CODEX_RELAY_DATA` 指定的数据目录的 `worktrees/` 下。
 - **超时诊断**。阻塞任务的「概览」显示无活动超时、命令无输出卡死或总耗时超时，以及阈值和已保留输出。派单和 `resume` 支持毫秒参数 `idleTimeoutMs`、`commandTimeoutMs` 和 `timeoutMs`。前两项默认取 `CODEX_RELAY_TURN_IDLE_MS`（30 分钟）和 `CODEX_RELAY_COMMAND_IDLE_MS`（10 分钟），设为 `0` 关闭对应检测。`timeoutMs` 为正整数，省略时沿用任务曾设的单轮上限，新任务默认无上限。
-- **任务模板**。点顶部「模板」复制短句到对话，例如「用 code-review 模板审查 src/」。内置 `fix-tests`、`add-tests`、`code-review` 和 `bugfix`。用 `relay_templates` 查询预设，用 `relay_dispatch(template, target)` 指定预设及可选任务范围。自定义或覆盖预设可写入 `~/.gemini/config/codex-relay-templates.json`。非空环境变量 `CODEX_RELAY_TEMPLATES` 优先读取，值为 JSON 数组或以模板 ID 为键的 JSON 对象。自定义项至少提供 `name` 和 `goal`，也可设置 `description`、`promptHint`、`mode`、`difficulty` 和 `worktree`。
+- **任务模板**。点顶部「模板」复制短句到对话，例如「用 code-review 模板审查 src/」。内置 `fix-tests`、`add-tests`、`code-review` 和 `bugfix`。用 `relay_templates` 查询预设，用 `relay_dispatch(template, target)` 指定预设及可选任务范围。自定义或覆盖预设可写入 `~/.gemini/config/codex-relay-templates.json`。非空环境变量 `CODEX_RELAY_TEMPLATES` 优先读取，值为带 `id` 的 JSON 对象数组或以模板 ID 为键的对象。用相同 ID 覆盖内置字段。新模板提供 `name` 和 `goal`，也可设置 `title`、`description`、`promptHint`、默认派单参数，以及字符串数组 `aliases` 和 `acceptanceCriteria`。
 
 ## 委托讨论与主对话审核
 
