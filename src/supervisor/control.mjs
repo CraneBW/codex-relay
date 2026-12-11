@@ -9,6 +9,10 @@ import { needsReconciliation } from './recovery.mjs';
 import { checkedNotifyGroup, owner, stoppedResult, taskDraft, taskPermission } from './task.mjs';
 import { clearWatchdogs, timeoutKeys, timeoutOptions } from './timeouts.mjs';
 
+const batchFields = new Set(['action','items','origin','roots','hostProof','replyRoute','desktopReadOnly','include']);
+const acceptanceFields = new Set(['id','expectedNotice','note','mergeStrategy']);
+const acceptanceId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 export const control = {
   settle(task, afterCrash) {
     const { task:next, notice, message } = this.settlement(taskDraft(task), afterCrash);
@@ -83,6 +87,41 @@ export const control = {
 
   async control(a) {
     const caller = owner(a);
+    if (a.items !== undefined) return this.acceptItems(a, caller);
+    return this.controlTask(a, caller);
+  },
+
+  async acceptItems(a, caller) {
+    if (a.action !== 'accept' || a.include?.length || Object.keys(a).some(key => !batchFields.has(key) && a[key] !== undefined))
+      throw Error('批量验收须在 items 内逐笔填写任务 ID、当前事件和核对依据。');
+    const { items } = a;
+    if (!Array.isArray(items) || !items.length || items.length > 10 || items.some(item =>
+      !item || typeof item.id !== 'string' || !acceptanceId.test(item.id) ||
+      typeof item.expectedNotice !== 'string' || !acceptanceId.test(item.expectedNotice) ||
+      typeof item.note !== 'string' || !item.note.trim() || item.note.length > 3500 ||
+      (item.mergeStrategy !== undefined && !['merge','skip'].includes(item.mergeStrategy)) ||
+      Object.keys(item).some(key => !acceptanceFields.has(key))) ||
+      new Set(items.map(item => item.id)).size !== items.length)
+      throw Error('items 需要 1 至 10 笔不同任务，每笔须带当前事件及实际核对依据。');
+    const tasks = [];
+    for (const item of items) {
+      const { id } = item;
+      try {
+        if (this.closing) throw Error('反重力正在关闭，进度已保存。');
+        const merge = this.store.tasks.get(id)?.worktree && item.mergeStrategy !== 'skip';
+        const receipt = await this.controlTask({ ...item, action:'accept', include:[],
+          ...(merge ? { waitForMerge:false } : {}) }, caller);
+        const { status, noticeId, mergeStatus, mergeError, worktreeAcceptance } = receipt;
+        tasks.push({ id, status, noticeId, ...(mergeStatus ? { mergeStatus } : {}),
+          ...(mergeError ? { mergeError } : {}), ...(worktreeAcceptance ? { worktreeAcceptance } : {}) });
+      } catch (error) {
+        tasks.push({ id, error:error.message, ...(error.details ? { details:error.details } : {}) });
+      }
+    }
+    return { tasks };
+  },
+
+  async controlTask(a, caller) {
     let t = this.store.tasks.get(a.id);
     if (!t) throw Error('当前反重力对话没有这项派单。');
     const main = t.origin === caller;
@@ -120,7 +159,7 @@ export const control = {
     }
     if (a.expectedNotice && a.expectedNotice !== t.noticeId) throw Error('这条通知已过期，请检查任务的最新状态。');
     if (t.recoveryWorktree) {
-      if (this.retireRestoredAcceptance(t)) return this.control(a);
+      if (this.retireRestoredAcceptance(t)) return this.controlTask(a, caller);
       if (a.action === 'accept' && t.status !== 'done' && a.mergeStrategy !== 'skip') assertMergeSource(t);
     }
     if (this.acceptances.has(t.id)) {
@@ -131,7 +170,7 @@ export const control = {
     if (t.worktreeAcceptance?.releasePending) {
       // A failed IPC reply can leave a retained lease even after the Git result was committed.
       await this.releaseAcceptanceTarget(t);
-      return this.control(a);
+      return this.controlTask(a, caller);
     }
     if (t.worktreeAcceptance?.status === 'running') {
       if (a.action !== 'accept' || a.mergeStrategy === 'skip' || a.expectedNotice !== t.noticeId)

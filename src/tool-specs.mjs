@@ -77,7 +77,10 @@ export const relayTools = {
   control: {
     description: '在原会话 steer 或 resume。takeover 等执行停止后交出工作区，ask_user 等待用户，cancel 取消。accept 需先通过 relay_inspect 打开本轮审核，再带同一 expectedNotice 和实际核对依据。讨论子代理用 claim 或 handover，交接写结论、证据与分歧。主对话审核后可验收或追问。权限参数用于 resume。',
     shape: {
-      id: taskId, action: z.enum(['steer','takeover','resume','ask_user','accept','cancel','claim','handover']),
+      id: taskId.optional(), action: z.enum(['steer','takeover','resume','ask_user','accept','cancel','claim','handover']),
+      items:z.array(z.strictObject({ id:taskId, expectedNotice:taskId, note:z.string().trim().min(1).max(3500),
+        mergeStrategy:z.enum(['merge','skip']).optional() })).min(1).max(10).optional()
+        .describe('批量 accept 时用 items 代替 id，逐笔提供已审核的当前事件与核对依据。工作树的合并可返回处理中。'),
       resumeIntent: z.enum(['recover','followup']).optional().describe('用于 resume。连接中断后用 recover 核对原轮次；有明确的新指令时用 followup，核对原轮次后在同一会话执行 note 一次。省略时，连接中断按原轮次恢复，正常续跑按追加指令处理。'),
       cascade: z.boolean().optional().describe('用于 cancel。为 true 时一并取消同一对话内仍在排队的直接和间接下游。默认 false。'),
       waitForMerge: z.boolean().optional().describe('仅用于工作树的合并验收。false 立即返回验收操作 ID 和状态，可用 relay_inspect 查询结果；省略时等待合并完成。'),

@@ -58,7 +58,7 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 
 在 ChatGPT Community 的 **Codex** 本地项目对话里启用 Codex Relay 插件钩子，然后说「派给 Codex CLI，只读检查当前项目」。任务绑定发起对话，按 `Codex桌面派出_MM_DD_HH_主题` 命名。指定 SSH 别名和目标机绝对目录即可跨机派单。追问时用原任务 ID 续跑。说「打开 Codex 任务面板」调用 `relay_board`，桌面版本需支持 MCP Apps。
 
-使用应用菜单启动 Community，Relay 后台会通过仅当前用户可用的 Unix 套接字连接桌面的 App Server。交付和阻塞直接进入原对话模型。空闲时自动开始一轮，忙时进入正在运行的那一轮。关闭应用期间通知保留，重开后沿原对话投递。CLI 的钩子信任入口为 `/hooks`，桌面端可在设置里的钩子页面审核。
+使用应用菜单启动 Community，Relay 后台会通过仅当前用户可用的 Unix 套接字连接桌面的 App Server。交付和阻塞直接进入原对话模型。空闲时自动开始一轮，忙时进入正在运行的那一轮。当前轮依赖某张单的结果时，可用 `relay_wait(id)` 等事件，单次最多 18 秒。关闭应用期间通知保留，重开后沿原对话投递。CLI 的钩子信任入口为 `/hooks`，桌面端可在设置里的钩子页面审核。
 
 ## 本机与 SSH 派单
 
@@ -141,6 +141,8 @@ Linux 上的反重力桌面和 SSH 后台可以共用一份任务队列。派单
 待验收、阻塞和 Astra 子代理回报按同一事件 ID 提醒。负责对话打开结果后有 15 分钟处理时间，可用 `CODEX_RELAY_HANDOFF_LEASE_MS` 调整。再次用 `review: true` 或 `acknowledge: true` 核对该事件会续期。对话报错、空闲或处理期限届满时，Relay 再次提示继续核对。配额错误附有重置时间时，提醒排在重置之后。重启沿用已保存的期限。用户指定亲自验收时，在审核调用中传入 `waitForUser: true` 和当前 `expectedNotice` 暂停催办；用户确认后可沿用原事件验收，或用 `waitForUser: false` 恢复核对。
 
 编码结果由原对话调用 `relay_inspect(id, review: true, expectedNotice)` 开始核对。阻塞或子代理收到 Astra 回报时，负责的对话用 `relay_inspect(id, acknowledge: true, expectedNotice)` 开始处理。默认返回结论、证据、变更文件和末条命令状态。用 `include` 按需读取 `goal`、`diff`、`activity`、`discussion`，或用 `["full"]` 读取完整详情。验收需要在 `relay_control(action: 'accept')` 提交同一事件 ID 和实际核对依据。续跑可更换 `notifyGroup`，传 `null` 时本轮独立回传。
+
+同批回传可用 `relay_inspect(items)` 打开审核。逐笔核对后，用 `relay_control(action: 'accept', items)` 提交至多十笔，各自填写 `id`、`expectedNotice` 和 `note`。返回值逐项显示状态或错误。工作树合并在后台执行，状态为 `done` 时验收完成。
 
 更换反重力账号后，在同一调度台的项目里打开新对话并发送「查看之前派出去的任务」。Relay 能唯一确认原会话时，新对话立即接管这条会话的全部未结束任务。需要选择原会话时，按提示回复「接手『[标题]』」，用最近任务的标题选一次。
 

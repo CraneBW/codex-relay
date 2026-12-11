@@ -136,6 +136,52 @@ printf '%s\\n' '{"response":{"conversationMetadata":{"metadata":{"parentConversa
   return child;
 }
 
+test('batch acceptance checks each owner, review, and event and keeps successful writes', async t => {
+  const f = fixture(t);
+  const other = randomUUID();
+  const context = caller => ({ origin:caller, roots:[f.dir], hostProof:sign(caller, [f.dir]) });
+  const ready = async (key, { caller = origin, reviewed = true } = {}) => {
+    const scope = context(caller);
+    const { id } = await f.dispatch(key, { mode:'read', ...scope });
+    f.supervisor.finish(id, 'done');
+    const { noticeId:expectedNotice } = f.supervisor.inspect({ ...scope, id });
+    if (reviewed) f.supervisor.inspect({ ...scope, id, expectedNotice, review:true });
+    return { id, expectedNotice, note:'Checked ' + key + ' evidence' };
+  };
+  const first = await ready('first');
+  const refused = await ready('storage failure');
+  const unreviewed = await ready('unchecked', { reviewed:false });
+  const foreign = await ready('foreign', { caller:other });
+  const stale = await ready('previous event');
+  const last = await ready('last');
+  const batch = items => f.supervisor.control({ ...context(origin), action:'accept', items });
+
+  await assert.rejects(batch([first, first]), /不同任务/);
+  await assert.rejects(batch([first, { ...last, note:'  ' }]), /核对依据/);
+  assert.equal(f.inspect(first.id).status, 'review');
+  const allow = refuseUpdate(f.store, refused.id, 'done');
+  try {
+    const { tasks } = await batch([first, refused, unreviewed, foreign, { ...stale, expectedNotice:randomUUID() }, last]);
+    assert.deepEqual(tasks.map(row => row.id), [first.id, refused.id, unreviewed.id, foreign.id, stale.id, last.id]);
+    assert.equal(tasks[0].status, 'done');
+    assert.match(tasks[1].error, /control write refused/);
+    assert.match(tasks[2].error, /核对这笔任务/);
+    assert.match(tasks[3].error, /没有这项派单/);
+    assert.match(tasks[4].error, /通知已过期/);
+    assert.equal(tasks[5].status, 'done');
+  } finally {
+    allow();
+  }
+  const ids = [first.id, refused.id, unreviewed.id, stale.id, last.id];
+  const after = f.snapshot(ids);
+  assert.deepEqual(after.map(row => row.task.status), ['done','review','review','review','done']);
+  assert.deepEqual(after.filter(row => row.task.status === 'done').map(row => row.task.current), [first.note, last.note]);
+  assert.deepEqual(f.reopened(ids), after);
+  assert.equal(f.supervisor.inspect({ ...context(other), id:foreign.id }).status, 'review');
+  assert.ok((await batch([first, refused, last])).tasks.every(row => row.status === 'done'));
+  assert.equal(f.inspect(first.id).events.filter(event => event.kind === 'accepted').length, 1);
+});
+
 test('a claim awaiting lineage cannot revive a discussion cancelled by its upstream', async t => {
   const f = fixture(t);
   const { id:root } = await f.dispatch('upstream', { delegate:'subagent' }, true);

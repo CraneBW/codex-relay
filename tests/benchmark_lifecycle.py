@@ -105,6 +105,8 @@ def main():
                         help="Use long tasks with two commands streaming across several checkpoint windows.")
     parser.add_argument("--group-review", action="store_true",
                         help="Compare grouped review against individual calls on older workers.")
+    parser.add_argument("--group-accept", action="store_true",
+                        help="Accept reviewed groups in one call when the checkout supports it.")
     parser.add_argument("--disable-cli-feature", action="append", default=[], help="Local native ablation only.")
     parser.add_argument("--compare-input-snapshots", action="store_true",
                         help="Run paired native read workloads with and without declared input snapshots.")
@@ -121,6 +123,8 @@ def main():
     cases = opts.cases or (["simple"] if opts.native else CASES)
     if opts.parallel_streaming and "parallel" not in cases:
         parser.error("parallel-streaming requires the fixture parallel workload")
+    if opts.group_accept and (not opts.group_review or "parallel" not in cases):
+        parser.error("group-accept requires group-review and the parallel workload")
     if opts.compare_input_snapshots and (not opts.native or set(cases) - {"simple", "long"}):
         parser.error("compare-input-snapshots requires native simple or long workloads")
     if opts.model and not opts.compare_input_snapshots:
@@ -173,7 +177,9 @@ def main():
         packet = json.loads(line)
         if direction == "request":
             if packet.get("method") == "tools/call":
-                requests[packet["id"]] = packet["params"]["name"]
+                name = packet["params"]["name"]
+                requests[packet["id"]] = name
+                per_tool[name]["requestBytes"] += len(line.encode())
             return
         value = packet.get("result", {})
         payload = sum(len(item.get("text", "").encode()) for item in value.get("content", []))
@@ -205,6 +211,8 @@ def main():
         tools = client.req("tools/list", {})["tools"]
         inspect_schema = next(tool["inputSchema"] for tool in tools if tool["name"] == "relay_inspect")
         batch_supported = "items" in inspect_schema.get("properties", {})
+        control_schema = next(tool["inputSchema"] for tool in tools if tool["name"] == "relay_control")
+        accept_batch_supported = "items" in control_schema.get("properties", {})
         if opts.compare_input_snapshots:
             dispatch_schema = next(tool["inputSchema"] for tool in tools if tool["name"] == "relay_dispatch")
             assert "inputFiles" in dispatch_schema.get("properties", {})
@@ -274,7 +282,7 @@ def main():
                         return event
             return probe.until(matching, timeout=240 if opts.native else 40)
 
-        def finish(row, reviewed=None):
+        def finish(row, reviewed=None, pending_accepts=None):
             identifier, owner, case = (row[k] for k in ("id", "owner", "case"))
             streaming = case == "parallel" and opts.parallel_streaming
             selection = {"include":["activity"]} if streaming else {}
@@ -326,15 +334,15 @@ def main():
             if reviewed is None and view["status"] == "review":
                 checked = client.scoped("relay_inspect", dict(id=identifier, review=True, expectedNotice=event), owner)
                 assert checked["result"] == view["result"]
+            acceptance = {}
             if correct:
-                accepted = client.scoped("relay_control", dict(id=identifier, action="accept", expectedNotice=event,
-                    note="基准核对通过，结果与固定夹具一致。"), owner)
-                assert accepted["status"] == "done"
-                acceptance = {"acceptedMs":elapsed(row["at"])}
-            else:
-                acceptance = {}
-                if view["status"] == "blocked":
-                    client.scoped("relay_inspect", dict(id=identifier, acknowledge=True, expectedNotice=event), owner)
+                item = dict(id=identifier, expectedNotice=event, note="基准核对通过，结果与固定夹具一致。")
+                if pending_accepts is None:
+                    accepted = client.scoped("relay_control", {"action":"accept", **item}, owner)
+                    assert accepted["status"] == "done"
+                    acceptance["acceptedMs"] = elapsed(row["at"])
+            elif view["status"] == "blocked":
+                client.scoped("relay_inspect", dict(id=identifier, acknowledge=True, expectedNotice=event), owner)
             data = {"case":case, "id":identifier, "session":view["threadId"], "host":view["host"],
                 "sessionName":view["sessionName"], "executionCwd":view["executionCwd"],
                 **{field:row[field] for field in ("receiptMs", "hookMs", "relayReceiptMs")},
@@ -352,7 +360,10 @@ def main():
                 if not ssh and data["nativeStartedAt"]:
                     data["startupMs"] = (datetime.fromisoformat(data["nativeStartedAt"].replace('Z','+00:00')) -
                                          datetime.fromisoformat(view["startedAt"].replace('Z','+00:00'))).total_seconds() * 1000
-            cases_rows.append(data)
+            if correct and pending_accepts is not None:
+                pending_accepts.append((row, item, data))
+            else:
+                cases_rows.append(data)
 
         def finish_group(owner, jobs):
             entries = [dict(id=row["id"], expectedNotice=received(row), action="review") for row in jobs]
@@ -364,9 +375,19 @@ def main():
             else:
                 views = [client.scoped("relay_inspect", {"id":entry["id"], "expectedNotice":entry["expectedNotice"],
                                                        "review":True, **selection}, owner) for entry in entries]
+            pending = [] if opts.group_accept and accept_batch_supported else None
             for row, entry, view in zip(jobs, entries, views):
                 assert view["noticeId"] == entry["expectedNotice"] and view["id"] == row["id"]
-                finish(row, view)
+                finish(row, view, pending)
+            if pending:
+                items = [item for _, item, _ in pending]
+                outcomes = client.scoped("relay_control", {"action":"accept", "items":items}, owner)["tasks"]
+                accepted_at = time.monotonic()
+                assert [(result["id"], result.get("status")) for result in outcomes] == [
+                    (item["id"], "done") for item in items], outcomes
+                for row, _, data in pending:
+                    data["acceptedMs"] = (accepted_at - row["at"]) * 1000
+                    cases_rows.append(data)
 
         start = time.monotonic()
         for iteration in range(opts.rounds):
@@ -406,6 +427,7 @@ def main():
         "revision":subprocess.check_output(["git","rev-parse","HEAD"], cwd=probe.ROOT, text=True).strip(),
         "engine":"native" if opts.native else "fixture", "host":opts.host or "local",
         "groupReview":opts.group_review, "batchSupported":batch_supported,
+        "groupAccept":opts.group_accept, "acceptBatchSupported":accept_batch_supported,
         "compareInputSnapshots":opts.compare_input_snapshots,
         "parallelActivity":opts.parallel_activity,
         "parallelStreaming":opts.parallel_streaming,

@@ -1551,10 +1551,18 @@ def check_worktree_parallel_merge(m):
     git(repo, 'add', 'sub/local.txt')
     (sub / 'local.txt').write_text('local worktree\n')
     local_status = git(repo, 'status', '--porcelain')
+    items = []
+    for task in (left, right):
+        event = m.inspect(task)['noticeId']
+        m.review(task, expected_notice=event)
+        items.append(dict(id=task, expectedNotice=event, note='Checked worktree ' + task))
+    queued = m.scoped('relay_control', {'action': 'accept', 'items': items})['tasks']
+    assert [(entry['id'], entry['status'], entry['worktreeAcceptance']['status']) for entry in queued] == [
+        (left, 'review', 'running'), (right, 'review', 'running')]
+    until(lambda: all(m.inspect(task)['status'] == 'done' for task in (left, right)))
     for task, view in zip((left, right), views):
         accepted = m.control(task, 'accept')
         assert (accepted['status'], accepted['mergeStatus']) == ('done', 'merged')
-        assert m.control(task, 'accept')['mergeStatus'] == 'merged'
         assert_worktree_gone(repo, view)
     done = m.call('relay_board_changes', {'selected': left, 'filter': 'done', 'includeGraphs': False})['selected']
     assert done['status'] == 'done' and done['diff'] == panel['diff'] and done['changedFiles'] == panel['changedFiles']

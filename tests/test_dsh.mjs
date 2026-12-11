@@ -172,6 +172,14 @@ test('DSH dispatches in its session workspace and returns delivery and blockers 
   readOnly = true;
   await assert.rejects(call('dispatch', { ...spec, mode:'write' }), /DSH 会话为只读/);
   await assert.rejects(call('dispatch', { ...spec, permission:'full' }), /DSH 会话为只读/);
+  for (const view of [resumed, changed])
+    await call('inspect', { id:view.id, review:true, expectedNotice:view.noticeId });
+  const readReceipt = { id:resumed.id, expectedNotice:resumed.noticeId, note:'Checked the follow-up evidence' };
+  const writeReceipt = { id:changed.id, expectedNotice:changed.noticeId, note:'Checked the writable follow-up' };
+  await assert.rejects(call('control', { action:'accept', items:[readReceipt, writeReceipt] }), /无法继续或验收这个写入/);
+  assert.equal((await call('inspect', { id:resumed.id })).status, 'review');
+  assert.equal((await call('control', { action:'accept', items:[readReceipt] })).tasks[0].status, 'done');
+  assert.equal((await call('inspect', { id:changed.id })).status, 'review');
   assert.equal(statSync(state).mode & 0o077, 0);
   assert.deepEqual(warnings, []);
 });

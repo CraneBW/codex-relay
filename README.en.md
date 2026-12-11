@@ -41,7 +41,7 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 
 Review and enable the Relay hooks in the desktop Codex settings or through the CLI's `/hooks` command. In a local Codex project conversation, ask to dispatch work to Codex CLI. Use a configured SSH alias and an absolute target path for remote jobs. Resume with the original task ID. Ask to open the task panel to call `relay_board` on desktop versions with MCP Apps support.
 
-Launch Community from the application menu. Relay connects to the same App Server as the desktop over a user-private Unix socket. Completion and blockers enter the original conversation as tool output, starting a turn if idle or joining its current turn if busy. Notifications wait while the desktop is closed and resume when it reopens.
+Launch Community from the application menu. Relay connects to the same App Server as the desktop over a user-private Unix socket. Completion and blockers enter the original conversation as tool output, starting a turn if idle or joining its current turn if busy. If the current turn needs a particular result, `relay_wait(id)` can wait up to 18 seconds for an event. Notifications wait while the desktop is closed and resume when it reopens.
 
 ## Local and SSH dispatch
 
@@ -123,6 +123,8 @@ On Linux, Antigravity Desktop and its SSH backend can share one task queue. Rela
 State changes that need Antigravity are committed together with their notification. With `notifyGroup` omitted or set to `null`, each task is delivered and reviewed independently as its result arrives. Tasks with the same explicit group in one conversation batch results that are ready within a short window. Later results follow in subsequent messages. The sidecar sends up to four messages concurrently, with up to two per conversation. Delivery retries use backoff and allow up to 12 attempts by default (`CODEX_RELAY_NOTICE_MAX_ATTEMPTS`). After the limit the task's `delivery` becomes `failed` and the error is kept. Receivers check the event id and the current task state, so a rare duplicate delivery after a crash is harmless.
 
 The owning conversation opens review with `relay_inspect(id, review: true, expectedNotice)` for coding tasks. The default response contains the result, evidence, changed paths, and latest command status. Use `include` to request `goal`, `diff`, `activity`, `discussion`, or `["full"]` for all details. Acceptance requires the same event ID and a note describing the checks performed. Resume carries the prior group by default and accepts `notifyGroup: null` for direct delivery.
+
+Use `relay_inspect(items)` to open review for a group. After checking each result, send up to ten decisions in one `relay_control(action: 'accept', items)` call with each task's `id`, `expectedNotice`, and `note`. Each item returns its own status or error. Worktree merges run in the background, and acceptance completes when the status reaches `done`.
 
 An open result has a 15-minute processing deadline, configurable with `CODEX_RELAY_HANDOFF_LEASE_MS`. Repeating the explicit review or acknowledgement renews it. A host error, an idle conversation, or an expired deadline triggers a reminder for the same event. The deadline survives a restart, and reported quota reset times delay delivery. When the user wants to review personally, pass `waitForUser: true` with `review: true` and the current `expectedNotice` to pause reminders. Accept the original event after confirmation, or pass `waitForUser: false` to resume active review.
 

@@ -69,14 +69,25 @@ test('Codex desktop wakes the signed original conversation with review and block
   }
   const args = (input, session, permission) => hook('PreToolUse',input,session,permission).hookSpecificOutput.updatedInput;
   const call = (name, args) => client.callTool({ name:'relay_' + name, arguments:args });
-  const spec = { title:'Community test', requestKey:'community-test', goal:'QUICK', mode:'read' };
+  const spec = { title:'Community test', requestKey:'community-test', goal:'HOLD', mode:'read' };
   assert.equal((await call('dispatch',spec)).isError,true);
   assert.equal((await call('dispatch',{ ...args({ ...spec, mode:'write' },owner,'plan'), desktopReadOnly:false })).isError,true);
   const dispatched = await call('dispatch',args(spec));
   assert.equal(dispatched.isError,undefined);
   const id = dispatched.structuredContent.id;
   assert.equal((await call('inspect',args({ id },other))).isError,true);
-  const waiting = await call('wait',args({ id }));
+  let finished = false;
+  const pending = call('wait',args({ id })).then(reply => { finished = true; return reply; });
+  assert.equal((await call('wait',args({ id },other))).isError,true);
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const active = (await call('inspect',args({ id }))).structuredContent;
+    if (active.status === 'running') break;
+    assert.ok(attempt < 99, 'Codex did not start the held task');
+    await delay(20);
+  }
+  assert.equal(finished,false);
+  assert.equal((await call('control',args({ id, action:'steer', note:'finish' }))).isError,undefined);
+  const waiting = await pending;
   const task = waiting.structuredContent;
   assert.equal(task.status,'review');
   assert.match(task.sessionName,/^Codex桌面派出_/);
@@ -88,8 +99,9 @@ test('Codex desktop wakes the signed original conversation with review and block
   assert.match(hook('SessionStart').hookSpecificOutput.additionalContext,/空闲时会自动唤醒/);
   const started = await call('inspect',args({ id, review:true, expectedNotice:task.noticeId }));
   assert.equal(started.isError,undefined);
-  const accepted = await call('control',args({ id, action:'accept', expectedNotice:task.noticeId, note:'Verified fixture output.' }));
-  assert.equal(accepted.structuredContent.status,'done');
+  const acceptance = { action:'accept', items:[{ id, expectedNotice:task.noticeId, note:'Verified fixture output.' }] };
+  assert.equal((await call('control',args(acceptance,owner,'plan'))).isError,true);
+  assert.equal((await call('control',args(acceptance))).structuredContent.tasks[0].status,'done');
   const followup = await call('control',args({ id, action:'resume', note:'QUICK verify the same directory' }));
   assert.equal(followup.isError,undefined);
   const resumed = (await call('wait',args({ id }))).structuredContent;

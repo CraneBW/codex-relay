@@ -39,7 +39,7 @@ const descriptions = {
   templates:relayTools.templates.description,
   adopt:'用户明确说「查看之前派出去的任务」时，传 scope: conversation 接管同项目的旧 DSH 对话。多个候选时请用户用「接管『完整标题』」选择，再传 sourceTitle。用户明确要求接管具体任务时，逐张传 id。省略全部参数只查候选，不接管。',
   inspect:relayTools.inspect.description,
-  control:'在原执行端的 Codex 会话 resume 或 steer。accept 前逐项核对当前结果，带同一 expectedNotice 和实际依据。takeover 等 Codex 停止后交出工作区，ask_user 标记等待用户，cancel 取消。续跑时可调整模型、思考等级和 permission。',
+  control:'在原执行端的 Codex 会话 resume 或 steer。accept 前逐项核对当前结果，带同一 expectedNotice 和实际依据。已核对的多笔结果可一起用 items 提交。takeover 等 Codex 停止后交出工作区，ask_user 标记等待用户，cancel 取消。续跑时可调整模型、思考等级和 permission。',
 };
 
 const dispatchGuide = [
@@ -158,8 +158,10 @@ async function requireReadOnly(runtime, method, args, context, signal) {
   if (method === 'dispatch') {
     if (args.mode !== 'read' || args.host && args.host !== 'local') throw Error('当前 DSH 会话为只读。可派本机只读核查。');
   } else if (method === 'control' && ['accept','resume','steer'].includes(args.action)) {
-    const task = await runtime.client.request('inspect', { id:args.id, ...context, include:[] }, signal);
-    if (task.mode !== 'read' || task.host) throw Error('当前 DSH 会话为只读，无法继续或验收这个写入或 SSH 任务。');
+    const ids = args.items ? args.items.map(item => item.id) : [args.id];
+    const tasks = await Promise.all(ids.map(id => runtime.client.request('inspect', { id, ...context, include:[] }, signal)));
+    if (tasks.some(task => task.mode !== 'read' || task.host))
+      throw Error('当前 DSH 会话为只读，无法继续或验收这个写入或 SSH 任务。');
   }
 }
 
