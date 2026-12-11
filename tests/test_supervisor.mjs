@@ -411,6 +411,20 @@ test('requestKey retries are idempotent and reject changed parameters', async t 
   assert.notEqual(foreign.id, first.id, 'request keys are scoped per conversation');
 });
 
+test('read-only dispatch fixes the selected input paths under its initial request key', async t => {
+  const f = fixture(t);
+  const args = { requestKey:'with-input', mode:'read', inputFiles:['docs/input.txt'] };
+  const first = await f.dispatch(args);
+  const retry = await f.dispatch({ ...args, inputFiles:['docs/input.txt', 'docs/input.txt'] });
+  assert.equal(retry.id, first.id);
+  assert.deepEqual(f.store.tasks.get(first.id).inputFiles, ['docs/input.txt']);
+  await assert.rejects(f.dispatch({ ...args, inputFiles:['sibling.txt'] }), /首次输入文件/);
+  await assert.rejects(f.dispatch({ ...args, inputFiles:undefined }), /首次输入文件/);
+  await assert.rejects(f.dispatch({ ...args, mode:'write' }), /普通只读/);
+  await assert.rejects(f.dispatch({ ...args, goalMode:true }), /普通只读/);
+  assert.equal(f.store.tasks.size, 1);
+});
+
 test('template dispatch persists the canonical ID and compares rendered retries', async t => {
   const previous = process.env.CODEX_RELAY_TEMPLATES;
   process.env.CODEX_RELAY_TEMPLATES = '{}';

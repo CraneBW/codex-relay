@@ -67,10 +67,15 @@ def measure_request(request, raw_bytes, encoding):
 
 
 def fixture_item(request, workspace):
+    final = {"type": "message", "role": "assistant", "id": "fixture-final",
+             "content": [{"type": "output_text", "text": compact(RESULT)}]}
+    snapshot = compact([{"path": "input.txt", "text": MARKER + "\n"}])
     for item in request.get("input", []):
         if item.get("type") in {"function_call_output", "custom_tool_call_output"} and MARKER in compact(item.get("output")):
-            return {"type": "message", "role": "assistant", "id": "fixture-final",
-                    "content": [{"type": "output_text", "text": compact(RESULT)}]}
+            return final, "tool-output"
+        if item.get("role") == "user" and any(part.get("type") == "input_text" and
+                part.get("text", "").rpartition("\n")[2] == snapshot for part in item.get("content", [])):
+            return final, "input-snapshot"
     args = compact({"cmd": "cat input.txt", "workdir": str(workspace)})
 
     for source in tool_sources(request):
@@ -85,7 +90,7 @@ def fixture_item(request, workspace):
                 continue
             if source.get("type") == "namespace":
                 item["namespace"] = source["name"]
-            return item
+            return item, "read-required"
     kinds = [(tool.get("type"), tool.get("name"), [item.get("name") for item in tool.get("tools") or []])
              for tool in tool_sources(request)]
     raise ValueError(f"Expected the native exec_command tool, got {kinds}")
@@ -118,8 +123,8 @@ def serve(workspace, encoding, requests, errors):
                 if self.path.split("?")[0] != "/v1/responses" or not 0 < length <= REQUEST_LIMIT:
                     raise ValueError("Unexpected fixture HTTP request")
                 request = json.loads(self.rfile.read(length))
-                requests.append(measure_request(request, length, encoding))
-                item = fixture_item(request, workspace)
+                item, evidence_source = fixture_item(request, workspace)
+                requests.append({**measure_request(request, length, encoding), "fixtureEvidenceSource": evidence_source})
                 response_id = "fixture-response-" + str(len(requests))
                 events = [
                     {"type": "response.created", "response": {"id": response_id}},
@@ -136,7 +141,7 @@ def serve(workspace, encoding, requests, errors):
     return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 
 
-def run(checkout, model, count, encoding, disable_cli_feature, builtin_provider):
+def run(checkout, model, count, encoding, disable_cli_feature, builtin_provider, input_snapshots):
     checkout = checkout.resolve()
     probe.ROOT = checkout
     cli = shutil.which("codex")
@@ -177,9 +182,10 @@ def run(checkout, model, count, encoding, disable_cli_feature, builtin_provider)
             worker = probe.start_worker(checkout)
             client = probe.MCP()
             for i in range(count):
+                inputs = {"inputFiles": ["input.txt"]} if input_snapshots else {}
                 task = client.scoped("relay_dispatch", {"requestKey": f"wire-{i}", "title": "检查基准标识",
                     "goal": "只读 input.txt，将原样标识放在 evidence。", "mode": "read", "model": model,
-                    "effort": "low"})
+                    "effort": "low", **inputs})
                 probe.notice(task["id"], timeout=25)
                 detail = client.inspect(task["id"])
                 if detail["status"] != "review" or detail["result"].get("evidence") != MARKER:
@@ -193,11 +199,14 @@ def run(checkout, model, count, encoding, disable_cli_feature, builtin_provider)
                 worker.wait(timeout=12)
             server.shutdown()
             listener.join(timeout=2)
-    assert not errors and len(requests) == 2 * count, errors
+    expected_sources = (["input-snapshot"] if input_snapshots else ["read-required", "tool-output"]) * count
+    sources = [request["fixtureEvidenceSource"] for request in requests]
+    assert not errors and sources == expected_sources, (sources, errors)
     return {"revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip(),
             "codexVersion": subprocess.check_output([cli, "--version"], text=True).strip(),
             "completedTasks": count, "disabledFeatures": disable_cli_feature, "builtinProvider": builtin_provider,
-            "estimateEncoding": encoding.name if encoding else None, "requests": requests}
+            "inputSnapshots": input_snapshots, "estimateEncoding": encoding.name if encoding else None,
+            "requests": requests}
 
 
 if __name__ == "__main__":
@@ -208,6 +217,7 @@ if __name__ == "__main__":
     parser.add_argument("--encoding", help="Optional tiktoken encoding for estimates")
     parser.add_argument("--disable-cli-feature", action="append", default=[])
     parser.add_argument("--builtin-provider", action="store_true", help="Use the OpenAI provider with a fixture endpoint")
+    parser.add_argument("--input-snapshots", action="store_true", help="Declare the same fixture input as a read-only snapshot")
     args = parser.parse_args()
     if args.count < 1:
         parser.error("count must be positive")
@@ -215,5 +225,6 @@ if __name__ == "__main__":
     if args.encoding:
         import tiktoken
         encoder = tiktoken.get_encoding(args.encoding)
-    print(json.dumps(run(args.checkout, args.model, args.count, encoder, args.disable_cli_feature, args.builtin_provider),
+    print(json.dumps(run(args.checkout, args.model, args.count, encoder, args.disable_cli_feature, args.builtin_provider,
+                         args.input_snapshots),
                      ensure_ascii=False, indent=2))

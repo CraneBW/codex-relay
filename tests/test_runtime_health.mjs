@@ -54,12 +54,12 @@ test('matching fingerprints surface protocol drift and missing capabilities inde
     capabilities: ['health', 'inspect.acknowledge', 'adopt.scope', 'dispatch.worktree'] };
   const wire = diagnoseRuntime('worker', installed, { runtime });
   assert.equal(wire.status, 'incompatible');
-  assert.match(wire.detail, /v1–v9/);
-  const host = { ...runtime, protocol: { ...runtime.protocol, max: 9 }, capabilities: ['relay_health'] };
+  assert.match(wire.detail, /v1–v10/);
+  const host = { ...runtime, protocol: { ...runtime.protocol, max: 10 }, capabilities: ['relay_health'] };
   const features = diagnoseRuntime('mcp', installed, hostObservation({ mcp: host }));
   assert.equal(features.status, 'incompatible');
   assert.match(features.detail, /缺少能力 .*inspect\.acknowledge/);
-  for (const capability of ['inspect.waitForUser', 'control.resumeIntent', 'control.waitForMerge', 'board.workspaceHost', 'notice.replyRoute'])
+  for (const capability of ['inspect.waitForUser', 'control.resumeIntent', 'control.waitForMerge', 'board.workspaceHost', 'notice.replyRoute', 'dispatch.inputFiles'])
     assert.ok(features.detail.includes(capability));
 });
 
@@ -89,8 +89,9 @@ test('versioned parameters never fall back to an older application call', async 
       ['board', { workspaceHost: 'local' }],
       ['inspect', { waitForUser: false }],
       ['dispatch', { replyRoute: 's-12345678' }],
+      ['dispatch', { inputFiles:['input.txt'] }],
     ]) await assert.rejects(client.request(method, args), /旧版/);
-    assert.deepEqual(requests, ['v6/control', 'v6/control', 'v6/board', 'v6/inspect', 'v7/dispatch']);
+    assert.deepEqual(requests, ['v6/control', 'v6/control', 'v6/board', 'v6/inspect', 'v7/dispatch', 'v10/dispatch']);
   } finally {
     client.close();
     await new Promise(resolve => server.close(resolve));
@@ -183,13 +184,14 @@ test('live bundled MCP, sidecar and doctor distinguish upgrades, legacy host, of
     assert.ok(first.worker.capabilities.includes('health'));
     assert.ok(first.mcp.mcpProtocolVersions.includes('2025-11-25'));
     assert.deepEqual(first.mcp.protocol, first.worker.protocol);
-    assert.equal(first.worker.protocol.max, 9);
+    assert.equal(first.worker.protocol.max, 10);
     for (const [name, field, capability] of [
       ['relay_inspect', 'waitForUser', 'inspect.waitForUser'],
       ['relay_control', 'resumeIntent', 'control.resumeIntent'],
       ['relay_control', 'waitForMerge', 'control.waitForMerge'],
       ['relay_board_changes', 'workspaceHost', 'board.workspaceHost'],
       ['relay_dispatch', 'replyRoute', 'notice.replyRoute'],
+      ['relay_dispatch', 'inputFiles', 'dispatch.inputFiles'],
     ]) {
       assert.ok(Object.hasOwn(tools.get(name).inputSchema.properties, field), field);
       assert.ok(first.mcp.capabilities.includes(capability));

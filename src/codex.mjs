@@ -91,14 +91,14 @@ export class Codex {
     if (!this.dead && this.child.stdin.writable) this.child.stdin.write(JSON.stringify(packet) + '\n');
   }
 
-  request(method, params) {
+  request(method, params, timeoutMs = this.host && method === 'initialize' ? 20000 : 90000) {
     if (this.dead) return Promise.reject(this.error(method, this.exitReason || 'Codex 进程已退出。'));
     const id = ++this.id;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(this.error(method, 'Codex 接口超时 ' + method));
-      }, this.host && method === 'initialize' ? 20000 : 90000);
+      }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer, method });
       this.send({ id, method, params });
     });

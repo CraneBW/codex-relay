@@ -22,7 +22,7 @@
 4. 完成与阻塞先提交状态和 outbox，再按投递路由发送给原对话或显式接管后的对话。通知包含任务 ID 和事件 ID。当前纳入验收的事件与实际核对依据共同决定能否通过验收。
 5. 任务详情默认返回结论、证据、变更文件和末条命令状态。审核需要的补丁、日志、原文和讨论记录可在同一次读取时指定。成组回传用一次 relay_inspect(items) 打开多个任务的结果，每张单各自核对和验收。Astra 的专用审核提示词在负责的主对话开始审核时读取，同批共享一份。
 
-已经接入回传的宿主在收到交付或阻塞时唤醒负责的对话。普通 MCP 调用可用 relay_wait 等指定任务的状态变化，单次上限 18 秒。超时后执行端继续运行。要由通知发起下一轮，客户端需要接入宿主回传。Community 和 DSH 的真实空闲验收记录见 [Relay 故障回归](relay-incidents.md#chatgpt-community-与-dsh-空闲自动验收实测)。
+已经接入回传的宿主在收到交付或阻塞时唤醒负责的对话。依赖结果时，提供 `relay_wait` 的桌面接入和私有网关可以在当前轮等待指定任务，单次上限 18 秒。超时后执行端继续运行。需要在对话空闲时自动开新一轮的客户端应接入宿主回传。Community 和 DSH 的真实空闲验收记录见 [Relay 故障回归](relay-incidents.md#chatgpt-community-与-dsh-空闲自动验收实测)。
 
 ## 如何复现
 
@@ -34,6 +34,9 @@ python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case parallel --group-review --rounds 3
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --native --case simple --case complex
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --native --host arch --case simple
+python3 -B tests/benchmark_prompt_wire.py --checkout /path/to/checkout --builtin-provider
+python3 -B tests/benchmark_prompt_wire.py --checkout /path/to/checkout --builtin-provider --input-snapshots
+python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --native --case simple --rounds 3 --compare-input-snapshots
 python3 -B tests/benchmark_native_start.py --threads 8 --rounds 5
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case parallel --rounds 60
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case parallel --rounds 12 --parallel-activity

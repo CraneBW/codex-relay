@@ -104,6 +104,9 @@ def main():
     parser.add_argument("--group-review", action="store_true",
                         help="Compare grouped review against individual calls on older workers.")
     parser.add_argument("--disable-cli-feature", action="append", default=[], help="Local native ablation only.")
+    parser.add_argument("--compare-input-snapshots", action="store_true",
+                        help="Run paired native read workloads with and without declared input snapshots.")
+    parser.add_argument("--model", help="Override the execution model for native input-snapshot comparisons.")
     opts = parser.parse_args()
     if opts.count < 1 or opts.rounds < 1:
         parser.error("count and rounds must be positive")
@@ -114,6 +117,10 @@ def main():
     if opts.native and set(opts.cases or ["simple"]) & {"parallel", "recovery"}:
         parser.error("parallel and recovery use the deterministic CLI fixture")
     cases = opts.cases or (["simple"] if opts.native else CASES)
+    if opts.compare_input_snapshots and (not opts.native or set(cases) - {"simple", "long"}):
+        parser.error("compare-input-snapshots requires native simple or long workloads")
+    if opts.model and not opts.compare_input_snapshots:
+        parser.error("model override requires compare-input-snapshots")
 
     probe.ROOT = opts.checkout.resolve()
     fixture = Path(__file__).resolve().with_name("fake_codex.py")
@@ -194,8 +201,11 @@ def main():
         tools = client.req("tools/list", {})["tools"]
         inspect_schema = next(tool["inputSchema"] for tool in tools if tool["name"] == "relay_inspect")
         batch_supported = "items" in inspect_schema.get("properties", {})
+        if opts.compare_input_snapshots:
+            dispatch_schema = next(tool["inputSchema"] for tool in tools if tool["name"] == "relay_dispatch")
+            assert "inputFiles" in dispatch_schema.get("properties", {})
 
-        def one(case, key, recipient):
+        def one(case, key, recipient, *, input_snapshot=False):
             mode = "write" if case == "complex" and opts.native else "read"
             expected = "RELAY_FIXTURE_17"
             raw = "beta,4\nalpha,7\nbeta,6\n"
@@ -235,13 +245,17 @@ def main():
                 name = "relay_discuss"
             else:
                 args.update(goal=goal, mode=mode, difficulty="simple")
+                if opts.model:
+                    args["model"] = opts.model
+                if input_snapshot:
+                    args["inputFiles"] = ["input.txt"]
                 name = "relay_dispatch"
             at = time.monotonic()
             at_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
             signed = client.scoped_args(name, args, recipient)
             signed_at = time.monotonic()
             sent = client.call(name, signed)
-            return {"case":case, "id":sent["id"], "owner":recipient, "target":target,
+            return {"case":case, "id":sent["id"], "owner":recipient, "target":target, "inputSnapshot":input_snapshot,
                     "at":at, "atNs":at_ns, "receiptMs":elapsed(at), "hookMs":(signed_at - at) * 1000,
                     "relayReceiptMs":elapsed(signed_at)}
 
@@ -271,14 +285,20 @@ def main():
                 assert recovered["id"] == identifier and recovered["threadId"] == view["threadId"]
                 assert recovered["turns"] == 1
                 view = recovered
-            assert view["status"] == "review" and view["result"]["outcome"] == "done", view["result"]
+            result = view.get("result") or {}
+            correct = view["status"] == "review" and result.get("outcome") == "done"
+            if not opts.compare_input_snapshots:
+                assert correct, result
             assert view["sessionName"].startswith("反重力派出_")
             if opts.native and case == "complex":
                 report = (run_remote("cat " + shlex.quote(row["target"] + "/result.txt")) if ssh
                           else (probe.PROJECT / "result.txt").read_text())
                 assert report == "alpha,7\nbeta,10\n"
             elif opts.native and case in {"simple", "long"}:
-                assert "RELAY_FIXTURE_17" in view["result"]["evidence"]
+                exact_marker = bool(re.search(r'(?<!\w)RELAY_FIXTURE_17(?!\w)', result.get("evidence") or ""))
+                correct = correct and exact_marker
+                if not opts.compare_input_snapshots:
+                    assert exact_marker
             elif opts.native and case == "discussion":
                 assert view["result"]["disagreement"]
             elif not opts.native:
@@ -290,21 +310,32 @@ def main():
             assert len(arrivals) == 1, "Expected one first delivery of the current notice"
             notice_ms = (arrivals[0] - row["atNs"]) / 1e6
             assert notice_ms >= 0, "Expected the delivery clock to follow dispatch"
-            if reviewed is None:
+            if reviewed is None and view["status"] == "review":
                 checked = client.scoped("relay_inspect", dict(id=identifier, review=True, expectedNotice=event), owner)
                 assert checked["result"] == view["result"]
-            accepted = client.scoped("relay_control", dict(id=identifier, action="accept", expectedNotice=event,
-                note="基准核对通过，结果与固定夹具一致。"), owner)
-            assert accepted["status"] == "done"
+            if correct:
+                accepted = client.scoped("relay_control", dict(id=identifier, action="accept", expectedNotice=event,
+                    note="基准核对通过，结果与固定夹具一致。"), owner)
+                assert accepted["status"] == "done"
+                acceptance = {"acceptedMs":elapsed(row["at"])}
+            else:
+                acceptance = {}
+                if view["status"] == "blocked":
+                    client.scoped("relay_inspect", dict(id=identifier, acknowledge=True, expectedNotice=event), owner)
             data = {"case":case, "id":identifier, "session":view["threadId"], "host":view["host"],
                 "sessionName":view["sessionName"], "executionCwd":view["executionCwd"],
                 **{field:row[field] for field in ("receiptMs", "hookMs", "relayReceiptMs")},
-                "noticeMs":notice_ms, "acceptedMs":elapsed(row["at"]),
+                "noticeMs":notice_ms, **acceptance,
                 "queueMs":(datetime.fromisoformat(view["startedAt"].replace('Z','+00:00')) -
                            datetime.fromisoformat(view["created"].replace('Z','+00:00'))).total_seconds() * 1000,
                 "runMs":view["durationMs"], "turns":view["turns"], "usage":view["usage"]}
             if opts.native:
                 data.update(collect_native(view["threadId"]))
+                if opts.compare_input_snapshots:
+                    data.update(inputSnapshot=row["inputSnapshot"], model=view.get("model"),
+                                outcome=result.get("outcome"), status="done" if correct else view["status"])
+                    if not correct:
+                        data["failure"] = result.get("summary")
                 if not ssh and data["nativeStartedAt"]:
                     data["startupMs"] = (datetime.fromisoformat(data["nativeStartedAt"].replace('Z','+00:00')) -
                                          datetime.fromisoformat(view["startedAt"].replace('Z','+00:00'))).total_seconds() * 1000
@@ -338,6 +369,9 @@ def main():
                         for job in jobs:
                             finish(job)
                     assert len({row["session"] for row in cases_rows[-len(jobs):]}) == len(jobs)
+                elif opts.compare_input_snapshots:
+                    for snapshot in (False, True) if iteration % 2 == 0 else (True, False):
+                        finish(one(case, f"{case}-{iteration}-{int(snapshot)}", probe.ORIGIN, input_snapshot=snapshot))
                 else:
                     finish(one(case, f"{case}-{iteration}", probe.ORIGIN))
         wall = elapsed(start)
@@ -357,8 +391,10 @@ def main():
         "revision":subprocess.check_output(["git","rev-parse","HEAD"], cwd=probe.ROOT, text=True).strip(),
         "engine":"native" if opts.native else "fixture", "host":opts.host or "local",
         "groupReview":opts.group_review, "batchSupported":batch_supported,
+        "compareInputSnapshots":opts.compare_input_snapshots,
         "parallelActivity":opts.parallel_activity,
-        "disabledCliFeatures":opts.disable_cli_feature, "platform":sys.platform, "successes":len(cases_rows),
+        "disabledCliFeatures":opts.disable_cli_feature, "platform":sys.platform, "attempts":len(cases_rows),
+        "successes":sum("acceptedMs" in row for row in cases_rows),
         "wallMs":wall, "tasksPerSecond":len(cases_rows) * 1000 / wall,
         "latency":{name:percentiles([row[name] for row in cases_rows if name in row]) for name in (
             "receiptMs", "hookMs", "relayReceiptMs", "noticeMs", "acceptedMs", "queueMs", "startupMs", "runMs")},

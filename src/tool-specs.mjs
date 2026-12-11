@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { approvalPolicies, codingModels, difficulties, efforts, permissions, sandboxModes } from './models.mjs';
 import { builtinTemplateIds } from './templates.mjs';
+import { maxInputFiles, maxInputPath } from './task-inputs.mjs';
 
 export const graph = {
   graphId: z.string().trim().min(1).max(140).optional().describe('同一反重力对话内的任务群标识。'),
@@ -47,6 +48,8 @@ export const relayTools = {
       title: z.string().trim().min(1).max(160).optional().describe('普通派单必填。模板派单可覆盖默认标题。'),
       goal: z.string().trim().min(1).max(24000).optional().describe('普通派单必填。模板派单中作为追加说明。'),
       goalMode: z.boolean().optional().describe('仅在用户要求使用 /goal 时传 true，让执行端 Codex 使用原生目标模式。'),
+      inputFiles: z.array(z.string().min(1).max(maxInputPath)).max(maxInputFiles).optional()
+        .describe('只读任务已指定的小型文本输入，填写相对执行目录的路径。执行端在首轮预读，每个文件最多 4 KiB。'),
       target: z.string().trim().min(1).max(4096).optional().describe('模板任务范围，例如文件、模块、测试或待审查的变更。'),
       ...execution, mode: z.enum(['read','write']).optional().describe('read 默认只读沙盒，write 默认工作区写入沙盒并参与写锁。普通派单默认 write。'),
       worktree: z.boolean().optional().describe('用于本机 write 任务。以 Git 当前 HEAD 建立独立副本，验收时合入原仓库。'),

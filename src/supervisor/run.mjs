@@ -6,6 +6,7 @@ import { recordDiff, recordFileChanges } from '../diffs.mjs';
 import { runWorktreeJob } from '../worktree-job.mjs';
 import { legacyWorktreePlan, planWorktree, worktreeCwd } from '../worktrees.mjs';
 import { executionText } from '../prompt-scope.mjs';
+import { inputSnapshots } from '../task-inputs.mjs';
 import { canonicalPath, stoppedResult, taskPermission } from './task.mjs';
 import { birth, findOriginalTurn, hasRunMarker } from './recovery.mjs';
 import { clearWatchdogs, delay, watchdog } from './timeouts.mjs';
@@ -146,6 +147,9 @@ export const execution = {
       if (!live) {
         const recovery = t.recovering ? '\n上轮中断。请先核对现场再继续。' : '';
         const context = initialPrompt ? this.dependencyContext(t) : '';
+        const snapshot = initialPrompt && t.turnIntent === 'original' && t.inputFiles?.length
+          ? await inputSnapshots(rpc, cwd, t.inputFiles) : '';
+        if (t.intent || run.fallbackStop) return;
         this.store.log(t, 'model', model + ' · ' + t.effort);
         // Workspace-write uses the thread configuration. Read-only enables networking on the turn.
         const sandboxOverride = sandbox === 'read-only' ? { sandboxPolicy:{ type:'readOnly', networkAccess:true } }
@@ -156,7 +160,8 @@ export const execution = {
         run.completions = new Map();
         const start = await rpc.request('turn/start', { threadId: t.threadId, model, effort: t.effort,
           approvalPolicy, ...sandboxOverride,
-          input: [{ type: 'text', text: marker + '\n' + executionText(t.prompt) + context + recovery }], outputSchema: discussion ? discussionSchema : resultSchema });
+          input: [{ type: 'text', text: marker + '\n' + executionText(t.prompt) + context + recovery + snapshot }],
+          outputSchema: discussion ? discussionSchema : resultSchema });
         this.recordTurn(t, run, start.turn.id);
         const completed = run.completions.get(start.turn.id);
         delete run.completions;

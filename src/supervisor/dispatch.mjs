@@ -11,6 +11,7 @@ import { executionHost, remoteCwd, sessionTitle } from '../execution.mjs';
 import { executionText } from '../prompt-scope.mjs';
 import { isDesktopReplyRoute, isDshReplyRoute } from '../reply-route.mjs';
 import { maxGoalText } from './goal.mjs';
+import { checkedInputFiles } from '../task-inputs.mjs';
 import { checkedNotifyGroup, owner, taskPermission } from './task.mjs';
 import { timeoutKeys, timeoutOptions } from './timeouts.mjs';
 
@@ -58,6 +59,9 @@ export const dispatch = {
     const { model, effort, difficulty } = discussion ? { model:astra, effort:'max', difficulty:null }
       : codingProfile(a.difficulty, a.effort, undefined, a.model);
     const mode = discussion ? 'read' : a.mode || 'write';
+    const inputFiles = checkedInputFiles(a.inputFiles);
+    if (inputFiles.length && (mode !== 'read' || discussion || a.goalMode))
+      throw Error('inputFiles 仅用于普通只读 Codex 派单。');
     const kind = discussion ? 'discussion' : 'execution';
     const question = executionText(a.question), position = executionText(a.position), materials = executionText(a.materials);
     const goal = discussion ? [question, '反重力的初步判断或疑点', position,
@@ -111,6 +115,9 @@ export const dispatch = {
         throw Error('这个 requestKey 的首次超时配置不同。变更派单超时需要新的 requestKey。');
       if ((known.initialNotifyGroup ?? null) !== notifyGroup)
         throw Error('这个 requestKey 的首次回传组不同。变更派单需要新的 requestKey。');
+      const originalInputs = known.inputFiles ?? [];
+      if (originalInputs.length !== inputFiles.length || inputFiles.some((file, i) => originalInputs[i] !== file))
+        throw Error('这个 requestKey 的首次输入文件不同。变更派单需要新的 requestKey。');
       const dispatchCwd = known.recoveryWorktree?.originalCwd ?? known.cwd;
       if ((known.kind ?? 'execution') !== kind || (known.template ?? null) !== template ||
           !!known.goalMode !== (a.goalMode === true) ||
@@ -125,6 +132,7 @@ export const dispatch = {
     }
     const dependencyAliases = dependencyKeys.filter(key => !this.store.tasks.has(key));
     const t = { id, origin, host, cwd, title, goal, requestKey: a.requestKey, graphId, graphTitle, nodeLabel, dependsOn,
+      ...(inputFiles.length ? { inputFiles } : {}),
       ...(a.goalMode === true ? { goalMode:true } : {}),
       ...(a.replyRoute ? { replyRoute:a.replyRoute } : {}),
       ...(dependencyAliases.length ?
