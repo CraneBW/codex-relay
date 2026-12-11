@@ -1,3 +1,5 @@
+import { iterateRows } from './store-schema.mjs';
+
 // All released stores use SQLite user_version 0. These features distinguish their on-disk layouts.
 const tableColumns = {
   tasks: ['id', 'origin', 'request_key', 'body'],
@@ -63,7 +65,7 @@ function checkIndexes(db, requiredNoticeCount) {
 
 function checkRecords(db, tables) {
   const findNotice = db.prepare('SELECT task_id, status FROM notices WHERE id=?');
-  for (const { id, origin, request_key, body } of db.prepare('SELECT id, origin, request_key, body FROM tasks').iterate()) {
+  for (const { id, origin, request_key, body } of iterateRows(db, 'SELECT id, origin, request_key, body FROM tasks')) {
     let task;
     try { task = JSON.parse(body); } catch { throw Error(`tasks.body JSON 损坏 · id=${id}`); }
     if (typeof id !== 'string' || task?.id !== id || task.origin !== origin || task.requestKey !== request_key)
@@ -100,7 +102,7 @@ function checkRecords(db, tables) {
   }
   // An adoption records historical IDs, which retention may legitimately have pruned.
   if (tables.includes('conversation_adoptions')) {
-    for (const row of db.prepare('SELECT * FROM conversation_adoptions').iterate()) {
+    for (const row of iterateRows(db, 'SELECT * FROM conversation_adoptions')) {
       for (const key of ['task_ids', 'history_ids']) checkJson('conversation_adoptions', row, key, list);
       if (tables.includes('adoption_choices')) {
         checkJson('conversation_adoptions', row, 'history_owners', owners);
@@ -110,7 +112,7 @@ function checkRecords(db, tables) {
     }
   }
   if (tables.includes('adoption_choices')) {
-    for (const row of db.prepare('SELECT target,workspace,title_hash,source FROM adoption_choices').iterate()) {
+    for (const row of iterateRows(db, 'SELECT target,workspace,title_hash,source FROM adoption_choices')) {
       checkJson('adoption_choices', row, 'workspace', list);
       // Empty source is the retained tombstone protecting a previously shown title from reuse.
       if (!text(row.target) || typeof row.source !== 'string' || typeof row.title_hash !== 'string' ||

@@ -1,5 +1,14 @@
 export const criticalBusyTimeout = 5000;
 export const scheduledNotice = '(delivered=0 OR (delivered IN (1,2) AND retry_at>0))';
+const retainedStatement = Symbol('retained SQLite statement');
+
+export function iterateRows(db, sql) {
+  const statement = db.prepare(sql);
+  const iterator = statement.iterate();
+  // Node 22.13 can collect the statement while the native iterator is still active.
+  Object.defineProperty(iterator, retainedStatement, { value:statement });
+  return iterator;
+}
 
 export function initializeSchema(db) {
   db.exec(`

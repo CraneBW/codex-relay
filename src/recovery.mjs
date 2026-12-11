@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { inspectDatabase } from './database-diagnostics.mjs';
 import { dataLockName, inside, socketDir as defaultSocketDir } from './paths.mjs';
 import { active } from './store.mjs';
+import { iterateRows } from './store-schema.mjs';
 import { version } from './version.mjs';
 import { captureWorktrees, restoreWorktrees } from './worktree-recovery.mjs';
 import { checkTargetHistory } from './recovery-history.mjs';
@@ -101,7 +102,7 @@ function inspectSnapshot(db) {
   db.exec('PRAGMA trusted_schema=OFF; BEGIN');
   try {
     const schema = inspectDatabase(db);
-    const tasks = Array.from(db.prepare('SELECT body FROM tasks ORDER BY id').iterate(), row => JSON.parse(row.body));
+    const tasks = Array.from(iterateRows(db, 'SELECT body FROM tasks ORDER BY id'), row => JSON.parse(row.body));
     return { schema, tasks };
   } finally { db.exec('ROLLBACK'); }
 }

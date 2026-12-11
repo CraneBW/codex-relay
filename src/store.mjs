@@ -8,7 +8,7 @@ import { removeWorktree } from './worktrees.mjs';
 import { templateSnapshot } from './templates.mjs';
 import { orderTasks } from './board-order.mjs';
 import { acceptedDiscussionConclusion } from './discussion.mjs';
-import { criticalBusyTimeout, initializeSchema } from './store-schema.mjs';
+import { criticalBusyTimeout, initializeSchema, iterateRows } from './store-schema.mjs';
 
 export const terminal = new Set(['done', 'cancelled']);
 export const active = new Set(['starting', 'running', 'stopping']);
@@ -167,12 +167,12 @@ export class Store {
     this.pruneAdoptionBindings();
     this.tasks = new Map();
     const localPaths = new Map();
-    const rows = this.db.prepare(`
+    const rows = iterateRows(this.db, `
       SELECT CASE WHEN json_type(tasks.body,'$.diff') IS NULL THEN tasks.body
                   ELSE json_remove(tasks.body,'$.diff') END AS body,
         CASE WHEN json_type(tasks.body,'$.diff') = 'text' AND json_extract(tasks.body,'$.diff') <> '' THEN 'legacy'
              WHEN json_type(tasks.body,'$.diff') IS NULL AND task_diffs.id IS NOT NULL THEN 'archive' END AS patch
-      FROM tasks LEFT JOIN task_diffs USING(id) ORDER BY tasks.rowid`).iterate();
+      FROM tasks LEFT JOIN task_diffs USING(id) ORDER BY tasks.rowid`);
     for (const row of rows) {
       const task = JSON.parse(row.body);
       if (row.patch) this.#patchSources.set(task.id, row.patch);
