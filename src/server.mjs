@@ -8,6 +8,7 @@ import { resolveSocketPath } from './paths.mjs';
 import { graph, execution, taskId, notification, boardFields, relayTools } from './tool-specs.mjs';
 import { version } from './version.mjs';
 import { WorkerClient } from './worker-client.mjs';
+import { conversationReceipt } from './receipts.mjs';
 import { diagnoseRuntime, installedBuild, probeWorker, runningRuntime } from './runtime-health.mjs';
 import { checkContext, sign } from './context.mjs';
 import { currentReplyRoute, isDesktopReplyRoute, replyRoutePattern } from './reply-route.mjs';
@@ -33,6 +34,7 @@ const modelOnly = { ui: { visibility: ['model'] } };
 const worker = new WorkerClient(resolveSocketPath, dirname(serverDir));
 const serverReplyRoute = currentReplyRoute();
 const desktop = isDesktopReplyRoute(serverReplyRoute);
+const conversation = desktop || process.env.CODEX_RELAY_CONVERSATION_RECEIPTS === '1';
 function addReplyRoute(args) {
   // Some host sandbox versions hide process ancestry from hooks. The MCP server is started by the language server.
   if (!serverReplyRoute || args.replyRoute || !checkContext(args)) return args;
@@ -55,7 +57,10 @@ async function callWorker(method, args, signal) {
 }
 function register(name, description, shape, method) {
   server.registerTool(name, { description, inputSchema: shape, _meta: modelOnly }, async (a, extra) => {
-    try { return result(await callWorker(method, a, extra.signal)); } catch (e) { return failure(e); }
+    try {
+      const value = await callWorker(method, a, extra.signal);
+      return result(conversation ? conversationReceipt(method, a, value) : value);
+    } catch (e) { return failure(e); }
   });
 }
 function registerShared(method) {

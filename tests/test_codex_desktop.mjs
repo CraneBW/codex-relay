@@ -74,6 +74,9 @@ test('Codex desktop wakes the signed original conversation with review and block
   assert.equal((await call('dispatch',{ ...args({ ...spec, mode:'write' },owner,'plan'), desktopReadOnly:false })).isError,true);
   const dispatched = await call('dispatch',args(spec));
   assert.equal(dispatched.isError,undefined);
+  assert.equal(dispatched.structuredContent.executionCwd, project);
+  assert.equal(dispatched.structuredContent.usage, undefined);
+  assert.deepEqual(JSON.parse(dispatched.content[0].text), dispatched.structuredContent);
   const id = dispatched.structuredContent.id;
   assert.equal((await call('inspect',args({ id },other))).isError,true);
   let finished = false;

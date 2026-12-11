@@ -80,6 +80,8 @@ test('DSH dispatches in its session workspace and returns delivery and blockers 
   const call = (method, args, agent = first) => tools.get('relay_' + method).execute(args, { agent, signal:scope });
   const spec = { requestKey:'initial', title:'Workspace check', goal:'QUICK', mode:'read' };
   const task = await call('dispatch', spec);
+  assert.equal(task.executionCwd, project);
+  assert.equal(task.usage, undefined);
   assert.equal((await call('dispatch', spec)).id, task.id);
   const received = await until(() => first.messages[0]);
   assert.deepEqual(received.source, { kind:'codex-relay', form:'notice', summary:'Codex Relay 通知' });
@@ -103,7 +105,10 @@ test('DSH dispatches in its session workspace and returns delivery and blockers 
   const accept = { id:task.id, action:'accept', expectedNotice:review.noticeId, note:'Checked hostname and workspace' };
   await assert.rejects(call('control', accept), /核对这笔任务/);
   await call('inspect', { id:task.id, review:true, expectedNotice:review.noticeId });
-  assert.equal((await call('control', accept)).status, 'done');
+  const accepted = await call('control', accept);
+  assert.equal(accepted.status, 'done');
+  assert.equal(accepted.id, task.id);
+  assert.equal(accepted.result, undefined);
   await call('control', { id:task.id, action:'resume', note:'QUICK check again' });
   await until(() => first.messages.length === 2);
   const resumed = await call('inspect', { id:task.id });

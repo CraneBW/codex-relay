@@ -14,6 +14,7 @@ import { routeUnavailable, startNoticeSender } from './notice-transport.mjs';
 import { installedBuild, probeWorker } from './runtime-health.mjs';
 import { relayTools, taskId } from './tool-specs.mjs';
 import { WorkerClient } from './worker-client.mjs';
+import { conversationReceipt } from './receipts.mjs';
 
 export const name = 'codex-relay';
 export const inject = ['agents', 'tools', 'subprocess', 'sessionPersistence', 'systemPrompt', 'connection'];
@@ -194,7 +195,8 @@ export function apply(ctx, config = {}) {
         }
         if (ctx.get('sandboxPolicy')?.resolve({ session:agent.session }).mode === 'read-only')
           await requireReadOnly(runtime, method, args, context, signal);
-        return runtime.client.request(method, { ...args, ...context }, signal);
+        const reply = await runtime.client.request(method, { ...args, ...context }, signal);
+        return conversationReceipt(method, args, reply);
       },
     });
   }

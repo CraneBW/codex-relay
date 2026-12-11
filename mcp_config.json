@@ -3,6 +3,7 @@
     "relay": {
       "command": "/bin/sh",
       "args": ["${PLUGIN_ROOT}/scripts/run-node.sh", "${PLUGIN_ROOT}/dist/server.cjs"],
+      "env": {"CODEX_RELAY_CONVERSATION_RECEIPTS": "1"},
       "tools": {
         "relay_dispatch": {"eager": true},
         "relay_templates": {"eager": true},

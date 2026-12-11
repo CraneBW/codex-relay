@@ -109,7 +109,7 @@ function checkHooks(root, env) {
 async function withMcp(root, env, exercise) {
   const entry = json(join(root, 'mcp_config.json')).mcpServers.relay;
   const child = spawn(entry.command, entry.args.map(arg => arg.replaceAll('${PLUGIN_ROOT}', root)), {
-    cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'],
+    cwd: root, env: { ...env, ...entry.env }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const exited = once(child, 'exit');
   const replies = createInterface({ input: child.stdout });
@@ -222,6 +222,9 @@ test('extracted release starts its installed MCP server, sidecar, direct, lazy a
     await withMcp(f.installed, f.env, async call => {
       const result = await toolCall(call, 'relay_dispatch', signed.dispatch);
       assert.ok(!result.isError, result.content[0].text);
+      assert.ok(result.structuredContent.sessionName);
+      assert.equal(result.structuredContent.usage, undefined);
+      assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
       const historyFile = () => readdirSync(f.dir).find(name => name.endsWith('.history'));
       for (let i = 0; i < 250 && !historyFile(); i++) await delay(20);
       assert.ok(historyFile(), 'dispatched task did not reach the fake Codex turn');

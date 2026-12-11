@@ -30,16 +30,19 @@ def measure(client, tool, args, encoder, receipt_fields=()):
     return body, result
 
 
-def run(checkout, encoder):
+def run(checkout, encoder, plugin_entry):
     probe.ROOT = checkout
     probe.ENV["CODEX_RELAY_CODEX"] = str(Path(__file__).resolve().with_name("fake_codex.py"))
     rows = {}
     worker, client = probe.start_worker(checkout), None
     try:
-        client = probe.MCP()
+        launcher, extra_env = probe.plugin_entry(checkout) if plugin_entry else (None, None)
+        client = probe.MCP(launcher=launcher, extra_env=extra_env)
         dispatch, rows["dispatch"] = measure(client, "relay_dispatch", {
             "title": "核对测试标识", "goal": "只读核查测试标识。", "requestKey": "fixture-receipt-1", "mode": "read",
         }, encoder, ("id", "status", "host", "executionCwd", "sessionName", "current"))
+        assert dispatch["executionCwd"] == str(probe.PROJECT)
+        assert dispatch["sessionName"].startswith("反重力派出_")
         task = dispatch["id"]
         probe.notice(task, timeout=12)
         inspected, rows["inspection"] = measure(client, "relay_inspect", {"id": task}, encoder)
@@ -58,16 +61,17 @@ def run(checkout, encoder):
         worker.terminate()
         worker.wait(timeout=12)
     return {"revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip(),
-            "estimateEncoding": encoder.name if encoder else None, "phases": rows}
+            "pluginEntry": plugin_entry, "estimateEncoding": encoder.name if encoder else None, "phases": rows}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkout", type=Path, required=True)
     parser.add_argument("--encoding", help="Optional tiktoken encoding for estimates")
+    parser.add_argument("--plugin-entry", action="store_true", help="Use the command declared by the Antigravity plugin")
     args = parser.parse_args()
     encoder = None
     if args.encoding:
         import tiktoken
         encoder = tiktoken.get_encoding(args.encoding)
-    print(json.dumps(run(args.checkout.resolve(), encoder), ensure_ascii=False, indent=2))
+    print(json.dumps(run(args.checkout.resolve(), encoder, args.plugin_entry), ensure_ascii=False, indent=2))

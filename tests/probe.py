@@ -38,10 +38,19 @@ def start_worker(root=ROOT):
     raise TimeoutError("sidecar startup")
 
 
+def plugin_entry(checkout):
+    config = json.loads((checkout / "mcp_config.json").read_text())["mcpServers"]["relay"]
+    def expand(value):
+        return value.replace("${PLUGIN_ROOT}", str(checkout))
+    return [config["command"], *(expand(arg) for arg in config["args"])], {
+        key: expand(value) for key, value in config.get("env", {}).items()
+    }
+
+
 class MCP:
-    def __init__(self, entrypoint="dist/server.cjs", on_frame=None):
+    def __init__(self, entrypoint="dist/server.cjs", on_frame=None, *, launcher=None, extra_env=None):
         self.on_frame = on_frame
-        self.p = subprocess.Popen(["node", entrypoint], cwd=ROOT, env=ENV, text=True,
+        self.p = subprocess.Popen(launcher or ["node", entrypoint], cwd=ROOT, env=dict(ENV, **(extra_env or {})), text=True,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=(TEMP / "mcp.err").open("a"), bufsize=1)
         self.index = 0
         self.req("initialize", {"clientInfo": {"name": "relay-check", "version": "1"}, "protocolVersion":"2025-11-25", "capabilities":{}})
