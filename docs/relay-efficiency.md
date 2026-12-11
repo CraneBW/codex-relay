@@ -36,6 +36,7 @@ python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case para
 python3 -B tests/benchmark_hooks.py --checkout /path/to/checkout --samples 41
 python3 -B tests/benchmark_host_context.py --checkout /path/to/checkout --encoding o200k_base
 python3 -B tests/evaluate_host_context.py --checkout /path/to/checkout --model gpt-6.2-sol --effort low
+python3 -B tests/benchmark_mcp_receipts.py --checkout /path/to/checkout --encoding o200k_base
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --native --case simple --case complex
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --native --host arch --case simple
 python3 -B tests/benchmark_prompt_wire.py --checkout /path/to/checkout --builtin-provider
@@ -205,6 +206,7 @@ Mac Node 26.12.1，两个版本交替运行五次，每次每个场景取 41 个
 
 - 私有网关工作树以 Arch 当前桥接脚本的 SHA-256 对照源码。36 张夹具任务从派单到网关收件的 P50 / P95 / P99 为 1001 / 1004 / 1004 ms → 29.0 / 30.6 / 188.3 ms。锁住 outbox 后成功补发，重启后仍只有一条同事件回执。网关以 SQLite 事务完成去重和批量发布。
 - 共享 App Server 在真实 Mac CLI 上创建 8 条临时线程。5 轮启动中位数 301.7 → 143.6 ms，App Server 合计 RSS 约 1,016 MiB → 170 MiB。MCP 路径的真实 4 张只读单两组均通过，App Server 进程 4 → 1，启动 P50 236 → 21 ms。带目标线程 ID 的正常中断保持另一任务运行，强制杀整个进程仍会使共享的任务断开。原型保留在独立分支，便于继续验证故障隔离。
+- `perf/exclusive-warm-codex-20261211` 的 `0234407` 保留每张运行任务独占进程的设计。在 Mac 的 16 张和 48 张连续只读对照中，两种方案各完成 64 张，原生 Codex 进程启动总数为 64 → 8。48 张组的首个模型请求与验收 P50 分别为 133.58 → 109.89 ms、460.12 → 338.36 ms。验收时抽样的闲置进程多占约 108 MiB，P99 有所增加。候选分支记录了原生会话验收、强制停止隔离和复现命令。
 - 私有网关 18ff537 与 Server Control MCP 7dbe1ad 增加写入后的本地唤醒，MCP 回调仍走既有订阅。接收端恢复时会先清空已提交记录，旧组件混用或信号丢失时仍由原有定时检查补发。Mac 20 个等价事件从写入到回调替身的 P50 / P95 / P99 为 28,337 / 29,845 / 30,012 ms → 1.84 / 3.42 / 3.54 ms。两版整条链路各派一张测试单，派单到回调由 30.01 s 降至 32.6 ms。两种新旧组合均在约 30 s 后送达。归属核对、写入锁重试和重启去重通过测试。当前统计覆盖本地回调与队列，客户端开轮耗时另行测量。
 
 Webhook 的复现脚本使用 Python 3.11 以上版本。从两个隔离检出分别运行基线和候选的同一负载。
@@ -250,6 +252,8 @@ Antigravity 在插件启用时加载 `rules/AGENTS.md`，示例技能正文按�
 固定上下文的估算用量下降 36.2%。包含 Codex 自带上下文和评估场景的原生输入实测下降约 8.8%。实测用量来自 Codex 的轮次报告。Antigravity 宿主模型的 Token 和账户实际计费仍需各自的用量记录。
 
 Mac 上的 Node 26.12.1 和 22.13.0 分别通过 236 项单测和 50 组使用测试替身的端到端回归，各有 3 项单测按条件跳过。默认单测并发下有临时进程启动用例超时。单独重跑超时用例后通过，两套完整单测将并发设为 2 后通过。
+
+一张只读夹具任务通过实际 MCP 派单和验收。`relay_dispatch` 的结构化回执为 1,184 B，常规 `relay_control(accept)` 为 1,524 B，对应约 362 和 490 个估算 Token。两者的旧客户端文本副本与结构化正文相同。仅保留状态、标识和结果位置的离线字段投影分别为 220 和 163 B，对应约 80 和 75 个估算 Token。该基准保留原工具行为，用于后续回执设计及真实模型验证。 [MCP 工具返回格式](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#structured-content)
 
 ### 明确指定的只读输入
 
