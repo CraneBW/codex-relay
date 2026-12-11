@@ -20,7 +20,7 @@ export const scheduler = {
     if (this.closing || this.targetWake) return;
     this.targetWake = setTimeout(() => {
       this.targetWake = null;
-      for (const task of this.store.tasks.values()) if (task.targetReleasePending) void this.releaseTarget(task);
+      for (const task of this.store.schedulingTasks()) if (task.targetReleasePending) void this.releaseTarget(task);
       this.schedule();
     }, 1500);
     this.targetWake.unref();
@@ -91,8 +91,9 @@ export const scheduler = {
 
   schedule() {
     if (this.closing || this.runs.size >= this.store.maxConcurrent) return;
-    const owners = this.store.writeOwners();
-    for (const t of this.store.tasks.values()) {
+    const candidates = this.store.schedulingTasks();
+    const owners = this.store.writeOwners(candidates);
+    for (const t of candidates) {
       if (this.runs.size >= this.store.maxConcurrent) break;
       if (t.status !== 'queued' || t.awaitingDelegate || this.runs.has(t.id) || this.startRetries.get(t.id)?.timer) continue;
       if (!t.host && !t.worktree && t.mode === 'write' && [...this.repoAcceptances.keys()].some(

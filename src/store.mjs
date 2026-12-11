@@ -139,6 +139,10 @@ export class Store {
   #coldDiffs = new Map();
   #derived = new WeakMap();
   #indexed = new WeakMap();
+  #nextPosition = 0;
+  #scheduling = new Set();
+  #movedReceipts = new Map();
+  #ownedRequest;
   #topology;
   #global;
   #ordered;
@@ -224,6 +228,8 @@ export class Store {
       this.previewTimers.delete(task.id);
       this.tasks.delete(task.id);
       this.#coldDiffs.delete(task.id);
+      this.#scheduling.delete(task);
+      this.#removeMovedReceipt(this.#indexed.get(task)?.movedReceipt, task);
     }
     this.#topology = this.#global = this.#ordered = undefined;
     this.#storageRecovered(removed);
@@ -253,6 +259,29 @@ export class Store {
 
   taskVersion(id) {
     return this.#persisted.get(this.tasks.get(id))?.version;
+  }
+
+  ownedRequest(origin, requestKey) {
+    const row = (this.#ownedRequest ??= this.db.prepare('SELECT id FROM tasks WHERE origin=? AND request_key=?'))
+      .get(origin, requestKey);
+    return row && this.tasks.get(row.id);
+  }
+
+  dispatchReceipt(origin, requestKey) {
+    const owned = this.ownedRequest(origin, requestKey);
+    let first = owned && (owned.originalOrigin ?? owned.origin) === origin &&
+      (owned.originalRequestKey ?? owned.requestKey) === requestKey ? owned : undefined;
+    // Old databases may have dispatched the same key again after a transfer.
+    // Keep returning the earliest receipt from the original conversation.
+    for (const receipt of this.#movedReceipts.get(JSON.stringify([origin, requestKey])) ?? []) {
+      if (!first || this.#indexed.get(receipt).position < this.#indexed.get(first).position) first = receipt;
+    }
+    return first ?? owned;
+  }
+
+  #removeMovedReceipt(key, task) {
+    const receipts = this.#movedReceipts.get(key);
+    if (receipts?.delete(task) && !receipts.size) this.#movedReceipts.delete(key);
   }
 
   #rememberCommit(task) {
@@ -628,8 +657,12 @@ export class Store {
     });
   }
 
-  writeOwners() {
-    return [...this.tasks.values()].filter(reservesWritePath);
+  writeOwners(candidates = this.schedulingTasks()) {
+    return candidates.filter(reservesWritePath);
+  }
+
+  schedulingTasks() {
+    return [...this.#scheduling].sort((a, b) => this.#indexed.get(a).position - this.#indexed.get(b).position);
   }
 
   writeBlockers(task, owners) {
@@ -640,7 +673,7 @@ export class Store {
 
   queueSnapshot() {
     const owners = [], running = [];
-    for (const task of this.tasks.values()) {
+    for (const task of this.schedulingTasks()) {
       if (reservesWritePath(task)) owners.push(task);
       if (active.has(task.status)) running.push(task);
     }
@@ -706,8 +739,23 @@ export class Store {
   }
 
   #indexChange(task, message) {
-    const next = { topology:topologyKey(task), stats:statsKey(task), updated:task.updated, status:task.status };
     const previous = this.#indexed.get(task);
+    const originalOrigin = task.originalOrigin ?? task.origin;
+    const originalKey = task.originalRequestKey ?? task.requestKey;
+    const movedReceipt = originalOrigin !== task.origin || originalKey !== task.requestKey ?
+      JSON.stringify([originalOrigin, originalKey]) : undefined;
+    if (movedReceipt !== previous?.movedReceipt) {
+      this.#removeMovedReceipt(previous?.movedReceipt, task);
+      if (movedReceipt !== undefined) {
+        if (!this.#movedReceipts.has(movedReceipt)) this.#movedReceipts.set(movedReceipt, new Set());
+        this.#movedReceipts.get(movedReceipt).add(task);
+      }
+    }
+    if (task.status === 'queued' || active.has(task.status) || reservesWritePath(task) || task.targetReleasePending)
+      this.#scheduling.add(task);
+    else this.#scheduling.delete(task);
+    const next = { topology:topologyKey(task), stats:statsKey(task), updated:task.updated, status:task.status,
+      movedReceipt, position:previous?.position ?? this.#nextPosition++ };
     this.#indexed.set(task, next);
     this.#invalidateView(task);
     const entry = this.#derived.get(task);

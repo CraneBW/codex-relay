@@ -25,10 +25,10 @@ function checkedCwd(value, roots) {
 }
 
 export const dispatch = {
-  resolveDependencies(keys, ownTasks, origin, id, requestKey) {
+  resolveDependencies(keys, origin, id, requestKey) {
     const ids = new Set();
     for (const key of keys) {
-      const upstream = this.store.tasks.get(key) || ownTasks.get(key);
+      const upstream = this.store.tasks.get(key) || this.store.ownedRequest(origin, key);
       if (upstream?.id === id || (!upstream && key === requestKey)) throw Error('前置依赖不能指向任务自身。');
       if (upstream?.origin !== origin) throw Error('前置依赖必须是当前对话内已存在的任务：' + key);
       ids.add(upstream.id);
@@ -79,24 +79,12 @@ export const dispatch = {
     const initialDelegate = discussion ? a.delegate ?? null : null;
     const initialDelegateOrigin = discussion ? a.delegateOrigin ?? null : null;
     if (initialDelegate && initialDelegateOrigin) throw Error('delegate 与 delegateOrigin 只能传一个。');
-    const requestMaps = () => {
-      const owned = new Map(), dispatched = new Map();
-      for (const task of this.store.tasks.values()) {
-        if (task.origin === origin) owned.set(task.requestKey, task);
-        if ((task.originalOrigin ?? task.origin) !== origin) continue;
-        const key = task.originalRequestKey ?? task.requestKey;
-        // Older databases can already contain duplicate dispatches. Preserve the earliest receipt.
-        if (!dispatched.has(key)) dispatched.set(key, task);
-      }
-      return { owned, dispatched };
-    };
-    let requests = requestMaps();
-    if (initialDelegateOrigin && !requests.owned.has(a.requestKey) && !requests.dispatched.has(a.requestKey)) {
+    let known = this.store.dispatchReceipt(origin, a.requestKey);
+    if (initialDelegateOrigin && !known) {
       await requireDirectChild(origin, initialDelegateOrigin);
       if (this.closing) throw Error('反重力正在关闭，进度已保存。');
-      requests = requestMaps();
+      known = this.store.dispatchReceipt(origin, a.requestKey);
     }
-    const known = requests.dispatched.get(a.requestKey) ?? requests.owned.get(a.requestKey);
     const id = known?.id || randomUUID();
     const transferred = !!known && known.origin !== origin;
     const graphId = a.graphId ?? null, graphTitle = a.graphTitle ?? null, nodeLabel = a.nodeLabel ?? null;
@@ -106,10 +94,10 @@ export const dispatch = {
     // A previously admitted parent can move independently. A retry still refers to the
     // same initial edges, including request-key aliases used in the dispatching chat.
     const retryParents = known && [...new Set(dependencyKeys.map(key => parentIds.has(key) ? key :
-      recordedKeys.get(key) ?? requests.dispatched.get(key)?.id ?? requests.owned.get(key)?.id))];
+      recordedKeys.get(key) ?? this.store.dispatchReceipt(origin, key)?.id))];
     const originalEdges = retryParents && retryParents.length === parentIds.size && retryParents.every(id => parentIds.has(id));
     if (transferred && !originalEdges) throw Error('这个 requestKey 的前置依赖不同。变更任务参数需要新的 requestKey。');
-    const dependsOn = originalEdges ? retryParents : this.resolveDependencies(dependencyKeys, requests.owned, origin, id, a.requestKey);
+    const dependsOn = originalEdges ? retryParents : this.resolveDependencies(dependencyKeys, origin, id, a.requestKey);
     if (known) {
       if (!!known.worktree !== worktree) throw Error('这个 requestKey 的首次 worktree 设置不同。变更设置需要新的 requestKey。');
       const originalParents = known.dependsOn || [];
@@ -138,7 +126,8 @@ export const dispatch = {
     const t = { id, origin, host, cwd, title, goal, requestKey: a.requestKey, graphId, graphTitle, nodeLabel, dependsOn,
       ...(a.goalMode === true ? { goalMode:true } : {}),
       ...(a.replyRoute ? { replyRoute:a.replyRoute } : {}),
-      ...(dependencyAliases.length ? { dependencyKeys:[...new Set(dependencyAliases)].map(key => [key, requests.owned.get(key).id]) } : {}),
+      ...(dependencyAliases.length ?
+        { dependencyKeys:[...new Set(dependencyAliases)].map(key => [key, this.store.ownedRequest(origin, key).id]) } : {}),
       ...(host && Array.isArray(a.roots) ? { originRoots:a.roots.filter(root => typeof root === 'string' && isAbsolute(root)) } : {}),
       ...(templated ? { template, acceptanceCriteria: a.acceptanceCriteria, initialDifficulty: difficulty } : {}),
       ...(notifyGroup ? { notifyGroup, initialNotifyGroup: notifyGroup } : {}),
