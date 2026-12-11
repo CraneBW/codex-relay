@@ -22,6 +22,8 @@
 4. 完成与阻塞先提交状态和 outbox，再按投递路由发送给原对话或显式接管后的对话。通知包含任务 ID 和事件 ID。当前纳入验收的事件与实际核对依据共同决定能否通过验收。
 5. 任务详情默认返回结论、证据、变更文件和末条命令状态。审核需要的补丁、日志、原文和讨论记录可在同一次读取时指定。成组回传用一次 relay_inspect(items) 打开多个任务的结果，每张单各自核对和验收。Astra 的专用审核提示词在负责的主对话开始审核时读取，同批共享一份。
 
+已经接入回传的宿主在收到交付或阻塞时唤醒负责的对话。普通 MCP 调用可用 relay_wait 等指定任务的状态变化，单次上限 18 秒。超时后执行端继续运行。要由通知发起下一轮，客户端需要接入宿主回传。Community 和 DSH 的真实空闲验收记录见 [Relay 故障回归](relay-incidents.md#chatgpt-community-与-dsh-空闲自动验收实测)。
+
 ## 如何复现
 
 先运行 npm ci 和 npm run build。比较同一机器、同一 Node 版本和同一文件系统内的两个检出。构建过的基线可以复用提交中的 dist。尽量顺序运行对照组。
@@ -33,6 +35,8 @@ python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case para
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --native --case simple --case complex
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --native --host arch --case simple
 python3 -B tests/benchmark_native_start.py --threads 8 --rounds 5
+python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case parallel --rounds 60
+BENCH_FIREFOX=/usr/bin/firefox npm run bench -- /path/to/checkout
 npm test
 ~~~
 
@@ -71,10 +75,25 @@ npm test
 
 111 张混合夹具任务两版均通过。MCP 响应累计 3,521,059 → 1,788,970 B，整组耗时 24.70 → 24.13 s。该组 Relay worker 的峰值 RSS 为 75,872 → 78,160 KiB，任务库载入的节省适用于较长的历史库。成组审核的 96 张任务中，打开审核从 96 次工具调用降到 12 次，整组耗时 15.22 → 10.34 s，验收 P95 从 4.40 → 2.82 s。Arch 另跑了 640 张连续并发夹具单，耗时 74.91 s，全部完成。
 
-### 两条独立分支
+Arch 候选版 60 轮连续并发共 1,920 张夹具单，全部通过，耗时 218.26 s。Relay 回执 P50 / P95 / P99 为 1.10 / 1.83 / 5.93 ms，进程峰值 RSS 154.5 MiB。采样 RSS 从启动时 52.7 MiB 增至结束时 149.9 MiB。这个样本记录了历史积累时的常驻内存增长。
+
+Arch 的 Firefox 看板样本包含 200 张单与 128 KiB 补丁。两版首次打开都是 185,943 B，后端 P50 为 0.330 → 0.341 ms，首次 Markdown 渲染 P50 都是 0.8 ms。持久化 P50 为 0.272 → 0.0246 ms。看板读取的尾延迟仍有波动，首开 P95 在这次对照里由 0.433 增至 0.524 ms。
+
+### 独立验证分支
 
 - 私有网关工作树以 Arch 当前桥接脚本的 SHA-256 对照源码。36 张夹具任务从派单到网关收件的 P50 / P95 / P99 为 1001 / 1004 / 1004 ms → 29.0 / 30.6 / 188.3 ms。锁住 outbox 后成功补发，重启后仍只有一条同事件回执。网关以 SQLite 事务完成去重和批量发布。
 - 共享 App Server 在真实 Mac CLI 上创建 8 条临时线程。5 轮启动中位数 301.7 → 143.6 ms，App Server 合计 RSS 约 1,016 MiB → 170 MiB。MCP 路径的真实 4 张只读单两组均通过，App Server 进程 4 → 1，启动 P50 236 → 21 ms。带目标线程 ID 的正常中断保持另一任务运行，强制杀整个进程仍会使共享的任务断开。原型保留在独立分支，便于继续验证故障隔离。
+- 私有网关 18ff537 与 Server Control MCP 7dbe1ad 增加写入后的本地唤醒，MCP 回调仍走既有订阅。接收端恢复时会先清空已提交记录，旧组件混用或信号丢失时仍由原有定时检查补发。Mac 20 个等价事件从写入到回调替身的 P50 / P95 / P99 为 28,337 / 29,845 / 30,012 ms → 1.84 / 3.42 / 3.54 ms。两版整条链路各派一张测试单，派单到回调由 30.01 s 降至 32.6 ms。两种新旧组合均在约 30 s 后送达。归属核对、写入锁重试和重启去重通过测试。当前统计覆盖本地回调与队列，客户端开轮耗时另行测量。
+
+Webhook 的复现脚本使用 Python 3.11 以上版本。从两个隔离检出分别运行基线和候选的同一负载。
+
+Arch 候选版派单到回调为 26.4 ms，20 个 outbox 事件从写入到回调的 P50 为 0.54 ms。Mac 通过 Server Control MCP 全部 47 项测试，Arch 通过积压恢复、事件唤醒及 Relay 跨进程投递。真实宿主验收记录独立于这批回调夹具。
+
+~~~sh
+python3 -B /path/to/scm-candidate/tests/benchmark_events.py --checkout /path/to/scm-checkout
+python3 -B tests/benchmark_gateway.py --checkout /path/to/relay-gateway --count 12 --verify-retry \
+  --receiver-checkout /path/to/scm-checkout
+~~~
 
 ### 真实模型与平台
 
