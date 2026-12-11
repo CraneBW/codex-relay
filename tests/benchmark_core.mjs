@@ -120,6 +120,16 @@ try {
     const admit = p => +admission[Math.ceil(p * samples) - 1].toFixed(5);
     const outbox = measure(() => sender.flush());
     assert.equal(sender.inFlight.size, 0);
+    const waiters = Array.from({ length:128 }, () => new AbortController());
+    let unrelatedWakeups = 0;
+    const pending = waiters.map(({ signal }) => (typeof store.waitTask === 'function'
+      ? store.waitTask(review.id, signal)
+      : store.wait(store.revision, signal)).then(() => { unrelatedWakeups++; }));
+    store.persist({ ...store.tasks.get('replay'), current:'unrelated update' });
+    await Promise.resolve();
+    const unrelatedWakeupsBeforeAbort = unrelatedWakeups;
+    for (const waiter of waiters) waiter.abort();
+    await Promise.all(pending);
     console.log(JSON.stringify({
       revision:execFileSync('git', ['rev-parse', 'HEAD'], { cwd:root, encoding:'utf8' }).trim(),
       platform:process.platform, architecture:process.arch, node:process.version,
@@ -127,7 +137,8 @@ try {
       open:{ ms:+openTime.toFixed(3), cpuMs:(openCpu.user + openCpu.system) / 1000,
         rssChangeBytes:afterOpen.rss - beforeOpen.rss, heapChangeBytes:afterOpen.heapUsed - beforeOpen.heapUsed },
       idleSchedule, dispatchReplay, dispatchFresh:{ samples, p50Ms:admit(.5), p95Ms:admit(.95), p99Ms:admit(.99) },
-      outbox, reports, processPeakRssKiB:process.resourceUsage().maxRSS,
+      outbox, reports, taskWaiters:{ count:waiters.length, unrelatedWakeups:unrelatedWakeupsBeforeAbort },
+      processPeakRssKiB:process.resourceUsage().maxRSS,
     }, null, 2));
   } finally {
     sender.close();

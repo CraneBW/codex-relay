@@ -243,6 +243,7 @@ export class Store {
     this.#storageRecovered(removed);
     this.sequence++;
     this.changes.emit('change');
+    for (const task of removed) this.changes.emit('task:' + task.id);
     this.db.exec('PRAGMA wal_checkpoint(PASSIVE)');
     return removed.length;
   }
@@ -349,7 +350,8 @@ export class Store {
 
   #rememberCommit(task) {
     this.#persisted.set(task, { version:(this.#persisted.get(task)?.version ?? 0) + 1,
-      status:task.status, noticeId:task.noticeId, delivery:task.delivery, lease:task.lease });
+      status:task.status, noticeId:task.noticeId, delivery:task.delivery, lease:task.lease,
+      origin:task.origin, delegateOrigin:task.delegateOrigin });
   }
 
   #persist(task, notice, message, noticeState, streaming) {
@@ -407,6 +409,7 @@ export class Store {
     this.#storageRecovered(committed);
     this.sequence++;
     this.changes.emit('change');
+    for (const { task, signalTask } of written) if (signalTask) this.changes.emit('task:' + task.id);
     if (written.some(change => change.signalNotice)) this.changes.emit('notice');
     return committed;
   }
@@ -443,7 +446,9 @@ export class Store {
       (this.#deleteNotices ??= this.db.prepare('DELETE FROM notices WHERE task_id=? AND (id IS NOT ? OR status<>?)'))
         .run(task.id, task.noticeId ?? null, task.status);
     }
-    return { live, task, diffSource, message, signalNotice:notice || noticeState || invalidatedNotice };
+    const signalTask = previous?.status !== task.status || previous?.noticeId !== task.noticeId ||
+      previous?.origin !== task.origin || previous?.delegateOrigin !== task.delegateOrigin;
+    return { live, task, diffSource, message, signalTask, signalNotice:notice || noticeState || invalidatedNotice };
   }
 
   pruneAdoptionBindings() {
@@ -590,6 +595,7 @@ export class Store {
     this.#storageRecovered(tasks);
     this.sequence++;
     this.changes.emit('change');
+    for (const task of tasks) this.changes.emit('task:' + task.id);
     if (pendingNotices) this.changes.emit('notice');
     return tasks;
   }
@@ -696,6 +702,20 @@ export class Store {
       this.changes.once('change', finish);
       this.changes.once('storage', finish);
       signal.addEventListener('abort', finish, { once: true });
+    });
+  }
+
+  waitTask(id, signal) {
+    if (signal.aborted) return Promise.resolve();
+    const event = 'task:' + id;
+    return new Promise(resolve => {
+      const finish = () => {
+        this.changes.off(event, finish);
+        signal.removeEventListener('abort', finish);
+        resolve();
+      };
+      this.changes.once(event, finish);
+      signal.addEventListener('abort', finish, { once:true });
     });
   }
 

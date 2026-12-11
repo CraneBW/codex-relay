@@ -251,6 +251,30 @@ test('streaming diff can be cleared and prune removes any remaining cold row', t
   assert.equal(cold(), undefined);
 });
 
+test('a task waiter ignores previews and wakes on committed state or ownership changes', async t => {
+  const store = fixture(t).open();
+  const selected = store.persist(task({ status:'running' }));
+  const other = store.persist(task({ status:'running' }));
+  const stop = new AbortController();
+  let woke = false;
+  const waiting = store.waitTask(selected.id, stop.signal).then(() => { woke = true; });
+  store.persist({ ...other, status:'review' }, true);
+  store.persist({ ...selected, current:'still running' });
+  await Promise.resolve();
+  assert.equal(woke, false);
+  store.persist({ ...selected, status:'review' }, true);
+  await waiting;
+  assert.equal(woke, true);
+
+  const adopted = store.waitTask(selected.id, stop.signal);
+  store.adoptTasks([selected], 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+  await adopted;
+  const cancelled = store.waitTask(selected.id, stop.signal);
+  stop.abort();
+  await cancelled;
+  assert.equal(store.changes.listenerCount('task:' + selected.id), 0);
+});
+
 test('board count is constant and autoSelect follows the UI order of the requested page', t => {
   const store = fixture(t).open();
   const cancelled = task({ status:'cancelled' });

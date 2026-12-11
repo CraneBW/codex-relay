@@ -31,10 +31,9 @@ export function createRpcServer({ supervisor, store, notices, runtime, sockets, 
           const deadline = AbortSignal.timeout(18000);
           const signal = AbortSignal.any([controller.signal, deadline]);
           for (;;) {
-            const revision = store.revision;
             result = supervisor.inspect({ ...args, include:[] });
             if (signal.aborted || !['queued','starting','running','stopping'].includes(result.status)) break;
-            await store.wait(revision, signal);
+            await store.waitTask(args.id, signal);
           }
         }
         else if (method === 'templates') result = { templates: listTemplates() };
