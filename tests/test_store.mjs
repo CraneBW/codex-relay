@@ -106,6 +106,30 @@ test('checkpoints keep one copy of the current command and reload both record fo
   }
 });
 
+test('conversation lookup preserves ordering and membership through adoption, pruning and restart', t => {
+  const f = fixture(t);
+  const store = f.open();
+  const previous = 'previous-owner', next = 'new-owner';
+  const updated = '2026-01-15T12:00:00Z';
+  const delegated = task({ origin:previous, kind:'discussion', status:'review', delegateOrigin:origin, updated });
+  const complete = task({ status:'done', updated });
+  const own = task({ status:'review', delegateOrigin:origin, updated });
+  store.persistAll([delegated, complete, own].map(task => ({ task, preserveUpdated:true })));
+  const list = (db, owner) => db.conversationTasks(owner).map(task => task.id);
+  assert.deepEqual(list(store, origin), [delegated.id, own.id, complete.id]);
+  assert.deepEqual(list(store, previous), [delegated.id]);
+
+  store.adoptTasks([delegated], next);
+  assert.deepEqual(list(store, origin), [own.id, complete.id]);
+  assert.deepEqual(list(store, previous), []);
+  assert.deepEqual(list(store, next), [delegated.id]);
+  assert.equal(store.prune(1, Date.parse(updated) + 2 * day), 1);
+  store.close();
+  const reopened = f.open();
+  assert.deepEqual(list(reopened, origin), [own.id]);
+  assert.deepEqual(list(reopened, next), [delegated.id]);
+});
+
 test('completed discussion keeps its attributed conclusion outside each live and reopened history window', t => {
   const f = fixture(t);
   const store = f.open();

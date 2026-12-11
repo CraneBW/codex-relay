@@ -132,6 +132,16 @@ function statsKey(task) {
 const taskOrder = (a, b) => Number(terminal.has(a.status)) - Number(terminal.has(b.status)) ||
   b.updated.localeCompare(a.updated);
 
+function addIndexedTask(index, key, task) {
+  if (!index.has(key)) index.set(key, new Set());
+  index.get(key).add(task);
+}
+
+function removeIndexedTask(index, key, task) {
+  const tasks = index.get(key);
+  if (tasks?.delete(task) && !tasks.size) index.delete(key);
+}
+
 function normalizeCommands(task) {
   task.commands ??= task.command ? [task.command] : [];
   if (task.commands.length) task.command = task.commands.at(-1);
@@ -163,6 +173,7 @@ export class Store {
   #scheduling = new Set();
   #dependents = new Map();
   #movedReceipts = new Map();
+  #conversations = new Map();
   #ownedRequest;
   #topology;
   #global;
@@ -259,8 +270,11 @@ export class Store {
       this.tasks.delete(task.id);
       this.#patchSources.delete(task.id);
       this.#scheduling.delete(task);
-      this.#removeMovedReceipt(this.#indexed.get(task)?.movedReceipt, task);
-      for (const id of this.#indexed.get(task)?.parents ?? []) this.#removeDependent(id, task);
+      const indexed = this.#indexed.get(task);
+      removeIndexedTask(this.#movedReceipts, indexed?.movedReceipt, task);
+      removeIndexedTask(this.#conversations, indexed?.origin, task);
+      removeIndexedTask(this.#conversations, indexed?.delegateOrigin, task);
+      for (const id of indexed?.parents ?? []) removeIndexedTask(this.#dependents, id, task);
     }
     this.#topology = this.#global = this.#ordered = undefined;
     this.#storageRecovered(removed);
@@ -311,9 +325,9 @@ export class Store {
     return first ?? owned;
   }
 
-  #removeMovedReceipt(key, task) {
-    const receipts = this.#movedReceipts.get(key);
-    if (receipts?.delete(task) && !receipts.size) this.#movedReceipts.delete(key);
+  conversationTasks(origin) {
+    return [...(this.#conversations.get(origin) ?? [])].filter(task => task.origin === origin || task.delegateOrigin === origin)
+      .sort((a, b) => taskOrder(a, b) || this.#indexed.get(a).position - this.#indexed.get(b).position);
   }
 
   dependents(id, origin) {
@@ -321,11 +335,6 @@ export class Store {
     if (!tasks) return [];
     return [...tasks].filter(task => task.origin === origin)
       .sort((a, b) => this.#indexed.get(a).position - this.#indexed.get(b).position);
-  }
-
-  #removeDependent(id, task) {
-    const tasks = this.#dependents.get(id);
-    if (tasks?.delete(task) && !tasks.size) this.#dependents.delete(id);
   }
 
   hasDiff(task) {
@@ -552,7 +561,7 @@ export class Store {
     if (tasks.some(task => task.worktreeAcceptance?.status === 'running' || task.worktreeAcceptance?.releasePending))
       throw Error('工作树验收正在进行，请在验收结束后重新接管。');
     const usedKeys = new Set();
-    for (const task of this.tasks.values()) {
+    for (const task of this.#conversations.get(newOrigin) ?? []) {
       if (task.origin === newOrigin) usedKeys.add(task.requestKey);
     }
     const snapshots = [], diffSources = new Map();
@@ -874,28 +883,30 @@ export class Store {
     const oldParents = previous?.parents ?? [];
     const parentsChanged = oldParents.length !== parents.length || parents.some((id, i) => id !== oldParents[i]);
     if (parentsChanged) {
-      for (const id of oldParents) this.#removeDependent(id, task);
-      for (const id of parents) {
-        if (!this.#dependents.has(id)) this.#dependents.set(id, new Set());
-        this.#dependents.get(id).add(task);
-      }
+      for (const id of oldParents) removeIndexedTask(this.#dependents, id, task);
+      for (const id of parents) addIndexedTask(this.#dependents, id, task);
     }
     const originalOrigin = task.originalOrigin ?? task.origin;
     const originalKey = task.originalRequestKey ?? task.requestKey;
     const movedReceipt = originalOrigin !== task.origin || originalKey !== task.requestKey ?
       JSON.stringify([originalOrigin, originalKey]) : undefined;
     if (movedReceipt !== previous?.movedReceipt) {
-      this.#removeMovedReceipt(previous?.movedReceipt, task);
-      if (movedReceipt !== undefined) {
-        if (!this.#movedReceipts.has(movedReceipt)) this.#movedReceipts.set(movedReceipt, new Set());
-        this.#movedReceipts.get(movedReceipt).add(task);
-      }
+      removeIndexedTask(this.#movedReceipts, previous?.movedReceipt, task);
+      if (movedReceipt !== undefined) addIndexedTask(this.#movedReceipts, movedReceipt, task);
+    }
+    if (task.origin !== previous?.origin || task.delegateOrigin !== previous?.delegateOrigin) {
+      removeIndexedTask(this.#conversations, previous?.origin, task);
+      removeIndexedTask(this.#conversations, previous?.delegateOrigin, task);
+      addIndexedTask(this.#conversations, task.origin, task);
+      if (task.delegateOrigin && task.delegateOrigin !== task.origin)
+        addIndexedTask(this.#conversations, task.delegateOrigin, task);
     }
     if (task.status === 'queued' || active.has(task.status) || reservesWritePath(task) || task.targetReleasePending)
       this.#scheduling.add(task);
     else this.#scheduling.delete(task);
     const next = { topology:topologyKey(task), stats:statsKey(task), updated:task.updated, status:task.status,
-      movedReceipt, parents:parentsChanged ? [...parents] : oldParents, position:previous?.position ?? this.#nextPosition++ };
+      movedReceipt, origin:task.origin, delegateOrigin:task.delegateOrigin, parents:parentsChanged ? [...parents] : oldParents,
+      position:previous?.position ?? this.#nextPosition++ };
     this.#indexed.set(task, next);
     this.#invalidateView(task);
     const entry = this.#derived.get(task);

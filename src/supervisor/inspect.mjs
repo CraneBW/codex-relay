@@ -1,4 +1,4 @@
-import { actionableNotice, noticeRecipient, noticeReplyRoute, terminal } from '../store.mjs';
+import { actionableNotice, noticeRecipient, noticeReplyRoute } from '../store.mjs';
 import { readReviewPrompt } from '../review.mjs';
 import { handoffDeadline } from '../notices.mjs';
 import { isDshReplyRoute } from '../reply-route.mjs';
@@ -32,8 +32,7 @@ export const inspection = {
       throw Error('设置人工验收等待时须提供任务 ID、review: true 和当前 expectedNotice。');
     if (a.id) return this.inspectTask(a, caller);
     if (a.review || a.acknowledge) throw Error('开始处理需要指定单个任务 ID。');
-    const all = [...this.store.tasks.values()].filter(t => t.origin === caller || t.delegateOrigin === caller)
-      .sort((a,b) => Number(terminal.has(a.status)) - Number(terminal.has(b.status)) || b.updated.localeCompare(a.updated));
+    const all = this.store.conversationTasks(caller);
     const offset = a.offset || 0;
     return { total:all.length, offset, tasks:all.slice(offset,offset+40).map(t => this.store.view(t)) };
   },
