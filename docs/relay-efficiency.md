@@ -42,6 +42,8 @@ python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case para
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case parallel --rounds 12 --parallel-activity
 node tests/benchmark_history.mjs /path/to/checkout 10000 256
 node tests/benchmark_checkpoints.mjs /path/to/checkout 151
+node tests/benchmark_streaming.mjs /path/to/checkout long 350 8
+python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case parallel --parallel-streaming --count 32 --rounds 8
 node tests/benchmark_ssh.mjs /path/to/checkout arch 8
 BENCH_FIREFOX=/usr/bin/firefox npm run bench -- /path/to/checkout
 npm test
@@ -101,6 +103,26 @@ Arch 的 Firefox 看板样本包含 200 张单与 128 KiB 补丁。两版首次�
 打开和查看后的堆、RSS 分开采样。长历史启动的收益适用于带日志与正文的记录。相同 Arch 轻量压测的 1,920 张单两版全部通过，峰值 RSS 为 154.5 → 151.9 MiB，耗时 218.26 → 221.58 s。每单另加长目标与五条命令输出的 384 张单也全部通过，峰值 RSS 为 145.6 → 146.6 MiB，耗时 44.26 → 44.37 s。两组连续派单的峰值 RSS 变化很小。 [Node.js 进程内存指标](https://nodejs.org/api/process.html#processmemoryusage)
 
 c73a4cd 写检查点时复用了命令列表中的当前命令。151 次相同的 Mac 持久化更新中，单条正文由 33,277 降到 16,891 B，WAL 新增字节从 1,895,200 降到 1,260,720 B。重启后两种存储格式均能还原原始日志与当前命令。
+
+### 并发命令输出
+
+执行处理器产生的输出预览原先每张单单独写入一份完整任务正文。复用正文后，将同一计时窗口内的运行中预览放入同一事务。单条写入被拒绝时，该批回滚并逐项提交，从而保住可写记录。派单、归属、停止意图和验收继续使用原来的持久事务。 [SQLite WAL](https://www.sqlite.org/wal.html)
+
+最终实现把当前输出和更新时间放在原任务 JSON 的末尾。工作进程只保留已提交正文的 UTF‑8 字节位置。SQLite 从已有行复用前半段，并用新输出替换后半段。元数据或差异发生变化时重写整条记录并重算位置。字段位置不匹配或使用其他编码时采用完整写入。 [SQLite substr](https://sqlite.org/lang_corefunc.html#substr)
+
+Mac Node 26.12.1 每种负载和代码版本重复 5 次并轮换顺序。每次将 8 张任务的 8,400 条相同输出增量送入实际执行事件处理器，测 350 个预览窗口，再重开库核对输出、原任务目标和用量。短任务的状态较小，长任务保留 16,000 字符的目标及五条命令，混合负载每 8 个窗口增加用量更新。以下为五次中位数，WAL 用十进制 MB。
+
+| 工作负载 | 成功提交的预览事务 | WAL MB | Relay CPU 毫秒 | 窗口 P50 / P95 / P99 毫秒 | 峰值 RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 短任务 | 2,800 → 350 | 34.61 → 13.15 | 93.33 → 54.02 | 0.243 / 0.296 / 0.376 → 0.126 / 0.182 / 0.216 | 66.3 → 65.1 |
+| 长任务 | 2,800 → 350 | 46.10 → 15.49 | 365.91 → 124.50 | 1.019 / 1.125 / 1.359 → 0.332 / 0.402 / 0.474 | 105.8 → 104.1 |
+| 混合负载 | 2,800 → 350 | 50.58 → 21.34 | 383.20 → 157.31 | 1.050 / 1.159 / 1.957 → 0.337 / 0.974 / 1.799 | 105.5 → 107.2 |
+
+长任务消融依次使用 50dd5fd、fe50e7d、83ecb98、26db4b6。四个版本的 CPU 分别为 365.91、166.93、144.91、124.50 ms，WAL 分别为 46.10、28.21、17.42、15.49 MB。混合负载在 JavaScript 保留正文时的峰值 RSS 为 161.0 MiB，改为 SQLite 中复用后降至 107.2 MiB。定长窗口测量隔离了模型推理和真实时钟等待。
+
+Mac 的正常 MCP 流水对照在 4 个对话中各运行 256 张单。两版都核对了最后两条命令的输出标识和最终验收。总耗时 48.56 → 48.96 s，worker CPU 2.136 → 2.120 s，峰值 RSS 125.4 → 126.1 MiB。每张夹具单持续输出约 0.9 s，这批的整体吞吐与内存接近基线。
+
+另以 64 张单开启 V8 CPU 采样，合并后样本中耗时最高的函数仍是事务提交路径。Mac 真实 Codex CLI 0.172.0 的写入任务按要求汇总并写入文件，回传后核对内容并验收。
 
 ### 查找原对话的任务
 
@@ -162,8 +184,9 @@ python3 -B tests/benchmark_gateway.py --checkout /path/to/relay-gateway --count 
 首批探索另有四张 Luna 单。两张预读单成功，对照组一张成功、一张因模型误解只读权限而阻塞。长上下文样本两组都主动读文件，因此保留显式启用。真实样本的缓存命中有冷暖差异，Arch → Mac 对照的非缓存输入为 1,786 → 21,779 Token。订阅账单金额需要账单侧数据。原始报告记录响应、缓存及验收状态，单一方向的样本量用于路径验收。
 ### 代码规模与回归
 
-- 按 `src` 和 `sidecars` 计，f6ac60d 相对 7fbc733 增加 607 行、删除 225 行，净增 382 行。改动包含索引、按需详情、历史存储、通知协调和只读输入预读。
+- 按 `src` 和 `sidecars` 计，26db4b6 相对 7fbc733 增加 712 行、删除 258 行，净增 454 行。改动包含索引、按需详情、历史存储、通知协调、只读输入预读和合并流式写入。
 - 预读版本在 Mac Node 26.12.1、Mac Node 22.13.0 和 Arch Node 26.15.0 上各通过 226 项单测与 50 组端到端回归，各有 3 项平台条件跳过。Node 22.13.0 的兼容验证覆盖 SQLite 游标在强制垃圾回收期间继续迭代。 [Node.js SQLite 游标缺陷](https://github.com/nodejs/node/issues/57493)
+- 26db4b6 在 Mac Node 26.12.1 和 22.13.0 上各通过 228 项单测与 50 组端到端回归，各有 3 项平台条件跳过。覆盖流式写入锁竞争、单行失败后补写、停止与接管、原生会话恢复和备份还原。该次 Arch 对等端离线，Linux 的本轮回归尚未执行。
 
 ## 实现依据与后续实测
 
