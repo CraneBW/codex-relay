@@ -18,7 +18,7 @@
 
 1. Antigravity 与 Community 的钩子，或 DSH 的工具适配器，为请求签发工作区、对话和投递路由。MCP 客户端复用到 worker 的 Unix 套接字。
 2. Supervisor 验证派单身份和执行路径，通过当前或原始对话的 requestKey 保证幂等。SQLite 保存任务、通知和独立讨论记录。调度器按写锁、依赖和并发额度准入。
-3. Codex App Server 在本机或 SSH 目标执行，创建或恢复原生线程。共享写任务另有目标机写租约。轮次提交前保存恢复凭据。重连按原线程和轮次标记核对，保护用户文件和其他运行任务。
+3. Codex App Server 在本机或 SSH 目标执行，创建或恢复原生线程。共享写任务另有目标机写租约。轮次提交前保存恢复凭据。重连先核对最新轮，必要时用摘要找到更早的轮次，再读取对应的原始条目。摘要缺少标识或接口不支持时回读完整历史。
 4. 完成与阻塞先提交状态和 outbox，再按投递路由发送给原对话或显式接管后的对话。通知包含任务 ID 和事件 ID。当前纳入验收的事件与实际核对依据共同决定能否通过验收。
 5. 任务详情默认返回结论、证据、变更文件和末条命令状态。审核需要的补丁、日志、原文和讨论记录可在同一次读取时指定。成组回传用一次 `relay_inspect(items)` 打开审核。逐笔核对后，可用同一次 `relay_control(action: 'accept', items)` 提交每笔的事件和依据。工作树合并在后台按仓库排队。Astra 的专用审核提示词在负责的主对话开始审核时读取，同批共享一份。
 
@@ -40,6 +40,8 @@ python3 -B tests/benchmark_prompt_wire.py --checkout /path/to/checkout --builtin
 python3 -B tests/benchmark_prompt_wire.py --checkout /path/to/checkout --builtin-provider --input-snapshots
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --native --case simple --rounds 3 --compare-input-snapshots
 python3 -B tests/benchmark_native_start.py --threads 8 --rounds 5
+node --disable-warning=ExperimentalWarning tests/benchmark_recovery_history.mjs /path/to/checkout 41
+python3 -B tests/benchmark_native_history.py --checkout /path/to/candidate --compare-checkout /path/to/baseline
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case parallel --rounds 60
 python3 -B tests/benchmark_lifecycle.py --checkout /path/to/checkout --case parallel --rounds 12 --parallel-activity
 node tests/benchmark_history.mjs /path/to/checkout 10000 256
@@ -156,6 +158,27 @@ Mac Node 26.12.1 每种负载和代码版本重复 5 次并轮换顺序。每次
 Mac 的正常 MCP 流水对照在 4 个对话中各运行 256 张单。两版都核对了最后两条命令的输出标识和最终验收。总耗时 48.56 → 48.96 s，worker CPU 2.136 → 2.120 s，峰值 RSS 125.4 → 126.1 MiB。每张夹具单持续输出约 0.9 s，这批的整体吞吐与内存接近基线。
 
 另以 64 张单开启 V8 CPU 采样，合并后样本中耗时最高的函数仍是事务提交路径。Mac 真实 Codex CLI 0.172.0 的写入任务按要求汇总并写入文件，回传后核对内容并验收。
+
+### 原生会话恢复
+
+e9c5cfe 将恢复查询从每页拉取 20 个完整轮次改为先取最新的一轮。需要再往前追溯时，用摘要定位已保存的原轮 ID 或任务标识，再取该轮的原始条目。成功命令和 MCP 调用的历史输出可延后读取。正在运行的命令仍交给原恢复机制追踪。摘要找不到标识时检查完整记录，旧版接口也走相同的兼容路径。 [Codex App Server 历史分页](https://learn.chatgpt.com/docs/app-server#list-thread-turns)
+
+Mac Node 26.12.1，两个版本交替运行五次，每次每个场景取 41 个样本。长会话夹具含 64 轮，每轮保留约 70 KiB 命令输出。表中的时间是各次分位数的中位数，覆盖 JSON 编解码和 Relay 定位。
+
+| 场景 | 历史 RPC 次数 | 响应字节 | P50 / P95 / P99，毫秒 |
+| --- | ---: | ---: | ---: |
+| 单轮短历史 | 1 → 1 | 441 → 441 | 0.004 / 0.010 / 0.013 → 0.004 / 0.007 / 0.013 |
+| 长会话恢复最新轮 | 1 → 1 | 1,534,787 → 80,324 | 1.215 / 1.435 / 2.150 → 0.061 / 0.110 / 0.246 |
+| 长会话恢复较早轮次 | 3 → 3 | 4,604,328 → 107,182 | 4.997 / 5.410 / 5.763 → 0.160 / 0.202 / 0.211 |
+| 较早轮次的启动回执丢失 | 3 → 3 | 4,604,328 → 107,182 | 4.990 / 5.247 / 5.301 → 0.154 / 0.191 / 0.201 |
+| 恢复最新轮仍运行的命令 | 1 → 1 | 1,527,750 → 73,287 | 1.900 / 1.986 / 2.014 → 0.094 / 0.131 / 0.147 |
+| 历史确实缺少原轮 | 4 → 6 | 4,911,301 → 4,930,593 | 5.470 / 5.723 / 5.753 → 6.283 / 6.894 / 7.203 |
+
+较早轮次恢复的响应量缩小约 43 倍。历史确实缺失时，先筛查摘要再回读完整历史，多两次请求。基准核对了同轮 ID、状态、完整结论和活动命令。通过 Mac 本机以及模拟 SSH 入口执行了回执丢失、过程重启和同会话续跑回归。
+
+实际 Codex CLI 0.172.0 通过正常派单和三次续跑生成原生历史，模型响应来自隔离的本地夹具。两个版本重开同一原生线程，通过原任务标识找回第一轮的完整证据。首轮命令输出为 64 KiB 时，恢复响应正文合计 72,108 → 5,567 B。使用短文件复验时为 4,075 → 5,567 B。两组单次本机耗时分别为 1.76 → 3.65 ms 和 2.12 → 2.68 ms。较早轮次用三次请求代替一次，长输出节省带宽，短历史的请求成本更高。用 `--fixture-bytes 0` 复现短文件。两套 Node 版本均通过 236 项单测、50 组端到端回归及 3 项预期跳过。Arch 的真实 SSH 恢复仍待主机上线复验。
+
+本轮首轮提示词消融使用同一 CLI、Sol 模型配置与隔离供应商，两组各两张任务。关闭三组多代理开关或关闭插件、应用与记忆后，首轮请求均为 79,052 B。仅关掉暂停工具时为 78,524 B。保持当前默认能力。另用安装版 CLI 测了只注入程序记录而不开模型轮次的路线。记录写入 rollout，重启后原生列表仍找不到该标题，暂未用于需要原生会话的派单。
 
 ### 查找原对话的任务
 

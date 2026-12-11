@@ -141,7 +141,8 @@ def serve(workspace, encoding, requests, errors):
     return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 
 
-def run(checkout, model, count, encoding, disable_cli_feature, builtin_provider, input_snapshots):
+def run(checkout, model, count, encoding, disable_cli_feature, builtin_provider, input_snapshots,
+        followups=0, input_bytes=0):
     checkout = checkout.resolve()
     probe.ROOT = checkout
     cli = shutil.which("codex")
@@ -149,7 +150,11 @@ def run(checkout, model, count, encoding, disable_cli_feature, builtin_provider,
         raise RuntimeError("Codex CLI is missing from PATH")
     home = probe.TEMP / "isolated-codex"
     home.mkdir()
-    (probe.PROJECT / "input.txt").write_text(MARKER + "\n")
+    content = MARKER + "\n"
+    if input_bytes > len(content):
+        line = "fixture diagnostic output\n"
+        content += (line * (input_bytes // len(line) + 1))[:input_bytes - len(content)]
+    (probe.PROJECT / "input.txt").write_text(content)
     requests, errors = [], []
     with serve(probe.PROJECT, encoding, requests, errors) as server:
         endpoint = f"http://127.0.0.1:{server.server_port}/v1"
@@ -191,6 +196,14 @@ def run(checkout, model, count, encoding, disable_cli_feature, builtin_provider,
                 if detail["status"] != "review" or detail["result"].get("evidence") != MARKER:
                     raise AssertionError((detail["result"], errors))
                 assert client.accept(task["id"])["status"] == "done"
+                for _ in range(followups):
+                    start = len(probe.messages())
+                    client.control(task["id"], "resume", "复核原有标识和已读取的证据。", resumeIntent="followup")
+                    probe.notice(task["id"], start, timeout=25)
+                    resumed = client.inspect(task["id"])
+                    assert resumed["threadId"] == detail["threadId"] and resumed["status"] == "review"
+                    assert resumed["result"]["evidence"] == MARKER, resumed
+                    assert client.accept(task["id"])["status"] == "done"
         finally:
             if client:
                 client.close()
@@ -199,7 +212,9 @@ def run(checkout, model, count, encoding, disable_cli_feature, builtin_provider,
                 worker.wait(timeout=12)
             server.shutdown()
             listener.join(timeout=2)
-    expected_sources = (["input-snapshot"] if input_snapshots else ["read-required", "tool-output"]) * count
+    first_sources = ["input-snapshot"] if input_snapshots else ["read-required", "tool-output"]
+    reused_evidence = "input-snapshot" if input_snapshots else "tool-output"
+    expected_sources = (first_sources + [reused_evidence] * followups) * count
     sources = [request["fixtureEvidenceSource"] for request in requests]
     assert not errors and sources == expected_sources, (sources, errors)
     return {"revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip(),
