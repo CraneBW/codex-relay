@@ -308,6 +308,13 @@ test('output checkpoints preserve changed metadata, exact output and later hando
   assert.equal(saved().commands[0].output, '初始\0\ud800\n第一段\n第二段');
   assert.equal(saved().goal, record.goal);
 
+  // The legacy member order has no suffix at the saved UTF-8 offset.
+  store.db.prepare('UPDATE tasks SET body=? WHERE id=?')
+    .run(JSON.stringify({ updated:record.updated, ...record }), record.id);
+  store.appendCommandOutput(record, command, '\n从原有记录重新建立检查点');
+  flush();
+  assert.equal(saved().commands[0].output, command.output);
+
   store.appendCommandOutput(record, command, '\n第三段');
   record.current = '最新模型进度';
   record.usage = { inputTokens:25 };

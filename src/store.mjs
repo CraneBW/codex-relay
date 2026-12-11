@@ -159,7 +159,8 @@ export class Store {
   #syncMode = 'FULL';
   #previewBatches = new Map();
   #previewFailures = new Map();
-  #previewPrefixes = new WeakMap();
+  #previewOffsets = new WeakMap();
+  #utf8Checkpoints;
   #persisted = new WeakMap();
   #diffs = new WeakMap();
   #patchSources = new Map();
@@ -182,6 +183,7 @@ export class Store {
   #ordered;
   #boardCache;
   #upsertTask;
+  #updatePreview;
   #upsertDiff;
   #deleteDiff;
   #deleteNotices;
@@ -195,6 +197,7 @@ export class Store {
     const concurrency = Number(process.env.CODEX_RELAY_MAX_CONCURRENT);
     this.maxConcurrent = Number.isSafeInteger(concurrency) && concurrency > 0 ? concurrency : 10;
     initializeSchema(this.db);
+    this.#utf8Checkpoints = this.db.prepare('PRAGMA encoding').get().encoding === 'UTF-8';
     this.pruneAdoptionBindings();
     this.tasks = new Map();
     const localPaths = new Map();
@@ -411,19 +414,28 @@ export class Store {
     return { ...details, ...task };
   }
 
-  #checkpoint(task, live, streaming) {
-    if (!streaming || !Array.isArray(task.commands) || task.command !== task.commands.at(-1)) {
-      this.#previewPrefixes.delete(live);
-      return checkpointBody(task);
+  #writeCheckpoint(task, live, streaming = false) {
+    let offset, body;
+    if (streaming && this.#utf8Checkpoints && Array.isArray(task.commands) && task.command === task.commands.at(-1)) {
+      const previous = this.#previewOffsets.get(live);
+      const suffix = ',"updated":' + JSON.stringify(task.updated) + ',"commands":' + JSON.stringify(task.commands) + '}';
+      // Keep the unchanged UTF-8 prefix in SQLite. Offsets are learned only by
+      // a committed preview and the member boundary must still match on use.
+      if (previous !== undefined && (this.#updatePreview ??= this.db.prepare(`
+        UPDATE tasks SET body=CAST(substr(CAST(body AS BLOB),1,?) AS TEXT) || ?
+        WHERE id=? AND substr(CAST(body AS BLOB),?+1,length(',"updated":'))=CAST(',"updated":' AS BLOB)
+      `)).run(previous, suffix, task.id, previous).changes) return;
+      const prefix = JSON.stringify({ ...task, updated:undefined, command:undefined, commands:undefined }).slice(0, -1);
+      offset = Buffer.byteLength(prefix);
+      body = prefix + suffix;
+    } else {
+      body = checkpointBody(task);
     }
-    let prefix = this.#previewPrefixes.get(live);
-    if (prefix === undefined) {
-      // stdout changes only the retained commands. Leave their JSON at the end of
-      // the existing record so unchanged task metadata can be reused.
-      prefix = JSON.stringify({ ...task, updated:undefined, command:undefined, commands:undefined }).slice(0, -1);
-      this.#previewPrefixes.set(live, prefix);
-    }
-    return prefix + ',"updated":' + JSON.stringify(task.updated) + ',"commands":' + JSON.stringify(task.commands) + '}';
+    this.#previewOffsets.delete(live);
+    (this.#upsertTask ??= this.db.prepare(
+      'INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET origin=excluded.origin, request_key=excluded.request_key, body=excluded.body'
+    )).run(task.id, task.origin, task.requestKey, body);
+    return offset;
   }
 
   #rememberCommit(task) {
@@ -473,11 +485,12 @@ export class Store {
 
     // The runner and its command callbacks retain these live objects. Publish only
     // after the whole transaction commits, before waking any board or notice reader.
-    for (const { live, task, diffSource, message } of written) {
+    for (const { live, task, diffSource, message, previewOffset } of written) {
       for (const key of Object.keys(live)) if (!Object.hasOwn(task, key)) delete live[key];
       Object.assign(live, task);
       this.#cancelPreview(task.id);
       this.#publishDiff(live, diffSource);
+      if (previewOffset !== undefined) this.#previewOffsets.set(live, previewOffset);
       this.#compactHistory(live);
       this.tasks.set(task.id, live);
       this.#indexChange(live, !!message);
@@ -518,16 +531,14 @@ export class Store {
           entry.actor ?? (entry.speaker === 'Astra Max' ? 'astra' : 'main'), Number(!!entry.amend));
     }
     const diffSource = this.#writeDiff(task);
-    (this.#upsertTask ??= this.db.prepare(
-      'INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET origin=excluded.origin, request_key=excluded.request_key, body=excluded.body'
-    )).run(task.id, task.origin, task.requestKey, this.#checkpoint(task, live, streaming && diffSource === undefined));
+    const previewOffset = this.#writeCheckpoint(task, live, streaming && diffSource === undefined);
     if (!streaming) {
       (this.#deleteNotices ??= this.db.prepare('DELETE FROM notices WHERE task_id=? AND (id IS NOT ? OR status<>?)'))
         .run(task.id, task.noticeId ?? null, task.status);
     }
     const signalTask = previous?.status !== task.status || previous?.noticeId !== task.noticeId ||
       previous?.origin !== task.origin || previous?.delegateOrigin !== task.delegateOrigin;
-    return { live, task, diffSource, message, signalTask, signalNotice:notice || noticeState || invalidatedNotice };
+    return { live, task, diffSource, message, previewOffset, signalTask, signalNotice:notice || noticeState || invalidatedNotice };
   }
 
   pruneAdoptionBindings() {
@@ -603,9 +614,6 @@ export class Store {
       const updateNotice = this.db.prepare(
         'UPDATE notices SET origin=?, delivered=0, attempts=0, retry_at=0 WHERE task_id=? AND id=? AND status=?'
       );
-      const upsert = this.#upsertTask ??= this.db.prepare(
-        'INSERT INTO tasks VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET origin=excluded.origin, request_key=excluded.request_key, body=excluded.body'
-      );
       for (const task of tasks) {
         snapshots.push([task, {
           origin: task.origin, originalOrigin: task.originalOrigin, adoptedAt: task.adoptedAt,
@@ -650,7 +658,7 @@ export class Store {
         }
         const draft = this.#writeSnapshot(task);
         diffSources.set(task.id, this.#writeDiff(draft));
-        upsert.run(task.id, task.origin, task.requestKey, this.#checkpoint(draft, task, false));
+        this.#writeCheckpoint(draft, task);
       }
       this.db.exec('COMMIT');
     } catch (error) {
@@ -680,7 +688,7 @@ export class Store {
   }
 
   preview(task) {
-    this.#previewPrefixes.delete(task);
+    this.#previewOffsets.delete(task);
     this.#queuePreview(task);
   }
 
@@ -769,7 +777,7 @@ export class Store {
 
   log(task, kind, text) {
     if (!text) return;
-    this.#previewPrefixes.delete(task);
+    this.#previewOffsets.delete(task);
     if (!task.events && this.#history.has(this.tasks.get(task.id))) task.events = this.#readHistory(task).events;
     (task.events ??= []).push({ time: now(), kind, text: clip(text) });
     if (task.events.length > 36) task.events.shift();
