@@ -1,11 +1,14 @@
 export const sol = 'gpt-6.2-sol';
-export const astra = 'gpt-6.2-astra';
+export const astra = 'gpt-6.3-astra';
+export const astra62 = 'gpt-6.2-astra';
 export const luna = 'gpt-6-luna';
 export const terra = 'gpt-6.1-terra';
-const modelNames = new Map([[astra, 'Astra Max'], [sol, 'Sol'], [terra, 'Terra'], [luna, 'Luna']]);
+const modelNames = new Map([[astra, 'Astra 6.3'], [astra62, 'Astra 6.2'], [sol, 'Sol'], [terra, 'Terra'], [luna, 'Luna']]);
 export const modelName = id => modelNames.get(id) || id;
-export const codingModels = [luna, terra, sol, astra];
-export const efforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+export const discussionModels = [astra, astra62];
+export const codingModels = [luna, terra, sol, ...discussionModels];
+export const efforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+export const discussionEfforts = ['max', ...efforts.filter(level => level !== 'max')];
 export const permissions = ['default', 'auto', 'full'];
 export const sandboxModes = ['read-only', 'workspace-write', 'danger-full-access'];
 export const approvalPolicies = ['untrusted', 'on-request', 'never'];
@@ -17,6 +20,24 @@ export const routes = {
   exceptional: { model: sol, effort: 'max' },
 };
 export const difficulties = Object.keys(routes);
+
+export const supportsUltra = model => model === terra || model === astra;
+
+function checkedEffort(model, effort) {
+  if (!efforts.includes(effort)) throw Error('不支持的思考等级。');
+  if (effort === 'persistent' && model !== astra) throw Error('persistent 仅适用于 ' + astra + '。');
+  if (effort === 'ultra' && !supportsUltra(model)) throw Error(model + ' 的思考等级最高为 max。');
+  return effort;
+}
+
+export function discussionProfile(args, previous) {
+  if (args.difficulty !== undefined) throw Error('Astra 讨论不接受编码难度，请用 effort 选择思考等级。');
+  const model = args.model ?? previous?.model ?? astra;
+  if (!discussionModels.includes(model)) throw Error('讨论仅支持 Astra 模型。');
+  const effort = checkedEffort(model, args.effort ?? previous?.effort ?? 'max');
+  return { model, effort, difficulty:null };
+}
+
 export function codingProfile(difficulty, effort, previous, model) {
   const requested = difficulty ?? previous?.difficulty ?? 'standard';
   const level = requested === 'complex' ? 'standard' : requested;
@@ -26,9 +47,7 @@ export function codingProfile(difficulty, effort, previous, model) {
   const selected = model ?? retained?.model ?? defaults.model;
   const depth = effort ?? retained?.effort ?? defaults.effort;
   if (!codingModels.includes(selected)) throw Error('不支持的编码模型。');
-  if (!efforts.includes(depth)) throw Error('不支持的思考等级。');
-  if (depth === 'ultra' && selected !== terra) throw Error(selected + ' 的思考等级最高为 max。');
-  return { model:selected, effort:depth, difficulty:level };
+  return { model:selected, effort:checkedEffort(selected, depth), difficulty:level };
 }
 
 export function sessionPermission({ mode, permission, sandbox, approvalPolicy }, previous) {

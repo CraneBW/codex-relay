@@ -1,10 +1,10 @@
-import { astra, difficulties, luna, modelName, sol, terra } from '../models.mjs';
+import { difficulties, discussionModels, luna, modelName, sol, terra } from '../models.mjs';
 import {
   $, difficultyLabels, el, formatCount, formatDuration, formatPercent, formatTokens, interrupted, labels,
   modelClass, patch, running, setText, statusLabel, svg,
 } from './ui.mjs';
 
-const models = [astra, sol, terra, luna];
+const models = [...discussionModels, sol, terra, luna];
 const keysWithExtras = (keys, data) => [...keys, ...Object.keys(data).filter(key => !keys.includes(key))];
 const modelLabel = id => !id || id === 'unknown' ? '未知模型' : modelName(id);
 const tokenFields = [

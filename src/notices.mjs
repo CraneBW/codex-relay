@@ -4,6 +4,7 @@ import { checkContext } from './context.mjs';
 import { routeUnavailable, sendNotice } from './notice-transport.mjs';
 import { hostGuide } from './prompt-scope.mjs';
 import { scheduledNotice } from './store-schema.mjs';
+import { astraSpeaker } from './discussion.mjs';
 
 const current = (task, notice) => task?.noticeId === notice.id && task.status === notice.status;
 const maxConcurrent = 4;
@@ -33,7 +34,7 @@ function noticeText(task, notice, grouped = false) {
   const review = notice.status === 'review';
   const discussion = task.kind === 'discussion';
   const delegated = !!task.delegateOrigin;
-  const speaker = discussion ? 'Astra Max' : 'Codex';
+  const speaker = discussion ? astraSpeaker(task) : 'Codex';
   const subject = speaker + (review ? discussion ? ' 已回应' : ' 已交付' : ' 遇到阻塞');
   const action = review && !delegated ? 'review' : 'acknowledge';
   const inspect = grouped ? action : `relay_inspect(${action}: true)`;

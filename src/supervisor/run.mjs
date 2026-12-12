@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Codex, discussionInstructions, discussionSchema, instructions, outcome, resultSchema } from '../codex.mjs';
-import { astra, sol, terra } from '../models.mjs';
+import { discussionProfile, sol, supportsUltra } from '../models.mjs';
 import { clip, tail } from '../store.mjs';
 import { recordDiff, recordFileChanges } from '../diffs.mjs';
 import { runWorktreeJob } from '../worktree-job.mjs';
@@ -67,8 +67,10 @@ export const execution = {
       if (t.intent || run.fallbackStop) return;
       if (t.host) cwd = t.executionCwd = rpc.cwd;
       const discussion = t.kind === 'discussion';
-      const model = t.model = discussion ? astra : t.model || sol;
-      if (discussion || (model !== terra && t.effort === 'ultra')) t.effort = 'max';
+      // Only legacy checkpoints may contain ultra on a model capped at max.
+      if (t.effort === 'ultra' && !supportsUltra(t.model)) t.effort = 'max';
+      if (discussion) Object.assign(t, discussionProfile({}, t));
+      const model = t.model ??= sol;
       const { permission, sandbox, approvalPolicy } = taskPermission({}, t.mode, discussion, t);
       const opts = { cwd, model, approvalPolicy, sandbox,
         config: { model_reasoning_effort: t.effort,

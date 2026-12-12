@@ -13,7 +13,7 @@ export function createRpcServer({ supervisor, store, notices, runtime, sockets, 
       for (const controller of active.values()) controller?.abort();
     });
     async function respond({ id, method: wireMethod, args = {}, compact }, legacy) {
-      const method = typeof wireMethod === 'string' ? wireMethod.replace(/^v(?:[2-9]|1[01])\//, '') : wireMethod;
+      const method = typeof wireMethod === 'string' ? wireMethod.replace(/^v(?:[2-9]|1[0-2])\//, '') : wireMethod;
       const controller = (method === 'board' && args?.revision || method === 'desktopWait') ? new AbortController() : null;
       active.set(id, controller);
       let response;

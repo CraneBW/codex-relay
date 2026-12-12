@@ -7,7 +7,7 @@
 ## 派单与续跑
 
 - 写明目标、范围、必要证据与通过条件。新任务用稳定的 `requestKey`，重试沿用首次参数。纯阅读用 `read`，有写入用 `write`。模板用 `template`，需要查预设时用 `relay_templates`。
-- 简单修改用 `simple`，需要实际点击、填表或截图验收用 `browser`，常规开发用 `standard`，复杂排障用 `hard`，极高代价用 `exceptional`。执行路径和验收明确时可降低模型或 effort，例如用 Sol 的 `low` 或 `medium`。用户明确要求原生 `/goal` 时传 `goalMode: true`。
+- 简单修改用 `simple`，需要实际点击、填表或截图验收用 `browser`，常规开发用 `standard`，复杂排障用 `hard`，极高代价用 `exceptional`。执行路径和验收明确时可降低模型或 effort，例如用 Sol 的 `low` 或 `medium`。指定 Astra 派单时优先用 `model: 'gpt-6.3-astra'`。用户明确要求原生 `/goal` 时传 `goalMode: true`。
 - 本机沿用当前项目。SSH 用发起端已配置的 `host` 别名和目标机绝对 `cwd`，交付标明 `host:路径`。优先复用已知位置。续跑按原 ID 保持主机、目录和原生会话，已验收任务也可追问。
 - 运行中用 `steer` 补充。回执丢失用 `resumeIntent: 'recover'` 核对原轮，有新要求时用 `followup`，把新增问题和必要材料写进 `note`。宿主流程、审核指南及包含它的历史留在主对话。
 - 默认按模式选择沙盒并按需审批，两种模式默认联网。按授权选最小权限。超出授权的审批请求用 `ask_user`，取得确认后再 `resume`。免审批、解除沙盒或覆盖审批均须相应授权。
@@ -27,7 +27,7 @@
 
 ## Astra 讨论与接管
 
-- `relay_discuss` 提供问题、当前判断、必要材料和约束，允许保留分歧。有实施需求时按授权另派编码任务。主对话开始审核才用 `relay_inspect(review: true)` 读取本轮审核提示，再用 `accept` 写独立结论或 `resume` 追问。
+- `relay_discuss` 提供问题、当前判断、必要材料和约束，允许保留分歧。新讨论默认 Astra 6.3，优先用 `max`。首轮和追问均可指定 `effort`，追问省略时沿用上一轮。有实施需求时按授权另派编码任务。主对话开始审核才用 `relay_inspect(review: true)` 读取本轮审核提示，再用 `accept` 写独立结论或 `resume` 追问。
 - 委托用 `delegate: 'subagent'`，已知直系子代理可用 `delegateOrigin`。给 `self` 子代理任务 ID、目标、约束、材料和交付要求，模型设为 `inherit`。子代理 `claim` 后讨论，用 `schedule` 的 `TimerCondition: 'any'` 等待，再以 `handover` 回传结论、证据和分歧。只有主对话可再派子代理、验收和取消。主对话可 `handover` 收回任务，或用 `resume(delegate: 'subagent')` 指定追问并让子代理重新认领。
 - 用户在同一项目的新对话明确要求查看或接手旧任务时才用 `relay_adopt`。接手原对话用 `scope: 'conversation'`，多候选按会话标题确认后传 `sourceTitle`。点名接手单项用 `id`。后续通知和原事件移交给新对话，任务沿原执行会话继续，已结束任务列为历史。
 

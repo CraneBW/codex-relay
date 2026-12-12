@@ -1,4 +1,4 @@
-import { astra, luna, modelName, sol, terra } from '../models.mjs';
+import { discussionModels, luna, modelName, sol, terra } from '../models.mjs';
 
 const relayHost = globalThis.document?.documentElement?.dataset?.relayHost;
 export const hostLabel = { dsh:'DSH', 'codex-desktop':'Codex 桌面' }[relayHost] ?? '反重力';
@@ -14,7 +14,7 @@ export const queueLabels = {
   upstream: '等待上游验收', upstream_blocked: '上游遇到阻塞', upstream_cancelled: '上游已取消', write_lock: '等待目录写锁',
   awaiting_delegate: '等待子代理认领', concurrency: '等待并发槽位',
 };
-const modelTones = new Map([[astra, 'astra'], [sol, 'sol'], [terra, 'terra'], [luna, 'luna']]);
+const modelTones = new Map([...discussionModels.map(id => [id, 'astra']), [sol, 'sol'], [terra, 'terra'], [luna, 'luna']]);
 export const taskLabel = task => task.nodeLabel || task.title;
 export function statusLabel(task) {
   if (task.kind === 'discussion' && task.status === 'review') return task.delegateOrigin ? '待子代理回应' : '待主对话定夺';

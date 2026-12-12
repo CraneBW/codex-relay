@@ -7,7 +7,7 @@ import { inside, realWorkspacePath, worktreesPath } from './paths.mjs';
 import { removeWorktree } from './worktrees.mjs';
 import { templateSnapshot } from './templates.mjs';
 import { orderTasks } from './board-order.mjs';
-import { acceptedDiscussionConclusion } from './discussion.mjs';
+import { acceptedDiscussionConclusion, discussionActor } from './discussion.mjs';
 import { criticalBusyTimeout, initializeSchema, iterateRows } from './store-schema.mjs';
 
 export const terminal = new Set(['done', 'cancelled']);
@@ -16,7 +16,7 @@ const choiceHash = label => createHash('sha256').update(label).digest('hex');
 const defaultDiscussionLimit = 8;
 const maxDiscussionLimit = 100;
 const archivedSummaryLimit = 100;
-const discussionColumns = "message_key AS messageKey, speaker, body, at, CASE WHEN speaker='Astra Max' THEN 'astra' ELSE actor END AS actor";
+const discussionColumns = "message_key AS messageKey, speaker, body, at, CASE WHEN speaker GLOB 'Astra *' THEN 'astra' ELSE actor END AS actor";
 const previewFlushDelays = [250, 1000, 4000];
 const historyFields = ['goal', 'prompt', 'events', 'commands', 'command', 'result'];
 export const clip = (value, size = 2400) => String(value ?? '').slice(0, size);
@@ -540,7 +540,7 @@ export class Store {
       this.db.prepare(`INSERT INTO discussion_messages(task_id,message_key,speaker,body,at,actor) VALUES(?,?,?,?,?,?)
         ON CONFLICT(task_id,message_key) DO UPDATE SET body=excluded.body WHERE ?`)
         .run(task.id, entry.key, entry.speaker, clip(entry.text, 16000), task.updated,
-          entry.actor ?? (entry.speaker === 'Astra Max' ? 'astra' : 'main'), Number(!!entry.amend));
+          discussionActor(entry), Number(!!entry.amend));
     }
     const diffSource = this.#writeDiff(task);
     const previewOffset = this.#writeCheckpoint(task, live, streaming && diffSource === undefined);

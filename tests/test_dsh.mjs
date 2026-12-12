@@ -112,9 +112,10 @@ test('DSH dispatches in its session workspace and returns delivery and blockers 
   assert.equal(accepted.status, 'done');
   assert.equal(accepted.id, task.id);
   assert.equal(accepted.result, undefined);
-  await call('control', { id:task.id, action:'resume', note:'QUICK check again' });
+  await call('control', { id:task.id, action:'resume', note:'QUICK check again', model:'gpt-6.3-astra', effort:'max' });
   await until(() => first.messages.length === 2);
   const resumed = await call('inspect', { id:task.id });
+  assert.deepEqual([resumed.model, resumed.effort], ['gpt-6.3-astra', 'max']);
   assert.equal(resumed.threadId, review.threadId);
   assert.equal(resumed.sessionName, review.sessionName);
   assert.notEqual(resumed.noticeId, review.noticeId);

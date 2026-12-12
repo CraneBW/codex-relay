@@ -69,12 +69,15 @@ test('Codex desktop wakes the signed original conversation with review and block
   }
   const args = (input, session, permission) => hook('PreToolUse',input,session,permission).hookSpecificOutput.updatedInput;
   const call = (name, args) => client.callTool({ name:'relay_' + name, arguments:args });
-  const spec = { title:'Community test', requestKey:'community-test', goal:'HOLD', mode:'read' };
+  const spec = { title:'Community test', requestKey:'community-test', goal:'HOLD', mode:'read',
+    model:'gpt-6.3-astra', effort:'high' };
   assert.equal((await call('dispatch',spec)).isError,true);
   assert.equal((await call('dispatch',{ ...args({ ...spec, mode:'write' },owner,'plan'), desktopReadOnly:false })).isError,true);
   const dispatched = await call('dispatch',args(spec));
   assert.equal(dispatched.isError,undefined);
   assert.equal(dispatched.structuredContent.executionCwd, project);
+  assert.equal(dispatched.structuredContent.model, spec.model);
+  assert.equal(dispatched.structuredContent.effort, spec.effort);
   assert.equal(dispatched.structuredContent.usage, undefined);
   assert.deepEqual(JSON.parse(dispatched.content[0].text), dispatched.structuredContent);
   const id = dispatched.structuredContent.id;

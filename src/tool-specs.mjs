@@ -25,7 +25,7 @@ export const discussionWindow = {
     .describe('从最新发言向前跳过的条数，默认 0。'),
 };
 const codingRoutes = 'simple=Luna/low，browser=Terra/medium（实际浏览器操作），standard=Sol/high（默认），hard=Sol/xhigh，exceptional=Sol/max。';
-const effortLimit = 'Terra 可用 ultra，Luna、Sol 和 Astra 最高 max。';
+const effortLimit = 'ultra 适用于 Terra 和 Astra 6.3，persistent 仅限 Astra 6.3。';
 const sessionPermissions = {
   permission: z.enum(permissions).optional().describe('default 按模式选沙盒并按需审批。auto 保留沙盒并免审批。full 解除沙盒与审批限制。auto/full 需授权，read 禁用 full。默认联网。'),
   sandbox: z.enum(sandboxModes).optional().describe('单独覆盖沙盒。read 仅用 read-only。'),
@@ -53,7 +53,7 @@ export const relayTools = {
       ...execution, mode: z.enum(['read','write']).optional().describe('read 只读。默认 write，使用工作区写入与写锁。'),
       worktree: z.boolean().optional().describe('本机 write 从当前 Git HEAD 建独立副本，验收默认合入。'),
       difficulty: z.enum(difficulties).optional().describe(codingRoutes),
-      model: z.enum(codingModels).optional().describe('覆盖 difficulty 的默认模型。'),
+      model: z.enum(codingModels).optional().describe('覆盖难度的默认模型。选 Astra 时优先 gpt-6.3-astra。'),
       effort: z.enum(efforts).optional().describe('覆盖 difficulty 的默认思考等级。' + effortLimit), ...sessionPermissions, ...timeouts, ...graph, ...notification,
     },
   },
@@ -88,8 +88,8 @@ export const relayTools = {
       note: z.string().max(10000).optional(), expectedNotice: z.string().uuid().optional().describe('当前通知事件 ID。'),
       include:reportSections.describe('默认仅回执，可附加详情。'),
       difficulty: z.enum(difficulties).optional().describe('编码 resume 可换档，省略沿用。' + codingRoutes),
-      model: z.enum(codingModels).optional().describe('编码 resume 可单独覆盖。省略沿用，换档时按新档。讨论固定 Astra。'),
-      effort: z.enum(efforts).optional().describe('编码 resume 可单独覆盖。省略沿用，换档时按新档。' + effortLimit + '讨论固定 max。'),
+      model: z.enum(codingModels).optional().describe('resume 省略沿用，改难度时按新难度。讨论仅限 Astra。'),
+      effort: z.enum(efforts).optional().describe('resume 省略沿用，改难度时按新难度。讨论优先 max。' + effortLimit),
       notifyGroup: notifyGroup.describe('resume 省略沿用，null 独立回传。'),
       ...sessionPermissions,
       permission:sessionPermissions.permission.describe('仅 resume。给定预设时按预设补全权限，省略则沿用。auto/full 需授权，只读禁止 full。'),

@@ -1,11 +1,15 @@
 import { button, el, hostLabel, interrupted, patch, plainPreview, queueText, stateBadge, statusLabel, time, withKeys } from './ui.mjs';
 import { field, handoffEntry, hasText, interruption, section, taskOverviewEntry } from './content.mjs';
 import { prose } from './markdown.mjs';
-import { acceptedDiscussionConclusion } from '../discussion.mjs';
+import { acceptedDiscussionConclusion, astraSpeaker, discussionActor } from '../discussion.mjs';
 
-const speakers = { main:`${hostLabel} · 主对话`, subagent:`${hostLabel} · 子代理`, astra:'Astra Max' };
-const actorOf = message => Object.hasOwn(speakers, message.actor) ? message.actor : message.speaker === 'Astra Max' ? 'astra' : 'main';
-const speakerBadge = actor => el('span', speakers[actor], `model-badge model-${actor}`);
+const speakers = { main:`${hostLabel} · 主对话`, subagent:`${hostLabel} · 子代理`, astra:'Astra' };
+function actorOf(message) {
+  const actor = discussionActor(message);
+  return Object.hasOwn(speakers, actor) ? actor : 'main';
+}
+const speakerName = (actor, speaker) => actor === 'astra' && speaker ? speaker : speakers[actor];
+const speakerBadge = (actor, speaker) => el('span', speakerName(actor, speaker), `model-badge model-${actor}`);
 const letters = new Intl.NumberFormat('zh-CN');
 const characters = text => [...text.replace(/\s/g, '')].length;
 
@@ -28,21 +32,21 @@ export function getRounds(task) {
   return { rounds, final, capped:task.discussionTruncated ?? messages.length >= 8, count:replies.length };
 }
 
-function speakerCard(actor, at) {
+function speakerCard(actor, speaker, at) {
   const article = el('article', null, `message speaker-${actor}`);
   article.dataset.scrollAnchor = '';
   const head = el('header', null, 'message-head');
-  head.append(speakerBadge(actor));
+  head.append(speakerBadge(actor, speaker));
   if (at) head.append(time(at));
   article.append(head);
   return article;
 }
 
 function messageBody(message, repeated = false) {
-  const article = speakerCard(actorOf(message), message.at);
+  const article = speakerCard(actorOf(message), message.speaker, message.at);
   if (repeated) {
     const source = el('details', null, 'message-source');
-    source.append(el('summary', '查看 Astra Max 原始发言'), prose(message.body));
+    source.append(el('summary', '查看原始发言'), prose(message.body));
     article.append(source);
   } else article.append(prose(message.body));
   return article;
@@ -52,17 +56,17 @@ function consensusEntry(task, final, showEmpty) {
   const entries = [];
   if (final) entries.push(['consensus', final, closing => {
     const actor = actorOf(closing);
-    const root = section(actor === 'main' ? '主对话最终定论' : speakers[actor] + ' 的结论', 'consensus');
+    const root = section(actor === 'main' ? '主对话最终定论' : speakerName(actor, closing.speaker) + ' 的结论', 'consensus');
     root.append(messageBody(closing));
     return root;
   }]);
   const result = task.result;
   if ([result?.summary, result?.disagreement, result?.evidence, result?.next].some(hasText)) {
-    entries.push([final ? 'discussion-outcome' : 'consensus', result, outcome => {
+    entries.push([final ? 'discussion-outcome' : 'consensus', [result, astraSpeaker(task)], ([outcome, speaker]) => {
       // Relay also records operational interruptions in result. Astra replies use the discussion schema.
       const interruptedRun = outcome.outcome === 'blocked' && outcome.disagreement === undefined;
-      const root = section(interruptedRun ? '讨论中断记录' : 'Astra Max 的本轮意见', 'consensus');
-      const body = interruptedRun ? root : speakerCard('astra');
+      const root = section(interruptedRun ? '讨论中断记录' : speaker + ' 的本轮意见', 'consensus');
+      const body = interruptedRun ? root : speakerCard('astra', speaker);
       if (hasText(outcome.summary)) body.append(prose(outcome.summary));
       field(body, '核心分歧', outcome.disagreement);
       field(body, '关键依据', outcome.evidence);
@@ -96,12 +100,12 @@ function progressEntry(task, count, capped) {
 function roundEntry(round, preferences) {
   const update = (root, value) => {
     const { number, windowed, messages, repeated } = value;
-    const actors = [...new Set(messages.map(([, message]) => actorOf(message)))];
+    const actors = new Map(messages.map(([, message]) => [actorOf(message), message.speaker]));
     const first = messages[0][1];
     const last = messages.at(-1)[1];
     const count = letters.format(messages.reduce((sum, [, message]) => sum + characters(message.body), 0));
     const heading = el('span', null, 'round-heading');
-    heading.append(el('strong', `${windowed ? '本段' : ''}第 ${number} 轮`), ...actors.map(speakerBadge),
+    heading.append(el('strong', `${windowed ? '本段' : ''}第 ${number} 轮`), ...Array.from(actors, ([actor, speaker]) => speakerBadge(actor, speaker)),
       el('span', `${count} 字`, 'count'), time(last.at));
     const preview = el('span', plainPreview(first.body, 135), 'round-preview');
     root.querySelector('summary').replaceChildren(heading, preview);

@@ -95,7 +95,7 @@ for raw in sys.stdin:
             send({"id":x["id"],"error":{"message":"fixture session missing"}})
             continue
         selected_model=p.get("model")
-        if selected_model not in ("gpt-6-luna","gpt-6.1-terra","gpt-6.2-sol","gpt-6.2-astra"): sys.exit(3)
+        if selected_model not in ("gpt-6-luna","gpt-6.1-terra","gpt-6.2-sol","gpt-6.2-astra","gpt-6.3-astra"): sys.exit(3)
         selected_effort=p["config"]["model_reasoning_effort"]
         thread_method=m
         thread_instructions=p.get("developerInstructions")
@@ -163,12 +163,15 @@ for raw in sys.stdin:
                   "nextCursor":str(end) if end < len(target['items']) else None})
     elif m=="turn/start":
         assert (p["model"],p["effort"])==(selected_model,selected_effort)
-        assert p["effort"] in ("low","medium","high","xhigh","max") or (selected_model=="gpt-6.1-terra" and p["effort"]=="ultra")
+        assert (p["effort"] in ("low","medium","high","xhigh","max") or
+                (selected_model=="gpt-6.1-terra" and p["effort"]=="ultra") or
+                (selected_model=="gpt-6.3-astra" and p["effort"] in ("ultra","persistent")))
         assert p["outputSchema"]["additionalProperties"] is False
         discussion = "disagreement" in p["outputSchema"]["properties"]
         if discussion:
-            assert selected_model == "gpt-6.2-astra"
-            assert (thread_permissions["sandbox"], thread_permissions["approvalPolicy"], selected_effort) == ("read-only", "on-request", "max")
+            assert selected_model in ("gpt-6.2-astra", "gpt-6.3-astra")
+            assert (thread_permissions["sandbox"], thread_permissions["approvalPolicy"]) == ("read-only", "on-request")
+            assert "Astra Max" not in thread_instructions
             assert permissions(p) == {"approvalPolicy": "on-request", "sandboxPolicy": {"type": "readOnly", "networkAccess": True}}
         text=p["input"][0]["text"]; turn={"id":str(uuid.uuid4()),"status":"inProgress","items":[{"type":"userMessage","content":p["input"]}]}
         recovered = "上轮中断" in text

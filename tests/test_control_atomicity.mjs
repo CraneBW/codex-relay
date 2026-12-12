@@ -553,7 +553,7 @@ for (const [name,fields,match] of [
 test('a failed discussion reply transaction retries the reply and its notice together', async t => {
   const f=fixture(t,Supervisor);
   environment(t,{CODEX_RELAY_CODEX:fileURLToPath(new URL('./fake_codex.py',import.meta.url)),RELAY_FIXTURE:f.dir});
-  f.store.db.exec(`CREATE TRIGGER fail_reply BEFORE INSERT ON discussion_messages WHEN NEW.speaker='Astra Max'
+  f.store.db.exec(`CREATE TRIGGER fail_reply BEFORE INSERT ON discussion_messages WHEN NEW.actor='astra'
     BEGIN SELECT RAISE(ABORT,'refuse discussion reply'); END`);
   try {
     const {id}=await f.dispatch('reply-checkpoint',{question:'QUICK discussion'},true);

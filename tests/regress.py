@@ -47,7 +47,8 @@ ENV["CODEX_RELAY_TEMPLATES"] = json.dumps({
                      "description": "在独立 Worktree 中修复", "promptHint": "用 isolated-fix 模板修复当前项目。"},
 })
 
-luna, terra, sol, astra = "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"
+luna, terra, sol = "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"
+astra, astra62 = "gpt-6.3-astra", "gpt-6.2-astra"
 default_read = ("default", "read-only", "on-request")
 default_write = ("default", "workspace-write", "on-request")
 auto_write = ("auto", "workspace-write", "never")
@@ -257,13 +258,18 @@ def check_routing(m):
     tools = {tool["name"]: tool for tool in m.req("tools/list", {})["tools"]}
     for name in ("relay_dispatch", "relay_control"):
         properties = tools[name]["inputSchema"]["properties"]
-        assert properties["model"]["enum"] == [luna, terra, sol, astra]
-        assert "Terra 可用 ultra，Luna、Sol 和 Astra 最高 max。" in properties["effort"]["description"]
+        assert properties["model"]["enum"] == [luna, terra, sol, astra, astra62]
+        assert "persistent 仅限 Astra 6.3" in properties["effort"]["description"]
+    discussion = tools["relay_discuss"]["inputSchema"]["properties"]
+    assert discussion["model"]["enum"] == [astra, astra62]
+    assert discussion["effort"]["default"] == "max" and "effort" not in tools["relay_discuss"]["inputSchema"]["required"]
+    assert discussion["effort"]["enum"] == ["max", "low", "medium", "high", "xhigh", "ultra", "persistent"]
     invalid = {"requestKey": "invalid-route", "title": "invalid-route", "goal": "QUICK"}
-    for model in (luna, sol, astra):
+    for model in (luna, sol, astra62):
         rejected(lambda: m.scoped("relay_dispatch", {**invalid, "model": model, "effort": "ultra"}),
                  f"{model} 的思考等级最高为 max")
     rejected(lambda: m.scoped("relay_dispatch", {**invalid, "model": "unknown-model"}), "model")
+    rejected(lambda: m.scoped("relay_dispatch", {**invalid, "model": terra, "effort": "persistent"}), "persistent")
 
     cases = [
         ({"difficulty": "simple"}, luna, "low", "simple"),
@@ -277,6 +283,9 @@ def check_routing(m):
         ({"model": terra, "effort": "ultra"}, terra, "ultra", "standard"),
         ({"model": astra, "effort": "max", "mode": "write", "permission": "full"}, astra, "max", "standard"),
         ({"model": astra, "difficulty": "hard"}, astra, "xhigh", "hard"),
+        ({"model": astra, "effort": "persistent"}, astra, "persistent", "standard"),
+        ({"model": astra, "effort": "ultra"}, astra, "ultra", "standard"),
+        ({"model": astra62, "effort": "max"}, astra62, "max", "standard"),
     ]
     for i, (overrides, model, effort, difficulty) in enumerate(cases):
         args = {"requestKey": f"route-{i}", "title": f"route-{i}", "goal": "QUICK", "graphId": "routing", **overrides}
@@ -289,7 +298,7 @@ def check_routing(m):
         expected = full_access if overrides.get("permission") == "full" else default_write
         assert check_access(m, task, expected, "thread/start") == thread
         if not overrides:
-            for invalid_model in (luna, sol, astra):
+            for invalid_model in (luna, sol, astra62):
                 rejected(lambda: m.control(task, "resume", "继续核对结果", model=invalid_model, effort="ultra"),
                          f"{invalid_model} 的思考等级最高为 max")
             rejected(lambda: m.control(task, "resume", "继续核对结果", model="unknown-model"), "model")
@@ -302,8 +311,8 @@ def check_routing(m):
             assert same_thread == thread and new_revision != revision
             assert check_access(m, task, auto_write, "thread/resume") == thread
         if effort == "ultra":
-            rejected(lambda: m.control(task, "resume", "继续核对结果", model=astra),
-                     f"{astra} 的思考等级最高为 max")
+            rejected(lambda: m.control(task, "resume", "继续核对结果", model=astra62),
+                     f"{astra62} 的思考等级最高为 max")
         if overrides == {"effort": "low"}:
             for changes, next_model, next_effort, level in [
                 ({"model": terra}, terra, "low", "standard"),
@@ -328,7 +337,10 @@ def check_routing(m):
         m.control(task, "accept")
     print("PASS default routes, Astra dispatch/resume, effort caps, original-profile retries, board and Codex RPC profiles")
 
-    item = m.scoped("relay_discuss", {"requestKey": "discussion", "title": "discussion", "question": "QUICK", "position": "初步判断"})
+    args = {"requestKey": "discussion", "title": "discussion", "question": "QUICK", "position": "初步判断"}
+    rejected(lambda: m.scoped("relay_discuss", {**args, "model": sol}), "model")
+    rejected(lambda: m.scoped("relay_discuss", {**args, "effort": "unknown"}), "effort")
+    item = m.scoped("relay_discuss", args)
     assert item["kind"] == "discussion" and item["mode"] == "read", item
     task = item["id"]
     notice(task, timeout=12)
@@ -336,23 +348,42 @@ def check_routing(m):
     check_access(m, task, default_read, "thread/start")
     original_notice = m.inspect(task)["noticeId"]
     assert m.review(task)['reviewPrompt']
-    for changes in ({"model": sol}, {"effort": "high"}, {"difficulty": "standard"}):
-        rejected(lambda: m.control(task, "resume", "核对新证据", **changes), "Astra/max")
+    rejected(lambda: m.control(task, "resume", "核对新证据", model=sol), "仅支持 Astra")
+    rejected(lambda: m.control(task, "resume", "核对新证据", difficulty="standard"), "编码难度")
+    rejected(lambda: m.control(task, "resume", "核对新证据", model=astra62, effort="ultra"), "最高为 max")
     for changes in ({"permission": "auto"}, {"permission": "full"}, {"sandbox": "workspace-write"},
                     {"sandbox": "danger-full-access"}, {"approvalPolicy": "never"}, {"approvalPolicy": "untrusted"}):
         rejected(lambda: m.control(task, "resume", "核对新证据", **changes), "讨论任务权限固定")
     assert m.inspect(task)["noticeId"] == original_notice
     n = len(messages())
-    m.control(task, "resume", "核对新证据", model=astra, effort="max", permission="default",
+    m.control(task, "resume", "核对新证据", model=astra, effort="high", permission="default",
               sandbox="read-only", approvalPolicy="on-request")
-    notice(task, n, timeout=12)
-    same_thread, _ = check_profile(m, task, astra, "max", None, "thread/resume")
+    assert "Astra 6.3 · high" in notice(task, n, timeout=12)[2]
+    same_thread, _ = check_profile(m, task, astra, "high", None, "thread/resume")
     assert same_thread == thread
     check_access(m, task, default_read, "thread/resume")
+    assert [msg["speaker"] for msg in m.inspect(task)["discussion"]] == ["反重力", "Astra 6.3 · max", "反重力", "Astra 6.3 · high"]
+    assert m.scoped("relay_discuss", args)["id"] == task
+    rejected(lambda: m.scoped("relay_discuss", {**args, "effort": "high"}), "requestKey")
     m.review(task)
     m.control(task, "accept", "已综合双方判断")
-    print("PASS discussion stays on Astra/max and read-only/on-request and rejects overrides")
-    return len(cases) + 1
+
+    custom = {**args, "requestKey": "custom-discussion", "effort": "medium"}
+    task = m.scoped("relay_discuss", custom)["id"]
+    notice(task, timeout=12)
+    thread, _ = check_profile(m, task, astra, "medium", None, "thread/start")
+    for overrides, effort in [({}, "medium"), ({"effort": "ultra"}, "ultra"),
+                              ({"effort": "persistent"}, "persistent"), ({"effort": "max"}, "max")]:
+        m.review(task)
+        n = len(messages())
+        m.control(task, "resume", "核对新证据", **overrides)
+        notice(task, n, timeout=12)
+        assert check_profile(m, task, astra, effort, None, "thread/resume")[0] == thread
+        check_access(m, task, default_read, "thread/resume")
+    m.review(task)
+    m.control(task, "accept", "已核对各轮证据")
+    print("PASS Astra 6.3 discussion defaults to max, selects and retains effort in one read-only thread")
+    return len(cases) + 2
 
 
 def check_parallel_writes(m):
@@ -2026,10 +2057,12 @@ def check_resume_reconciliation(entrypoint='dist/server.cjs'):
             discussion = m.scoped('relay_discuss', dict(requestKey=host + '-lost-discussion', host=host,
                 cwd=str(PROJECT), title='恢复讨论', question='DROP_COMPLETION', position='初步结论'))['id']
             stopped = wait_state(discussion, 'blocked')
-            m.control(discussion, 'resume', '仅核对新增材料', resumeIntent='followup')
+            m.control(discussion, 'resume', '仅核对新增材料', resumeIntent='followup', effort='xhigh')
             review = wait_state(discussion, 'review')
             assert review['threadId'] == stopped['threadId'] and review['turns'] == 2
             assert [msg['actor'] for msg in review['discussion']] == ['main', 'astra', 'main', 'astra']
+            assert [msg['speaker'] for msg in review['discussion'][1::2]] == ['Astra 6.3 · max', 'Astra 6.3 · xhigh']
+            assert review['effort'] == 'xhigh'
             assert review['discussion'][2]['body'] == '仅核对新增材料' and review['result']['summary'] == '新增材料已核对'
             print('PASS', host, 'lost acknowledgements, paginated recovery, completed and active follow-ups across restarts')
     finally:
@@ -2620,7 +2653,7 @@ def check():
         recovery_cases = [
             ("clean", terra, "ultra", default_write),
             ("crash", astra, "max", full_access),
-            ("legacy-astra-ultra", astra, "max", default_write),
+            ("legacy-astra-ultra", astra62, "max", default_write),
         ]
         for how, model, effort, access in recovery_cases:
             goal = "HOLD crash TELEMETRY_LARGE STREAM_RECOVERY" if how == "crash" else "HOLD " + how

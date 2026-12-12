@@ -19,7 +19,7 @@
 
 ## 安装
 
-适用 Linux 和 macOS。需要 Antigravity 桌面应用、已登录的 Codex CLI，以及 Node.js 22.13 或更高版本。在 macOS 上，插件也会从 `/opt/homebrew/bin` 和 `/usr/local/bin` 查找 Node.js 和 Codex CLI。发布包包含编译好的 MCP 服务与面板。解压后进入 `codex-relay` 目录，运行
+适用 Linux 和 macOS。需要 Antigravity 桌面应用、已登录的 Codex CLI，以及 Node.js 22.13 或更高版本。使用 Astra 6.3 时，请确保执行机上的 Codex CLI 已支持 `gpt-6.3-astra`。在 macOS 上，插件也会从 `/opt/homebrew/bin` 和 `/usr/local/bin` 查找 Node.js 和 Codex CLI。发布包包含编译好的 MCP 服务与面板。解压后进入 `codex-relay` 目录，运行
 
 ```sh
 node scripts/install.mjs
@@ -77,13 +77,13 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 - 验收和阻塞处理由负责对话完成。通知只带任务、当前事件、核对入口和远端位置，详情按需查询。讨论审核指南等到主对话开始审核才读取。Relay 会过滤夹带在派单或续跑中的带标记宿主指令，并在本机和 SSH 启动的执行进程中停用桌面 Relay 宿主插件。
 - 升级后继续使用原生会话 ID。旧版已经写入原生记录的内容会随历史保留。执行端按当前任务职责交付，验收仍由负责对话完成。
 - 反重力按任务选择默认模型和思考等级。简单修改用 `simple`（`gpt-6-luna` / `low`），实际点击、填表或截图验收等浏览器操作用 `browser`（`gpt-6.1-terra` / `medium`），纯前端代码修改按开发难度选档。常规开发和调试用 `standard`（`gpt-6.2-sol` / `high`），也是省略 `difficulty` 时的默认值。困难任务用 `hard`（Sol / `xhigh`），极高难度或错误代价高用 `exceptional`（Sol / `max`）。
-- `relay_dispatch` 支持独立指定 `model` 和 `effort`，省略的参数按难度取默认值。例如只指定 `effort: low` 时，默认仍用 Sol。编码任务 `resume` 时也可以独立指定两项。给出 `difficulty` 时，省略的参数按新难度取默认值。省略 `difficulty` 时，省略的参数沿用上一轮。需要更强能力时，派单或续跑可显式指定 `model: 'gpt-6.2-astra'`，并配合 `effort: 'max'`。Terra 可用 `ultra`，Luna、Sol 和 Astra 最高 `max`。
-- 同目录只读任务可以并发，包括 Astra Max 讨论。工作目录互不包含的写任务也可并发。默认同一目录或上下级目录的共享写任务排队，面板展示排队原因及占锁任务。
+- `relay_dispatch` 支持独立指定 `model` 和 `effort`，省略的参数按难度取默认值。例如只指定 `effort: low` 时，默认仍用 Sol。编码任务 `resume` 时也可以独立指定两项。给出 `difficulty` 时，省略的参数按新难度取默认值。省略 `difficulty` 时，省略的参数沿用上一轮。派单或续跑选 Astra 6.3 时传 `model: 'gpt-6.3-astra'`。可用档位为 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`、`persistent`。Relay 也保留 `gpt-6.2-astra`。Terra 最高 `ultra`，Luna、Sol 和 Astra 6.2 最高 `max`。
+- 同目录只读任务可以并发，包括 Astra 讨论。工作目录互不包含的写任务也可并发。默认同一目录或上下级目录的共享写任务排队，面板展示排队原因及占锁任务。
 - Git 仓库内的 `relay_dispatch(mode: 'write', worktree: true)` 使用启动时 HEAD 建立独立工作树，同目录写任务可并发。待验收详情展示相对起始提交的 Diff。默认 `accept` 将任务结果以一个提交合入派单分支，并将任务副本移入保留目录。如果副本中有被 Git 忽略的文件、仅存在于暂存区的版本等独有数据，Relay 会保留原路径。可在任务详情中查看位置。冲突或会被覆盖的本地改动会阻止合并，并返回涉及文件和工作树路径供反重力处理。使用 `accept(mergeStrategy: 'skip')` 可只验收，副本保留至过期清理。交付会记录被审阅的 Git 树和派单分支。验收前切换分支，或修改任务副本，都需要处理面板提示后再验收。对耗时合并可传 `waitForMerge: false`，随后查询同一任务。自动合并需要 Git 2.38 或更新版本。
 - 后台组件默认同时运行最多 10 个 Codex 进程。通过环境变量 `CODEX_RELAY_MAX_CONCURRENT` 设置正整数上限。可运行的任务超出上限时，`waitInfo.kind` 为 `concurrency`，`blockers` 列出占用槽位的任务。进程退出后自动调度排队任务。
 - `relay_dispatch` 和 `relay_discuss` 可以用同一对话内的 `graphId` 组成任务依赖图。`graphTitle` 设置任务群标题，`nodeLabel` 设置节点短名。先派独立节点，再以任务 UUID 或 `requestKey` 填写下游的 `dependsOn`。上游进入 `review` 后由反重力逐项验收，全部 `accept` 后下游自动参与调度。首次启动时会收到已验收上游的结论、证据与验收备注，讨论上游还会传递分歧与限制和已有的子代理交接纪要。单条结论、证据和验收备注分别最多传递 1200、1600 和 1000 字符，上游上下文合计最多 12000 字符。
 - `relay_control(action: 'cancel')` 默认只取消指定任务。传 `cascade: true` 会一并取消同一对话内仍处于 `queued` 的直接和间接下游，并记录取消原因。已结束的任务也可作为级联起点。
-- 反重力可以邀请 **Astra Max** 讨论实验、结果和方案。提供具体问题、初步判断和可核对的材料。讨论和追问固定使用 gpt-6.2-astra、max 和只读权限。交回后由原主对话审核。
+- 用 `relay_discuss` 提供具体问题、初步判断和可核对的材料。新讨论默认 **Astra 6.3 / `max`**，优先使用 `max`。首轮可传 `effort` 换档。追问用 `relay_control(action: 'resume', effort: 'high', ...)`，省略模型和档位时沿用上一轮。旧讨论会保留 Astra 6.2，显式传 `model: 'gpt-6.3-astra'` 可在原会话升级。讨论始终只读，交回后由原主对话审核。
 - 面板的任务列表、依赖图和详情头部都显示当前模型、思考等级和会话权限，续跑调整后随状态刷新。完全开放、免审批和严格审批均有文字标识。详情可查看目标、目录和当前步骤。「执行记录」可查看最近 5 条命令的状态、退出码和输出片段。详情字段 `commands` 按执行顺序返回，`command` 仍指向最新命令。
 - 有任务群时，面板按依赖层级绘制节点和箭头，可切换任务群并点击任意节点查看详情。图外占锁任务通过写锁等待连线接入。任务头部的群徽章可打开对应依赖图，详情中的前置任务和后续任务可直接跳转。
 - 一次命令失败会记入进度。当 Codex 明确报告无法推进、请求宿主介入，或执行轮次异常结束时，插件唤醒反重力。它可以给 Codex 一条新线索，也可以先接手工作目录解决问题，再把结论交还原会话。
@@ -108,7 +108,7 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 ## 委托讨论与主对话审核
 
 1. 主对话用 `relay_discuss(delegate: 'subagent', ...)` 登记目标、背景、约束和交付要求。给一个直系 `self` 子代理任务 ID，等待它 `claim`。也可用 `delegateOrigin` 绑定已就绪的直系子代理。
-2. 子代理与 Astra Max 讨论，用 `resume` 在原会话追问。完成时用 `handover` 写结论、依据和分歧。插件通知发起派单的主对话。
+2. 子代理与 Astra 讨论，用 `resume` 在原会话追问。完成时用 `handover` 写结论、依据和分歧。插件通知发起派单的主对话。
 3. 主对话开始审核时调用 `relay_inspect(id, review: true)`，可带当前 `expectedNotice`。只在这一调用中读取专用提示词。默认文本在 `src/discussion-review.md`。放置 `~/.gemini/config/codex-relay-review.md` 可定制，保存后下一次审核读取新内容。
 4. 用 `accept` 写独立结论。需要追问时用 `resume` 传具体问题和所需证据。加 `delegate: 'subagent'` 后由直系子代理重新 `claim`，Astra 会话沿用原 ID。
 
@@ -124,7 +124,7 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 | `auto` | 同 `default` | `never` 免审批 | 用户已授权免审批，且操作可在所选沙盒内完成 |
 | `full`（完全开放权限） | `danger-full-access` | `never` 免审批 | 用户明确授权解除沙盒与免审批 |
 
-本机和 SSH 派单默认允许联网，续跑沿用这一设置。`read-only` 仍限制文件写入，`workspace-write` 保留执行机配置的写入范围。可独立覆盖 `sandbox` 或 `approvalPolicy`。`danger-full-access` 移除 Codex 沙盒限制。`on-request` 允许按需申请审批，`untrusted` 对非可信命令请求审批，`never` 禁止发起审批并遵循所选沙盒。`mode: read` 只允许 `read-only`，禁止 `full`。目录写锁按任务的 `mode` 和工作目录调度。Astra Max 讨论及追问固定为 `default`（`read-only` + `on-request`）。
+本机和 SSH 派单默认允许联网，续跑沿用这一设置。`read-only` 仍限制文件写入，`workspace-write` 保留执行机配置的写入范围。可独立覆盖 `sandbox` 或 `approvalPolicy`。`danger-full-access` 移除 Codex 沙盒限制。`on-request` 允许按需申请审批，`untrusted` 对非可信命令请求审批，`never` 禁止发起审批并遵循所选沙盒。`mode: read` 只允许 `read-only`，禁止 `full`。目录写锁按任务的 `mode` 和工作目录调度。Astra 讨论及追问固定为 `default`（`read-only` + `on-request`）。
 
 续跑时传入 `permission`，省略的沙盒或审批项按新预设选择。省略 `permission` 时，逐项沿用上一轮。`requestKey` 重试按首次派单的权限组合核对，变更首次权限时需要新的 `requestKey`。发生 `requestApproval` 且操作超出现有授权时，反重力先用 `ask_user` 标记等待并在原对话征求确认，禁止静默切换到 `full`。
 
@@ -180,7 +180,7 @@ MCP 服务与面板在 `dist/`。后台组件和 Codex 协议处理在 `sidecars
 
 运行 `npm run doctor -- --fix` 修复可安全处理的问题：构建清单不符且源码目录装有开发依赖时重新构建 `dist/`；后台组件未运行时删除残留的套接字文件；后台组件未运行时清理超过保留期的已结束任务并压缩数据库。后台组件运行中时不改动数据，由它自行定期清理。
 
-运行 `npm test` 执行单元测试和全部模拟回归，覆盖面板、安装升级、派单续跑、依赖图、通知及恢复。单元测试另外直接覆盖调度器（写锁、并发上限、依赖图、状态机、讨论规则、恢复）、存储（持久化、排队原因、筛选、保留期清理）、模型与权限解析、诊断修复和发布打包。只运行单元测试可用 `npm run test:unit`。测试使用临时目录与可控的 Codex 进程。运行 `python3 -B tests/probe.py` 或 `python3 -B tests/discussion.py` 会分别调用真实编码模型或 Astra Max，使用本机 Codex 账户，并把测试通知送到临时接收器。
+运行 `npm test` 执行单元测试和全部模拟回归，覆盖面板、安装升级、派单续跑、依赖图、通知及恢复。单元测试另外直接覆盖调度器（写锁、并发上限、依赖图、状态机、讨论规则、恢复）、存储（持久化、排队原因、筛选、保留期清理）、模型与权限解析、诊断修复和发布打包。只运行单元测试可用 `npm run test:unit`。测试使用临时目录与可控的 Codex 进程。运行 `python3 -B tests/probe.py` 或 `python3 -B tests/discussion.py` 会分别调用真实编码模型或 Astra 6.3，使用本机 Codex 账户，并把测试通知送到临时接收器。
 
 ## 持续集成与发布
 

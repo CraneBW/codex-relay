@@ -615,19 +615,21 @@ test('control enforces the state machine for accept, resume and ask_user', async
   assert.equal(resumed.noticeId, null);
 });
 
-test('discussions use fixed Astra settings and main-only acceptance', async t => {
+test('discussions default to Astra 6.3 max with fixed read-only permissions and main-only acceptance', async t => {
   const f = fixture(t);
   const discuss = fields => f.supervisor.dispatch({ ...f.context(), title: 'D', requestKey: 'd' + Math.random(),
     question: 'Q?', position: 'P', cwd: f.workspace, ...fields }, true);
   await assert.rejects(discuss({ position: '' }), /判断或疑点/);
+  await assert.rejects(discuss({ model: 'gpt-6.2-sol' }), /仅支持 Astra/);
+  await assert.rejects(discuss({ difficulty: 'standard' }), /编码难度/);
   await assert.rejects(discuss({ sandbox: 'workspace-write' }), /权限固定/);
   await assert.rejects(discuss({ delegate: 'subagent', delegateOrigin: other }), /只能传一个/);
   const view = await discuss({ materials: 'results.csv' });
-  assert.deepEqual([view.kind, view.model, view.effort, view.mode, view.sandbox], ['discussion', 'gpt-6.2-astra', 'max', 'read', 'read-only']);
+  assert.deepEqual([view.kind, view.model, view.effort, view.mode, view.sandbox], ['discussion', 'gpt-6.3-astra', 'max', 'read', 'read-only']);
   f.supervisor.finish(view.id);
   await assert.rejects(f.control(view.id, 'accept', { note: 'Final synthesis' }), /开始本轮主对话审核/);
   assert.match(f.supervisor.inspect({ ...f.context(), id:view.id, review:true }).reviewPrompt, /codex-relay-main-review/);
-  await assert.rejects(f.control(view.id, 'resume', { note: 'more', difficulty: 'hard' }), /Astra\/max/);
+  await assert.rejects(f.control(view.id, 'resume', { note: 'more', difficulty: 'hard' }), /编码难度/);
   await assert.rejects(f.control(view.id, 'accept', { note: ' ' }), /结论/);
   await f.control(view.id, 'accept', { note: 'Final synthesis' });
   const detail = f.store.view(f.store.tasks.get(view.id), true);
@@ -638,6 +640,22 @@ test('discussions use fixed Astra settings and main-only acceptance', async t =>
   assert.equal(delegated.awaitingDelegate, true);
   assert.equal(delegated.waitInfo.kind, 'awaiting_delegate');
   assert.ok(!f.supervisor.started.includes(delegated.id));
+});
+
+test('a pre-upgrade discussion keeps its original request receipt and can explicitly move to Astra 6.3', async t => {
+  const f = fixture(t);
+  const args = { ...f.context(), title:'D', requestKey:'legacy', question:'Q?', position:'P', cwd:f.workspace };
+  const legacy = await f.supervisor.dispatch({ ...args, model:'gpt-6.2-astra' }, true);
+  const resume = fields => {
+    f.supervisor.finish(legacy.id);
+    f.supervisor.inspect({ ...f.context(), id:legacy.id, review:true });
+    return f.control(legacy.id, 'resume', { note:'more', ...fields });
+  };
+  assert.equal((await resume({})).model, 'gpt-6.2-astra');
+  const next = await resume({ model:'gpt-6.3-astra', effort:'high' });
+  assert.deepEqual([next.model, next.effort], ['gpt-6.3-astra', 'high']);
+  assert.equal((await f.supervisor.dispatch(args, true)).id, legacy.id);
+  await assert.rejects(f.supervisor.dispatch({ ...args, model:'gpt-6.3-astra' }, true), /requestKey/);
 });
 
 test('recover requeues tasks that were active when the worker stopped', async t => {

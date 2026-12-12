@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
 import { conversationReceipt } from './receipts.mjs';
+import { astra } from './models.mjs';
 
 const disconnected = () => Error('任务进程连接已断开。');
 const frame = packet => JSON.stringify(packet) + '\n';
@@ -49,6 +50,9 @@ export class WorkerClient {
   #path() { return typeof this.path === 'function' ? this.path() : this.path; }
 
   request(method, args, signal, { compact = false } = {}) {
+    // Older workers silently force all new discussions onto 6.2/max.
+    const requiresV12 = method === 'discuss' || (method === 'dispatch' || method === 'control' && args.action === 'resume') &&
+      (args.model === astra || args.effort === 'persistent');
     const requiresV11 = method === 'control' && args.items !== undefined;
     const requiresV10 = method === 'dispatch' && args.inputFiles !== undefined;
     const requiresV9 = method === 'inspect' && args.items !== undefined;
@@ -65,7 +69,8 @@ export class WorkerClient {
       method === 'inspect' && args.review && args.expectedNotice;
     const requiresUpdatedWorker = (['dispatch', 'discuss'].includes(method) && args.host && args.host !== 'local') ||
       (method === 'control' && args.action === 'resume') || (method === 'inspect' && args.review) || method === 'adopt';
-    const wireMethod = requiresV11 ? 'v11/' + method : requiresV10 ? 'v10/' + method : requiresV9 ? 'v9/' + method : requiresV8 ? 'v8/' + method : requiresV7 ? 'v7/' + method : requiresV6 ? 'v6/' + method : requiresV5 ? 'v5/' + method : requiresV4 ? 'v4/' + method :
+    const wireMethod = requiresV12 ? 'v12/' + method : requiresV11 ? 'v11/' + method : requiresV10 ? 'v10/' + method :
+      requiresV9 ? 'v9/' + method : requiresV8 ? 'v8/' + method : requiresV7 ? 'v7/' + method : requiresV6 ? 'v6/' + method : requiresV5 ? 'v5/' + method : requiresV4 ? 'v4/' + method :
       requiresV3 ? 'v3/' + method : requiresUpdatedWorker ? 'v2/' + method : method;
     const replayable = method === 'templates' || method === 'board' ||
       (method === 'inspect' && !requiresV9 && !args.review && !args.acknowledge) || (method === 'adopt' && !requiresV5 && !args.fromOrigin && !args.id);

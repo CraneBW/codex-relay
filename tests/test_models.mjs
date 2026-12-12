@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { astra, codingProfile, luna, sessionPermission, sol, terra } from '../src/models.mjs';
+import { astra, astra62, codingProfile, discussionProfile, luna, sessionPermission, sol, terra } from '../src/models.mjs';
 
 test('codingProfile maps difficulties to default models and efforts', () => {
   assert.deepEqual(codingProfile(), { model: sol, effort: 'high', difficulty: 'standard' });
@@ -24,6 +24,24 @@ test('codingProfile overrides and resume inheritance', () => {
   assert.throws(() => codingProfile('standard', 'extreme'), /思考等级/);
   assert.throws(() => codingProfile('standard', undefined, undefined, 'gpt-4'), /编码模型/);
   assert.throws(() => codingProfile('trivial'), /未知的任务难度/);
+});
+
+test('Astra 6.3 accepts its advertised efforts and defaults only discussions to max', () => {
+  assert.deepEqual(discussionProfile({}), { model:'gpt-6.3-astra', effort:'max', difficulty:null });
+  assert.equal(codingProfile(undefined, undefined, undefined, astra).effort, 'high');
+  for (const effort of ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']) {
+    const profile = discussionProfile({ effort });
+    assert.deepEqual(profile, { model:astra, effort, difficulty:null });
+    assert.deepEqual(discussionProfile({}, profile), profile);
+    assert.equal(codingProfile('hard', effort, undefined, astra).effort, effort);
+  }
+  for (const model of [luna, sol, terra, astra62])
+    assert.throws(() => codingProfile('standard', 'persistent', undefined, model), /persistent/);
+  assert.throws(() => discussionProfile({ model:sol }), /仅支持 Astra/);
+  assert.throws(() => discussionProfile({ effort:'extreme' }), /思考等级/);
+  assert.throws(() => discussionProfile({ effort:'ultra', model:astra62 }), /最高为 max/);
+  assert.throws(() => discussionProfile({ model:astra62 }, { model:astra, effort:'persistent' }), /persistent/);
+  assert.equal(discussionProfile({ effort:'low' }, { model:astra62 }).model, astra62);
 });
 
 test('sessionPermission resolves presets, overrides and retention', () => {

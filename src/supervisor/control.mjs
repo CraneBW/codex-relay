@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { astra, codingProfile, sessionPermission } from '../models.mjs';
+import { codingProfile, discussionProfile, sessionPermission } from '../models.mjs';
 import { clip, now, taskLabel, terminal } from '../store.mjs';
 import { requireDirectChild } from '../lineage.mjs';
 import { assertMergeSource } from '../worktrees.mjs';
@@ -43,6 +43,7 @@ export const control = {
       const plan = t.resumePlan;
       const reply = discussionReply(t, t.savedOutcome);
       message = [reply, plan.question].filter(Boolean);
+      if (plan.profile) Object.assign(t, plan.profile);
       t.runKey = plan.runKey; t.prompt = plan.prompt; t.turnId = null; t.turnIntent = 'followup';
       t.recovering = false; t.status = 'queued'; t.current = '等待执行追加指令';
       delete t.resumePlan;
@@ -264,17 +265,15 @@ export const control = {
       const access = taskPermission(a, t.mode, discussion, t);
       const timeouts = timeoutOptions(a, t.timeouts);
       const notifyGroup = a.notifyGroup === undefined ? t.notifyGroup : checkedNotifyGroup(a.notifyGroup);
-      if (discussion) {
-        if (a.difficulty !== undefined || (a.model !== undefined && a.model !== astra) ||
-            (a.effort !== undefined && a.effort !== 'max')) throw Error('讨论固定使用 Astra/max，且不接受编码难度。');
-        if (main) { t.delegateOrigin = null; t.awaitingDelegate = a.delegate === 'subagent'; }
-      } else {
-        const profile = codingProfile(a.difficulty, a.effort, t, a.model);
-        if (!t.modelUsage && (t.turns || t.durationMs)) this.store.modelBucket(t);
-        // Old checkpoints lack the model needed to attribute resumed usage replays.
-        if (t.threadUsage && !t.threadUsage.model) t.threadUsage = { ...t.threadUsage, model:t.model };
-        Object.assign(t, profile);
-      }
+      const profile = discussion ? discussionProfile(a, t.resumePlan?.profile ?? t) : codingProfile(a.difficulty, a.effort, t, a.model);
+      if (discussion && main) { t.delegateOrigin = null; t.awaitingDelegate = a.delegate === 'subagent'; }
+      if (!t.modelUsage && (t.turns || t.durationMs)) this.store.modelBucket(t);
+      // Old checkpoints lack the model needed to attribute resumed usage replays.
+      if (t.threadUsage && !t.threadUsage.model) t.threadUsage = { ...t.threadUsage, model:t.model };
+      t.initialModel ??= t.model;
+      t.initialEffort ??= t.effort;
+      // A recovered answer still belongs to the original discussion round.
+      if (!discussion || !reconciling) Object.assign(t, profile);
       const legacyAccess = sessionPermission({ mode:t.mode });
       t.initialSandbox ??= legacyAccess.sandbox;
       t.initialApprovalPolicy ??= legacyAccess.approvalPolicy;
@@ -300,6 +299,7 @@ export const control = {
       if (reconciling) {
         if (t.resumePlan?.kind !== 'followup')
           t.resumePlan = followup ? { kind:'followup', runKey:nextKey, prompt, question } : { kind:'recover' };
+        if (discussion && followup) t.resumePlan = { ...t.resumePlan, profile };
         t.turnPending = true;
       } else {
         t.prompt = prompt; t.turnIntent = 'followup';

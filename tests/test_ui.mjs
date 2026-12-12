@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import DOMPurify from 'dompurify';
-import { astra, codingProfile, luna, sessionPermission, sol, terra } from '../src/models.mjs';
+import { astra, astra62, codingProfile, luna, sessionPermission, sol, terra } from '../src/models.mjs';
 import {
   delegateBadge, formatDuration, formatTokens, modelBadge, patch, permissionBadge, plainPreview, queueText, showStorageIssue, stateBadge, worktreeBadge,
 } from '../src/board/ui.mjs';
@@ -66,6 +66,8 @@ test('status, model, delegation and permission badges emit readable labels', t =
   assert.equal(stateBadge({ status: 'unknown' }).textContent, 'unknown');
   assert.equal(delegateBadge(discussion).textContent, '子代理讨论中');
   assert.equal(modelBadge({ model: terra, effort: 'ultra' }).textContent, 'Terra · ultra');
+  assert.equal(modelBadge({ model: astra, effort: 'high' }).textContent, 'Astra 6.3 · high');
+  assert.equal(modelBadge({ model: astra62, effort: 'max' }).textContent, 'Astra 6.2 · max');
   assert.equal(permissionBadge({ mode: 'read' }).textContent, '只读');
   const open = permissionBadge({ mode: 'write', sandbox: 'danger-full-access', approvalPolicy: 'never' });
   assert.equal(open.textContent, '完全开放 · 免审批');
@@ -586,7 +588,7 @@ test('task overview shows exact KPI tooltips, disjoint token segments, context t
   const view = renderEntry(running[0]);
   const [model, tokens, cache, elapsed] = view.querySelectorAll('dd');
   assert.match(model.className, /model-astra/);
-  assert.equal(model.textContent, 'Astra Maxmax · 3 轮 · 含多模型切换');
+  assert.equal(model.textContent, 'Astra 6.3max · 3 轮 · 含多模型切换');
   assert.equal(tokens.textContent, '12.4K输入 10K · 输出 2.4K · 推理 400');
   assert.equal(tokens.title, '总 Token 12,400 · 输入 10,000 · 输出 2,400 · 推理 400');
   assert.equal(cache.textContent, '60%命中 6K / 输入 10K');
@@ -645,14 +647,14 @@ test('diagnostics and graph stats retain telemetry while the stats dialog switch
     '总 token2,000', '输入 token1,600', '缓存命中800', '缓存写入12', '输出 token400', '推理 token50',
     '上下文窗口占比10%（最近上下文 1,000 ÷ 窗口容量 10,000）',
   ]);
-  assert.match(view.children.at(-1).textContent, /Astra Max执行轮次2执行耗时1 秒.*上下文窗口占比9%（最近上下文 900 ÷ 窗口容量 10,000）/);
+  assert.match(view.children.at(-1).textContent, /Astra 6\.3执行轮次2执行耗时1 秒.*上下文窗口占比9%（最近上下文 900 ÷ 窗口容量 10,000）/);
   const filtered = { total:1, usage, durationMs:1000, models:{ [astra]:model }, difficulties:{ hard:1 }, statuses:{ review:1 } };
   const global = { ...filtered, total:3, usage:{ totalTokens:4356 }, durationMs:68000, difficulties:{ hard:1, complex:2 },
     statuses:{ review:1, done:1, running:1 } };
   const first = { date:'2026-01-01', total:1, usage };
   const second = { date:'2026-01-05', total:2, usage:{ totalTokens:2356 } };
   const timeline = { filtered:[first], global:[first, second] };
-  assert.match(graphStats(filtered).textContent, /任务数1总耗时1 秒总 token2,000模型Astra Max 1难度hard 1/);
+  assert.match(graphStats(filtered).textContent, /任务数1总耗时1 秒总 token2,000模型Astra 6\.3 1难度hard 1/);
   const render = createStatsDialog();
   const content = elements.get('stats-content'), scope = elements.get('stats-scope'), summary = elements.get('stats-summary');
   const trend = elements.get('stats-trend'), metric = elements.get('stats-metric');
@@ -661,11 +663,11 @@ test('diagnostics and graph stats retain telemetry while the stats dialog switch
   elements.get('stats-toggle').onclick();
   assert.equal(elements.get('stats').open, true);
   assert.equal(scope.value, 'filtered');
-  assert.match(summary.textContent, /任务总数1已完成 0 · 待关注 1 · 进行中 0.*总 Token2K.*50%.*主用模型Astra Max.*总耗时 1 秒 · 2 轮/);
+  assert.match(summary.textContent, /任务总数1已完成 0 · 待关注 1 · 进行中 0.*总 Token2K.*50%.*主用模型Astra 6\.3.*总耗时 1 秒 · 2 轮/);
   assert.match(content.textContent, /状态分布等待验收1难度分布简单0浏览器操作0常规0复杂1极高0/);
   assert.equal(content.querySelectorAll('.donut-segment').length, 5);
   assert.equal(content.querySelector('.model-comparison').querySelectorAll('svg').length, 4);
-  assert.match(content.querySelector('table').textContent, /模型任务数总 Token缓存命中率耗时Astra Max12K50%1 秒/);
+  assert.match(content.querySelector('table').textContent, /模型任务数总 Token缓存命中率耗时Astra 6\.312K50%1 秒/);
   assert.equal(content.querySelector('tbody').children[0].children[2].title, '2,000');
   const firstBar = trend.querySelector('.trend-day');
   assert.equal(firstBar.getAttribute('tabindex'), '0');
@@ -932,7 +934,7 @@ test('discussion shares the overview, prioritizes warnings and renders classed m
     handoff:{ note:'已交接' }, result:{ summary:'本轮答复' }, discussion:[
       { actor:'main', at:'2026-01-01T00:00:00Z', body:'问题' },
       { actor:'subagent', at:'2026-01-01T00:01:00Z', body:'追问' },
-      { speaker:'Astra Max', at:'2026-01-01T00:02:00Z', body:'本轮答复' },
+      { speaker:'Astra 6.3 · high', at:'2026-01-01T00:02:00Z', body:'本轮答复' },
     ] };
   const entries = discussionEntries(task, 'discussion', context);
   assert.deepEqual(entries.map(([key]) => key), ['task-overview', 'discussion-progress', 'handoff', 'rounds']);
@@ -940,11 +942,13 @@ test('discussion shares the overview, prioritizes warnings and renders classed m
   assert(overview.matches('.task-overview'));
   assert.equal(overview.firstChild.textContent, '数据概览');
   assert.deepEqual(overview.querySelectorAll('dt').map(node => node.textContent), ['模型', '总 Token', '缓存命中率', '执行耗时']);
-  assert.match(overview.textContent, /Astra Max.*2K.*50%.*2 秒讨论中 · 科研讨论.*Token 构成.*上下文窗口12\.5%/);
+  assert.match(overview.textContent, /Astra 6\.3.*2K.*50%.*2 秒讨论中 · 科研讨论.*Token 构成.*上下文窗口12\.5%/);
   assert.equal(overview.querySelectorAll('.stat-track').length, 2);
   assert(progress.matches('.discussion-progress'));
   assert(handoff.matches('.discussion-handoff'));
   assert(history.matches('.discussion-history'));
+  assert.equal(history.querySelector('.speaker-astra').querySelector('.model-badge').textContent, 'Astra 6.3 · high');
+  assert.doesNotMatch(history.textContent, /Astra Max/);
   assert.deepEqual(history.querySelectorAll('.message').map(message => message.className),
     ['message speaker-main', 'message speaker-subagent', 'message speaker-astra']);
   const done = discussionEntries({ ...task, status:'done' }, 'discussion', context);

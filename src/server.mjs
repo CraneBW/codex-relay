@@ -6,6 +6,7 @@ import { SUPPORTED_PROTOCOL_VERSIONS } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod';
 import { resolveSocketPath } from './paths.mjs';
 import { graph, execution, taskId, notification, boardFields, relayTools } from './tool-specs.mjs';
+import { discussionEfforts, discussionModels } from './models.mjs';
 import { version } from './version.mjs';
 import { WorkerClient } from './worker-client.mjs';
 import { diagnoseRuntime, installedBuild, probeWorker, runningRuntime } from './runtime-health.mjs';
@@ -75,10 +76,12 @@ server.registerTool('relay_health', { description: '只读检查当前宿主 MCP
 });
 registerShared('dispatch');
 registerShared('templates');
-if (!desktop) register('relay_discuss', '请 Astra Max 只读讨论。结论、证据与分歧回到负责对话。', {
+if (!desktop) register('relay_discuss', '请 Astra 只读讨论，默认 6.3 / max。结论、证据与分歧回到负责对话。', {
   requestKey:z.string().trim().min(1).max(140), title:z.string().trim().min(1).max(160),
   question:z.string().trim().min(1).max(6000), position:z.string().trim().min(1).max(7000).describe('当前判断或疑点。'),
   materials:z.string().max(10000).optional().describe('证据、路径和约束。'),
+  model:z.enum(discussionModels).optional().describe('默认 gpt-6.3-astra。'),
+  effort:z.enum(discussionEfforts).default('max').describe('优先 max。ultra 和 persistent 仅限 Astra 6.3。'),
   delegate:z.enum(['subagent']).optional().describe('等直系子代理 claim。与 delegateOrigin 互斥。'),
   delegateOrigin:taskId.optional().describe('已就绪的直系子代理对话 ID。与 delegate 互斥。'),
   worktree:z.boolean().optional().describe('只读讨论须省略或为 false。'),

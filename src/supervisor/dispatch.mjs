@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { astra, codingProfile, sessionPermission } from '../models.mjs';
+import { codingProfile, discussionProfile, sessionPermission } from '../models.mjs';
 import { clip, now } from '../store.mjs';
 import { inside, realWorkspacePath } from '../paths.mjs';
 import { requireDirectChild } from '../lineage.mjs';
@@ -56,8 +56,6 @@ export const dispatch = {
     const templated = !discussion && a.template !== undefined;
     if (templated) a = renderTemplate(a);
     const template = templated ? a.template : null;
-    const { model, effort, difficulty } = discussion ? { model:astra, effort:'max', difficulty:null }
-      : codingProfile(a.difficulty, a.effort, undefined, a.model);
     const mode = discussion ? 'read' : a.mode || 'write';
     const inputFiles = checkedInputFiles(a.inputFiles);
     if (inputFiles.length && (mode !== 'read' || discussion || a.goalMode))
@@ -89,6 +87,10 @@ export const dispatch = {
       if (this.closing) throw Error('反重力正在关闭，进度已保存。');
       known = this.store.dispatchReceipt(origin, a.requestKey);
     }
+    // A retry of an implicit 6.2 discussion must still match its original receipt after upgrade.
+    const { model, effort, difficulty } = discussion
+      ? discussionProfile(a, known?.kind === 'discussion' ? { model:known.initialModel ?? known.model } : undefined)
+      : codingProfile(a.difficulty, a.effort, undefined, a.model);
     const id = known?.id || randomUUID();
     const transferred = !!known && known.origin !== origin;
     const graphId = a.graphId ?? null, graphTitle = a.graphTitle ?? null, nodeLabel = a.nodeLabel ?? null;
