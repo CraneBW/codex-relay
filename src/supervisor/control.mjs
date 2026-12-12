@@ -4,7 +4,7 @@ import { clip, now, taskLabel, terminal } from '../store.mjs';
 import { requireDirectChild } from '../lineage.mjs';
 import { assertMergeSource } from '../worktrees.mjs';
 import { executionText } from '../prompt-scope.mjs';
-import { claimDiscussion, discussionReply, handoverDiscussion } from './discussion.mjs';
+import { claimDiscussion, discussionHost, discussionReply, handoverDiscussion } from './discussion.mjs';
 import { needsReconciliation } from './recovery.mjs';
 import { checkedNotifyGroup, owner, stoppedResult, taskDraft, taskPermission } from './task.mjs';
 import { clearWatchdogs, timeoutKeys, timeoutOptions } from './timeouts.mjs';
@@ -294,7 +294,7 @@ export const control = {
         }
       }
       const nextKey = followup ? t.resumePlan?.runKey ?? randomUUID() : null;
-      const question = discussion && followup ? { key:nextKey + '/question', speaker:'反重力',
+      const question = discussion && followup ? { key:nextKey + '/question', speaker:discussionHost(t),
         actor:main ? 'main' : 'subagent', text:a.note } : null;
       if (reconciling) {
         if (t.resumePlan?.kind !== 'followup')
@@ -337,7 +337,7 @@ export const control = {
       if (accepted.targetEpoch) accepted.targetReleasePending = true;
       accepted.status = 'done'; accepted.current = clip(a.note); accepted.lease = false;
       this.store.log(accepted, 'accepted', accepted.current);
-      this.store.persist(accepted, false, discussion ? { key:t.runKey+'/conclusion', speaker:'反重力', actor:'main', text:a.note } : null);
+      this.store.persist(accepted, false, discussion ? { key:t.runKey+'/conclusion', speaker:discussionHost(t), actor:'main', text:a.note } : null);
       if (accepted.targetReleasePending) void this.releaseTarget(accepted);
       this.schedule();
     } else throw Error('未知操作。');

@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -8,7 +8,13 @@ import { parseArgs } from 'node:util';
 import { verifiedPayload } from './dist-status.mjs';
 
 const { values } = parseArgs({ options:{ codex:{ type:'string', default:'codex' }, panel:{ type:'boolean' },
-  'plugin-only':{ type:'boolean' }, community:{ type:'boolean' } } });
+  'plugin-only':{ type:'boolean' }, community:{ type:'boolean' }, 'macos-app':{ type:'string' } } });
+const mac = process.platform === 'darwin';
+const macApp = values['macos-app'];
+if (values.community && (process.platform !== 'linux' || values['plugin-only'] || values.codex === 'codex'))
+  throw Error('--community 需要 Linux、独立后台和 --codex 指定的桌面版 CLI 路径。');
+if (macApp && (!mac || values['plugin-only'] || !existsSync(macApp) || !existsSync(values.codex)))
+  throw Error('--macos-app 需要 macOS、独立后台、应用路径和 --codex 指定的桌面版 CLI 路径。');
 const root = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
 const { version, buildId } = verifiedPayload(root);
 const profile = realpathSync(resolve(process.env.CODEX_HOME || join(homedir(), '.codex')));
@@ -16,7 +22,8 @@ const marketplace = join(profile, 'codex-relay-marketplace');
 const packageName = 'codex-relay-desktop';
 const marketName = 'codex-relay-local';
 const plugin = join(marketplace, 'plugins', packageName);
-const node = process.execPath;
+const node = (mac && ['/opt/homebrew/bin/node','/usr/local/bin/node'].find(path =>
+  existsSync(path) && realpathSync(path) === process.execPath)) || process.execPath;
 const launcher = join(root, 'scripts', 'codex-desktop.mjs');
 const shQuote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 const shellCommand = ['env', 'CODEX_HOME=' + profile, ...(values.community ? ['CODEX_RELAY_NEEDS_DESKTOP=1'] : []),
@@ -35,25 +42,50 @@ if (existsSync(config)) {
   cpSync(config, backup, { errorOnExist:true, force:false });
   console.log('Codex 配置备份 ' + backup);
 }
-const event = matcher => [{ ...(matcher ? { matcher } : {}), hooks:[{ type:'command', command:shellCommand, timeout:5 }] }];
+const event = (matcher, options) => [{ ...(matcher ? { matcher } : {}), hooks:[{ type:'command', command:shellCommand, timeout:5, ...options }] }];
+const tool = actions => '^mcp__.*codex[-_]relay[-_]desktop.*__relay_(' + actions + ')$';
 writeJSON(join(marketplace, '.agents', 'plugins', 'marketplace.json'), { name:marketName,
   interface:{ displayName:'Codex Relay 本机插件' },
   plugins:[{ name:packageName, source:{ source:'local', path:'./plugins/' + packageName } }],
 });
 writeJSON(join(plugin, '.codex-plugin', 'plugin.json'), {
   name:packageName, version:version + '+' + buildId.slice(0, 12),
-  description:'从 Codex 桌面对话派单、查看进度、续跑和验收。',
-  interface:{ displayName:'Codex Relay', shortDescription:'派单、续跑和验收', category:'Productivity' },
+  description:'从 Codex 桌面对话派单、与 Astra 6.3 只读讨论、续跑和验收。',
+  interface:{ displayName:'Codex Relay', shortDescription:'派单、Astra 讨论和验收', category:'Productivity' },
   hooks:'./hooks/hooks.json',
 });
 writeJSON(join(plugin, 'hooks', 'hooks.json'), { hooks:{
   SessionStart:event(),
-  PreToolUse:event('^mcp__.*codex[-_]relay[-_]desktop.*__relay_(dispatch|inspect|control|wait)$'),
+  PreToolUse:event(tool('dispatch|discuss|inspect|control|wait')),
+  ...(mac ? {
+    PostToolUse:event(tool('dispatch|discuss|control'), { async:true, timeout:900 }),
+    UserPromptSubmit:event(),
+  } : {}),
 } });
 writeJSON(join(plugin, '.mcp.json'), { mcpServers:{ 'codex-relay-desktop':{ type:'stdio', command:node,
   args:[launcher,'mcp'], env:{ CODEX_HOME:profile }, tool_timeout_sec:35 },
 } });
-if (!values['plugin-only']) {
+if (mac && !values['plugin-only']) {
+  const label = 'local.' + serviceName.slice(0, -'.service'.length);
+  const domain = 'gui/' + process.getuid();
+  const agents = join(homedir(), 'Library', 'LaunchAgents');
+  const plist = join(agents, label + '.plist');
+  const data = join(profile, 'codex-relay-desktop');
+  mkdirSync(agents, { recursive:true, mode:0o700 });
+  mkdirSync(data, { recursive:true, mode:0o700 });
+  const spec = { Label:label, ProgramArguments:[node,launcher,'worker'], RunAtLoad:true,
+    KeepAlive:{ SuccessfulExit:false }, ExitTimeOut:25, WorkingDirectory:data,
+    StandardErrorPath:join(data,'worker.log'),
+    EnvironmentVariables:{ CODEX_HOME:profile, PATH:[dirname(node),'/opt/homebrew/bin','/usr/local/bin',
+      join(homedir(),'.local/bin'),'/usr/bin','/bin','/usr/sbin','/sbin'].join(':') } };
+  const xml = execFileSync('/usr/bin/plutil', ['-convert','xml1','-o','-','--','-'], { input:JSON.stringify(spec) });
+  const ctl = (...args) => execFileSync('/bin/launchctl', args, { stdio:'inherit' });
+  if (spawnSync('/bin/launchctl',['print',domain + '/' + label],{ stdio:'ignore' }).status === 0)
+    ctl('bootout',domain + '/' + label);
+  writeFileSync(plist, xml, { mode:0o600 });
+  ctl('bootstrap',domain,plist);
+  console.log('Codex Relay LaunchAgent ' + plist);
+} else if (!values['plugin-only']) {
   const service = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'systemd', 'user', serviceName);
   const quote = value => JSON.stringify(value.replaceAll('%','%%').replaceAll('$','$$'));
   mkdirSync(dirname(service), { recursive:true, mode:0o700 });
@@ -70,9 +102,26 @@ codex('plugin','add',packageName + '@' + marketName);
 if (values.panel) codex('features','enable','enable_mcp_apps');
 console.log('已安装 ' + packageName + '@' + marketName);
 
+if (values.community || macApp) {
+  const wrapper = join(marketplace, macApp ? 'macos-app-server' : 'community-app-server');
+  writeFileSync(wrapper,'#!/bin/sh\nexport CODEX_RELAY_DESKTOP_CODEX=' + shQuote(realpathSync(values.codex)) +
+    '\nexec ' + [node,launcher,'bridge'].map(shQuote).join(' ') + ' "$@"\n',{ mode:0o700 });
+  if (macApp) {
+    // Scope the override to this launch only. Leave the signed app and other CLI clients intact.
+    const apps = join(homedir(),'Applications');
+    const shortcut = join(apps,'Codex Relay.app');
+    const command = ['/usr/bin/open','--env','CODEX_CLI_PATH=' + wrapper,realpathSync(macApp)].map(shQuote).join(' ');
+    mkdirSync(apps,{ recursive:true, mode:0o700 });
+    const marker = join(shortcut,'Contents','Resources','codex-relay-launcher');
+    if (existsSync(shortcut) && !existsSync(marker)) throw Error('已有自定义 Codex Relay.app，请先移走该启动器。');
+    execFileSync('/usr/bin/osacompile',['-o',shortcut,'-e','do shell script ' + JSON.stringify(command)]);
+    writeFileSync(marker,profile);
+    execFileSync('/usr/bin/codesign',['--force','--sign','-',shortcut]);
+    console.log('Codex Relay 启动入口 ' + shortcut);
+  }
+}
+
 if (values.community) {
-  if (process.platform !== 'linux' || values['plugin-only'] || values.codex === 'codex')
-    throw Error('--community 需要 Linux、独立后台和 --codex 指定的桌面版 CLI 路径。');
   const desktop = '/usr/share/applications/codex-desktop.desktop';
   const original = readFileSync(desktop,'utf8');
   const applications = join(process.env.XDG_DATA_HOME || join(homedir(),'.local','share'),'applications');
@@ -81,8 +130,6 @@ if (values.community) {
   if (existsSync(shortcut) && !readFileSync(shortcut,'utf8').includes(marker))
     throw Error('已有自定义 ChatGPT Community 启动器。请在该启动器中设置 CODEX_CLI_PATH。');
   const wrapper = join(marketplace,'community-app-server');
-  writeFileSync(wrapper,'#!/bin/sh\nexport CODEX_RELAY_DESKTOP_CODEX=' + shQuote(realpathSync(values.codex)) +
-    '\nexec ' + [node,launcher,'bridge'].map(shQuote).join(' ') + ' "$@"\n',{ mode:0o700 });
   const execPath = '"' + wrapper.replace(/[\\`"$]/g,'\\$&').replaceAll('%','%%') + '"';
   if (!/^Exec=.*\/usr\/bin\/codex-desktop(?= |$)/m.test(original))
     throw Error('ChatGPT Community 的系统启动入口格式已变化。');

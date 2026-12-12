@@ -31,7 +31,23 @@ Open an Antigravity project and say something like "fix the login tests and tell
 
 In a write-capable DSH conversation, explicitly authorized write tasks can use `permission: 'full'` on dispatch or resume. Use `permission: 'default'` on resume to restore the default sandbox and approvals. Read-only conversations and tasks retain their read-only scope.
 
-## ChatGPT Community for Linux
+## Codex desktop
+
+Local project chats in both desktop clients support dispatch, read-only Astra discussions, waiting, review, follow-up, acceptance and the task panel. Review the Codex Relay hooks in Settings or run `/hooks` after installing or upgrading. Use `model: 'gpt-6.3-astra'` for Astra dispatch. New discussions prefer Astra 6.3 with `effort: 'max'`. Use the same task ID to follow up, optionally changing the effort. Plan mode permits only local read-only tasks.
+
+### Official macOS app
+
+Extract the archive to a persistent directory and supply the paths to the app and its bundled CLI.
+
+```sh
+app=/Applications/ChatGPT.app
+node scripts/install-codex-desktop.mjs --panel --macos-app "$app" \
+  --codex "$app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+```
+
+The installer registers a per-profile LaunchAgent. With a normal launch, use `relay_wait(id)` for an immediate dependency. Hooks deliver receipts as the conversation continues. For automatic wake-up while idle, quit the desktop app after active work finishes and start it through `~/Applications/Codex Relay.app`. The launcher scopes the shared App Server configuration to that launch and leaves the official bundle intact.
+
+### ChatGPT Community for Linux
 
 Extract the release to a persistent directory. Install the local plugin with the Codex executable bundled by the desktop application. The installer uses the current `CODEX_HOME` and runs a separate user systemd worker for that profile.
 

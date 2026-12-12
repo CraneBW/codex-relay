@@ -10,7 +10,25 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { repo, environment, success } from './release-fixture.mjs';
+import { repo, environment, json, success } from './release-fixture.mjs';
+
+test('desktop installer binds discussion to the calling thread and keeps other hooks scoped', t => {
+  const dir = realpathSync(mkdtempSync('/tmp/relay-plugin-test-'));
+  t.after(() => rmSync(dir,{ recursive:true, force:true }));
+  const env = environment(dir);
+  mkdirSync(env.CODEX_HOME);
+  success(spawnSync(process.execPath,[join(repo,'scripts/install-codex-desktop.mjs'),'--plugin-only','--codex','/usr/bin/true'],
+    { env, encoding:'utf8', timeout:6000 }));
+  const plugin = join(env.CODEX_HOME,'codex-relay-marketplace','plugins','codex-relay-desktop');
+  const { hooks } = json(join(plugin,'hooks/hooks.json'));
+  const pattern = new RegExp(hooks.PreToolUse[0].matcher);
+  assert.ok(pattern.test('mcp__plugin_codex-relay-desktop_codex-relay-desktop__relay_discuss'));
+  assert.ok(pattern.test('mcp__codex_relay_desktop__relay_dispatch'));
+  assert.ok(!pattern.test('mcp__unrelated__relay_discuss'));
+  assert.ok(!pattern.test('mcp__codex_relay_desktop__relay_board'));
+  assert.equal(!!hooks.PostToolUse?.[0].hooks[0].async,process.platform === 'darwin');
+  assert.equal(!!hooks.UserPromptSubmit,process.platform === 'darwin');
+});
 
 test('Codex desktop wakes the signed original conversation with review and blocker notifications', async t => {
   const dir = realpathSync(mkdtempSync('/tmp/relay-desktop-test-'));
@@ -102,7 +120,10 @@ test('Codex desktop wakes the signed original conversation with review and block
   assert.equal(completion.threadId,owner);
   assert.deepEqual(completion.input,[]);
   assert.match(completion.toolOutput.output, /relay_inspect\(review: true\)[\s\S]*relay_control\(accept\)/);
-  assert.match(hook('SessionStart').hookSpecificOutput.additionalContext,/空闲时会自动唤醒/);
+  const guide = hook('SessionStart').hookSpecificOutput.additionalContext;
+  assert.match(guide,/relay_discuss/);
+  assert.match(guide,/relay_wait/);
+  assert.match(guide,/6.3 \/ max/);
   const started = await call('inspect',args({ id, review:true, expectedNotice:task.noticeId }));
   assert.equal(started.isError,undefined);
   assert.deepEqual(started.structuredContent.result, task.result);
@@ -125,4 +146,52 @@ test('Codex desktop wakes the signed original conversation with review and block
   const [resource] = (await client.listResources()).resources;
   const panel = await client.readResource({ uri:resource.uri });
   assert.match(panel.contents[0].text,/data-relay-host="codex-desktop"/);
+
+  const discussion = (await client.listTools()).tools.find(tool => tool.name === 'relay_discuss').inputSchema;
+  assert.equal(discussion.properties.effort.default, 'max');
+  assert.equal(discussion.properties.effort.enum[0], 'max');
+  assert.equal(discussion.properties.model.enum[0], 'gpt-6.3-astra');
+  for (const key of ['delegate','delegateOrigin','worktree','sandbox','approvalPolicy'])
+    assert.equal(discussion.properties[key],undefined);
+  const question = { title:'Desktop discussion', requestKey:'discuss-1', question:'QUICK verify', position:'Uncertain' };
+  assert.equal((await call('discuss',question)).isError,true);
+  assert.equal((await call('discuss',args({ ...question, host:'arch', cwd:'/tmp' },owner,'plan'))).isError,true);
+  const opened = await call('discuss',args(question,owner,'plan'));
+  assert.equal(opened.isError,undefined,opened.content[0].text);
+  const first = (await call('wait',args({ id:opened.structuredContent.id }))).structuredContent;
+  assert.deepEqual([first.status,first.model,first.effort,first.mode],['review','gpt-6.3-astra','max','read']);
+  assert.equal((await sent(first.noticeId)).threadId,owner);
+  const review = { id:first.id, expectedNotice:first.noticeId, review:true };
+  assert.equal((await call('inspect',args(review,other))).isError,true);
+  assert.ok((await call('inspect',args(review))).structuredContent.reviewPrompt);
+  const again = await call('control',args({ id:first.id, action:'resume', note:'QUICK compare', effort:'high' }));
+  assert.equal(again.isError,undefined,again.content[0].text);
+  const next = (await call('wait',args({ id:first.id }))).structuredContent;
+  assert.equal(next.threadId,first.threadId);
+  assert.equal(next.effort,'high');
+  await sent(next.noticeId);
+  await call('inspect',args({ ...review,expectedNotice:next.noticeId }));
+  const answer = await call('control',args({ id:first.id, action:'accept', expectedNotice:next.noticeId,
+    note:'Verified both rounds', include:['discussion'] }));
+  assert.deepEqual(answer.structuredContent.discussion.map(item=>item.speaker),
+    ['Codex 桌面','Astra 6.3 · max','Codex 桌面','Astra 6.3 · high','Codex 桌面']);
+
+  // Normal macOS launch: no shared listener. Only the original signed conversation receives its backlog.
+  for (const connection of app.clients) connection.terminate();
+  http.close(); await once(http,'close');
+  const queued = (await call('discuss',args({ ...question, requestKey:'offline', effort:'medium' }))).structuredContent;
+  const pendingReceipt = (await call('wait',args({ id:queued.id }))).structuredContent;
+  assert.equal(pendingReceipt.effort,'medium');
+  assert.deepEqual(hook('UserPromptSubmit',{},other),{});
+  const returned = hook('UserPromptSubmit').hookSpecificOutput.additionalContext;
+  assert.ok(returned.includes(pendingReceipt.noticeId));
+  assert.deepEqual(hook('UserPromptSubmit'),{});
+  const background = (await call('discuss',args({ ...question, requestKey:'async' }))).structuredContent;
+  const notification = JSON.parse(success(spawnSync(process.execPath,[entry,'hook'],{ env, encoding:'utf8',
+    input:JSON.stringify({ hook_event_name:'PostToolUse', session_id:owner, cwd:project,
+      tool_name:'mcp__codex_relay_desktop__relay_discuss', tool_response:{ structuredContent:background } }),
+    timeout:8000,
+  })));
+  assert.ok(notification.hookSpecificOutput.additionalContext.includes(background.id));
+  assert.deepEqual(hook('UserPromptSubmit'),{});
 });

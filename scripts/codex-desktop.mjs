@@ -26,19 +26,23 @@ if (mode === 'bridge') {
   await import('../dist/server.cjs');
 } else if (mode === 'hook') {
   const event = JSON.parse(readFileSync(0, 'utf8'));
-  const pre = event.hook_event_name === 'PreToolUse';
+  const name = event.hook_event_name;
+  const pre = name === 'PreToolUse';
+  const shared = process.env.CODEX_RELAY_COMMUNITY_SESSION === desktopSocket;
   const alert = message => ({ decision:'block', reason:message });
   let response = {};
   if (event.hook_event_name === 'SessionStart') {
     const { hostGuide } = await import('../src/prompt-scope.mjs');
-    const guide = '按用户要求用 relay_dispatch 派单。交付与阻塞回到原对话，空闲时会自动唤醒。处理时按通知核对当前事件，续跑沿用任务 ID。面板用 relay_board。';
+    const guide = '按用户要求用 relay_dispatch 派单，指定 Astra 6.3 时传 model=gpt-6.3-astra。用 relay_discuss 只读讨论，默认 Astra 6.3 / max，effort 可选。' +
+      (shared ? '交付与阻塞回到原对话，空闲时会自动唤醒。' : '当前轮需要结果时用 relay_wait(id) 等到交付或阻塞，单次最多 18 秒。') +
+      '按当前事件用 relay_inspect(review: true) 核对结果。追问用 relay_control(resume)，沿用任务 ID，可换 effort。面板用 relay_board。';
     console.log(JSON.stringify({ hookSpecificOutput:{ hookEventName:'SessionStart', additionalContext:hostGuide(guide) } }));
     process.exit(0);
   }
-  if (!pre) process.exit(0);
+  if (!pre && (shared || !['UserPromptSubmit','PostToolUse'].includes(name))) process.exit(0);
   try {
     const { session_id:session, cwd } = event;
-    if (process.env.CODEX_RELAY_NEEDS_DESKTOP === '1' && process.env.CODEX_RELAY_COMMUNITY_SESSION !== desktopSocket)
+    if (process.env.CODEX_RELAY_NEEDS_DESKTOP === '1' && !shared)
       throw Error('请从应用菜单启动已接入 Relay 的 ChatGPT Community，再在本地 Codex 对话中派单。');
     if (typeof session !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(session) ||
         typeof cwd !== 'string' || !isAbsolute(cwd))
@@ -49,12 +53,41 @@ if (mode === 'bridge') {
     const desktopReadOnly = event.permission_mode === 'plan';
     const hostProof = signPayload(join(directory, 'context.key'), [origin, roots, 'desktop-reply', replyRoute, desktopReadOnly]);
     const context = { origin, roots, replyRoute, desktopReadOnly, hostProof };
-    response = { hookSpecificOutput:{
+    if (!pre) {
+      const additionalContext = await desktopReceipt(event, context);
+      if (additionalContext) response = { hookSpecificOutput:{ hookEventName:name, additionalContext } };
+    } else response = { hookSpecificOutput:{
       hookEventName:'PreToolUse', permissionDecision:'allow',
       updatedInput:{ ...event.tool_input, ...context },
     } };
   } catch (e) {
-    response = alert('Codex Relay 后台或会话上下文不可用。' + e.message);
+    if (pre) response = alert('Codex Relay 后台或会话上下文不可用。' + e.message);
   }
   console.log(JSON.stringify(response));
 } else throw Error('用法为 codex-desktop.mjs worker、mcp、hook 或 bridge。');
+
+async function desktopReceipt(event, context) {
+  const post = event.hook_event_name === 'PostToolUse';
+  let id;
+  if (post) {
+    if (event.tool_name?.endsWith('relay_control') && event.tool_input?.action !== 'resume') return;
+    let result = event.tool_response;
+    if (typeof result === 'string') result = JSON.parse(result);
+    if (result?.isError) return;
+    id = result?.structuredContent?.id ?? result?.id ?? event.tool_input?.id;
+    if (!id && result?.content?.[0]?.text) id = JSON.parse(result.content[0].text).id;
+    if (!id) return;
+  }
+  const { WorkerClient } = await import('../src/worker-client.mjs');
+  const client = new WorkerClient(join(directory, 'events.sock'));
+  const signal = AbortSignal.timeout(post ? 890000 : 1200);
+  try {
+    if (post) {
+      for (;;) {
+        const task = await client.request('desktopWait', { ...context, id }, signal);
+        if (!['queued','starting','running','stopping'].includes(task.status)) break;
+      }
+    }
+    return (await client.request('desktopInbox', { ...context, id }, signal)).context;
+  } finally { client.close(); }
+}

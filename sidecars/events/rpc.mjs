@@ -28,6 +28,7 @@ export function createRpcServer({ supervisor, store, notices, runtime, sockets, 
         else if (method === 'adopt') result = await supervisor.adopt(args);
         else if (method === 'inspect') result = supervisor.inspect(args);
         else if (method === 'handoffStop' && !desktopRoute) result = notices.onStop(args);
+        else if (method === 'desktopInbox' && desktopRoute) result = notices.desktopInbox(args);
         else if (method === 'desktopWait' && desktopRoute) {
           const deadline = AbortSignal.timeout(18000);
           const signal = AbortSignal.any([controller.signal, deadline]);

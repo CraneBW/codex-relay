@@ -12,6 +12,7 @@ import { executionText } from '../prompt-scope.mjs';
 import { isDesktopReplyRoute, isDshReplyRoute } from '../reply-route.mjs';
 import { maxGoalText } from './goal.mjs';
 import { checkedInputFiles } from '../task-inputs.mjs';
+import { discussionHost } from './discussion.mjs';
 import { checkedNotifyGroup, owner, taskPermission } from './task.mjs';
 import { timeoutKeys, timeoutOptions } from './timeouts.mjs';
 
@@ -62,9 +63,9 @@ export const dispatch = {
       throw Error('inputFiles 仅用于普通只读 Codex 派单。');
     const kind = discussion ? 'discussion' : 'execution';
     const question = executionText(a.question), position = executionText(a.position), materials = executionText(a.materials);
-    const goal = discussion ? [question, '反重力的初步判断或疑点', position,
+    const goal = discussion ? [question, discussionHost(a) + '的初步判断或疑点', position,
       ...(materials ? ['可核对的材料', materials] : [])].join('\n') : executionText(a.goal);
-    if (discussion && (!question?.trim() || !position?.trim())) throw Error('讨论需要明确的问题和反重力自己的判断或疑点。');
+    if (discussion && (!question?.trim() || !position?.trim())) throw Error('讨论需要明确的问题和发起方自己的判断或疑点。');
     if (!a.title?.trim() || !goal?.trim() || !a.requestKey?.trim())
       throw Error('派单需要标题、任务和唯一 requestKey。');
     if (a.goalMode && discussion) throw Error('原生 /goal 仅用于 Codex 执行派单。');
@@ -158,7 +159,7 @@ export const dispatch = {
       if (t.awaitingDelegate) this.store.log(t, 'delegate', '等待子代理认领');
       if (t.delegateOrigin) this.store.log(t, 'delegate', '已绑定直系子代理 ' + t.delegateOrigin);
     }
-    this.store.persist(t, false, discussion ? { key: t.runKey + '/question', speaker: '反重力', text: goal } : null);
+    this.store.persist(t, false, discussion ? { key: t.runKey + '/question', speaker:discussionHost(t), text:goal } : null);
     this.schedule();
     return this.controlResult(t);
   },

@@ -34,6 +34,7 @@ const modelOnly = { ui: { visibility: ['model'] } };
 const worker = new WorkerClient(resolveSocketPath, dirname(serverDir));
 const serverReplyRoute = currentReplyRoute();
 const desktop = isDesktopReplyRoute(serverReplyRoute);
+const desktopContext = desktop ? { desktopReadOnly:z.boolean().optional() } : {};
 const conversation = desktop || process.env.CODEX_RELAY_CONVERSATION_RECEIPTS === '1';
 function addReplyRoute(args) {
   // Some host sandbox versions hide process ancestry from hooks. The MCP server is started by the language server.
@@ -48,7 +49,8 @@ async function callWorker(method, args, signal) {
     if (args.replyRoute !== serverReplyRoute || !checkContext(args))
       throw Error('Codex 桌面派单需要已启用的 Relay PreToolUse 钩子。请从本地 Codex 对话发起。');
     if (args.desktopReadOnly) {
-      if (method === 'dispatch' && (args.mode !== 'read' || args.host && args.host !== 'local'))
+      if ((method === 'dispatch' && args.mode !== 'read') ||
+          (method === 'dispatch' || method === 'discuss') && args.host && args.host !== 'local')
         throw Error('当前处于规划模式，只能派本机只读任务。');
       if (method === 'control') throw Error('当前处于规划模式，可查看任务。');
     }
@@ -65,7 +67,7 @@ function registerShared(method) {
   const fields = { ...shape };
   if (desktop) for (const field of ['permission','sandbox','approvalPolicy','delegate']) delete fields[field];
   register('relay_' + method, description, method === 'templates' ? fields : {
-    ...fields, ...context, ...(desktop ? { desktopReadOnly:z.boolean().optional() } : {}),
+    ...fields, ...context, ...desktopContext,
   }, method);
 }
 server.registerTool('relay_health', { description: '只读检查当前宿主 MCP、后台组件和磁盘安装的构建、协议与能力。', inputSchema: {},
@@ -76,16 +78,18 @@ server.registerTool('relay_health', { description: '只读检查当前宿主 MCP
 });
 registerShared('dispatch');
 registerShared('templates');
-if (!desktop) register('relay_discuss', '请 Astra 只读讨论，默认 6.3 / max。结论、证据与分歧回到负责对话。', {
+register('relay_discuss', '请 Astra 只读讨论，默认 6.3 / max。结论、证据与分歧回到负责对话。', {
   requestKey:z.string().trim().min(1).max(140), title:z.string().trim().min(1).max(160),
   question:z.string().trim().min(1).max(6000), position:z.string().trim().min(1).max(7000).describe('当前判断或疑点。'),
   materials:z.string().max(10000).optional().describe('证据、路径和约束。'),
   model:z.enum(discussionModels).optional().describe('默认 gpt-6.3-astra。'),
   effort:z.enum(discussionEfforts).default('max').describe('优先 max。ultra 和 persistent 仅限 Astra 6.3。'),
-  delegate:z.enum(['subagent']).optional().describe('等直系子代理 claim。与 delegateOrigin 互斥。'),
-  delegateOrigin:taskId.optional().describe('已就绪的直系子代理对话 ID。与 delegate 互斥。'),
-  worktree:z.boolean().optional().describe('只读讨论须省略或为 false。'),
-  ...execution, ...graph, ...notification, ...context,
+  ...(desktop ? {} : {
+    delegate:z.enum(['subagent']).optional().describe('等直系子代理 claim。与 delegateOrigin 互斥。'),
+    delegateOrigin:taskId.optional().describe('已就绪的直系子代理对话 ID。与 delegate 互斥。'),
+    worktree:z.boolean().optional().describe('只读讨论须省略或为 false。'),
+  }),
+  ...execution, ...graph, ...notification, ...context, ...desktopContext,
 }, 'discuss');
 registerShared('inspect');
 registerShared('control');
@@ -100,7 +104,7 @@ if (!desktop) register('relay_adopt', '用户明确说「查看之前派出去�
 }, 'adopt');
 
 if (desktop) register('relay_wait', '等待本对话的指定任务至多 18 秒。结束或阻塞时返回状态与当前通知 ID。', {
-  id:taskId, ...context, desktopReadOnly:z.boolean().optional(),
+  id:taskId, ...context, ...desktopContext,
 }, 'desktopWait');
 
 server.registerResource('Codex 任务面板', uri, { mimeType: 'text/html;profile=mcp-app', _meta: { ui: { prefersBorder: false } } },

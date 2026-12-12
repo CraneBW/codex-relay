@@ -208,7 +208,7 @@ export class Notices {
     if (this.closed || signal.aborted) return;
     for (const notice of notices) {
       const task = this.taskFor(notice, target, route);
-      if (!task || task.handoffState === 'waiting_user') continue;
+      if (!task || task.handoffState === 'waiting_user' || notice.delivered === 0 && task.delivery === 'sent') continue;
       if (failure?.code === routeUnavailable) {
         this.waitForRoute(task, notice, failure.message);
         continue;
@@ -225,6 +225,25 @@ export class Notices {
       { handoffState:'retry', handoffError:reason, handoffReminderAt:timeText(retryAt), noticeRouteWaiting:true };
     // Waiting for the correct backend is distinct from a failed delivery attempt.
     this.commit(task, fields, { retryAt });
+  }
+
+  // A regular macOS launch has no shared App Server. Supply receipts to the
+  // originating thread's own hooks, even after the application was closed.
+  desktopInbox(args) {
+    if (!args.origin || !args.replyRoute?.startsWith('c-') || !checkContext(args))
+      throw Error('缺少 Codex 桌面对话上下文。');
+    const messages = [];
+    for (const task of this.store.conversationTasks(args.origin)) {
+      if (args.id && task.id !== args.id || !actionableNotice(task) ||
+          noticeRecipient(task) !== args.origin || noticeReplyRoute(task) !== args.replyRoute ||
+          processing(task) || task.handoffState === 'waiting_user' || task.delivery === 'sent') continue;
+      const notice = this.store.db.prepare('SELECT * FROM notices WHERE id=?').get(task.noticeId);
+      if (!notice || !current(task, notice)) continue;
+      messages.push(noticeText(task, notice));
+      this.recordDelivery(task, notice);
+      if (messages.length === maxNoticesPerMessage) break;
+    }
+    return messages.length ? { context:hostGuide(messages.join('\n\n')) } : {};
   }
 
   recordDelivery(task, notice, failure) {

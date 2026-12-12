@@ -1,5 +1,8 @@
 import { now, terminal } from '../store.mjs';
 import { astraSpeaker } from '../discussion.mjs';
+import { isDesktopReplyRoute } from '../reply-route.mjs';
+
+export const discussionHost = task => isDesktopReplyRoute(task.replyRoute) ? 'Codex 桌面' : '反重力';
 
 export function discussionReply(task, result) {
   if (task.kind === 'discussion' && result?.disagreement !== undefined)

@@ -48,7 +48,23 @@ dsh web
 
 任务数据默认存放在 `$DSH_HOME/codex-relay`（通常是 `~/.dsh/codex-relay`）。多个 DSH 宿主进程分别使用任务库时，可在插件行的 `config.stateDir` 指定各自的绝对目录。退出 DSH 进程会保存运行进度。下次启动恢复同一任务库，待投递事件会在原对话重新打开后继续投递。
 
-## ChatGPT Community（Linux）
+## Codex 桌面版
+
+Mac 官方客户端和 Linux Community 的本地项目对话都支持 `relay_dispatch`、`relay_discuss`、`relay_wait`、核对、续跑、验收与面板。安装或更新后，在 Codex 设置的钩子页面或 CLI 的 `/hooks` 中审核 Codex Relay 的钩子。派单指定 `model: 'gpt-6.3-astra'` 即可使用 Astra 6.3。讨论默认 Astra 6.3 / `max`，可以指定 `effort`，追问时沿用原任务 ID，省略档位时沿用上一轮。讨论固定只读，规划模式仅可发起本机只读任务。
+
+### macOS 官方客户端
+
+将发行包解压到固定目录，用桌面应用及其内置的 Codex 路径安装。例如
+
+```sh
+app=/Applications/ChatGPT.app
+node scripts/install-codex-desktop.mjs --panel --macos-app "$app" \
+  --codex "$app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+```
+
+安装器为当前 `CODEX_HOME` 注册用户级 LaunchAgent。正常打开桌面应用时，当前对话可用 `relay_wait(id)` 等待任务，后台钩子在对话继续时送回回执。要在空闲时自动唤醒原对话，完全退出桌面应用后用 `~/Applications/Codex Relay.app` 启动。此入口只为本次启动配置共享 App Server，保留官方应用和系统环境。切换入口前，先等当前工作结束。
+
+### ChatGPT Community（Linux）
 
 在 Arch 解压发行包到固定目录，用桌面版附带的 Codex 安装本地插件。安装器使用当前 `CODEX_HOME`，并为该配置启动独立的 user systemd 后台。
 
