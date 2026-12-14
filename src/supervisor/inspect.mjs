@@ -7,6 +7,13 @@ import { owner } from './task.mjs';
 export const inspection = {
   inspect(a) {
     const caller = owner(a);
+    if (a.replyOffset !== undefined || a.replyKey !== undefined) {
+      if (!a.id || !Number.isSafeInteger(a.replyOffset) || a.replyOffset < 0 ||
+          a.review || a.acknowledge || a.waitForUser !== undefined || a.items)
+        throw Error('分段读取请单独提供 id 和 replyOffset，首次从 0 开始。');
+      const { task } = this.prepareInspection(a, caller);
+      return this.store.replyPage(task, a.replyKey, a.replyOffset);
+    }
     if (a.items !== undefined) {
       if (a.id || a.review !== undefined || a.acknowledge !== undefined || a.expectedNotice !== undefined ||
           a.waitForUser !== undefined || a.offset !== undefined)

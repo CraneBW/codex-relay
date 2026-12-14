@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { maxDiscussionNote } from './discussion.mjs';
 import { approvalPolicies, codingModels, difficulties, efforts, permissions, sandboxModes } from './models.mjs';
 import { builtinTemplateIds } from './templates.mjs';
 import { maxInputFiles, maxInputPath } from './task-inputs.mjs';
@@ -62,6 +63,8 @@ export const relayTools = {
     description: '查看本对话任务。用 id 单查，items 批量核对，省略时列出。',
     shape: {
       id:taskId.optional(), offset:z.number().int().nonnegative().optional(),
+      replyKey:z.string().max(160).optional().describe('指定讨论回复的 messageKey，省略时读取当前轮。搭配 replyOffset。'),
+      replyOffset:z.number().int().nonnegative().optional().describe('按 id 从 0 开始分段读讨论全文，沿用 replyKey 和返回的 nextOffset，直到 nextOffset 为 null。'),
       items:z.array(z.object({ id:taskId, expectedNotice:taskId,
         action:z.enum(['review','acknowledge']) })).min(1).max(10).optional()
         .describe('逐项填事件。交付用 review，阻塞或子代理回报用 acknowledge。'),
@@ -85,7 +88,8 @@ export const relayTools = {
       waitForMerge: z.boolean().optional().describe('工作树合并默认等结果。false 返回操作回执，可用 relay_inspect 查询。'),
       mergeStrategy: z.enum(['merge','skip']).optional().describe('工作树 accept 默认合入，冲突保持 review。skip 只验收。'),
       delegate:z.enum(['subagent']).optional().describe('讨论 resume 后等直系子代理 claim。'),
-      note: z.string().max(10000).optional(), expectedNotice: z.string().uuid().optional().describe('当前通知事件 ID。'),
+      note: z.string().max(maxDiscussionNote).optional().describe('单笔讨论追问、交接和验收最多 64000 字符，其余操作最多 10000。'),
+      expectedNotice: z.string().uuid().optional().describe('当前通知事件 ID。'),
       include:reportSections.describe('默认仅回执，可附加详情。'),
       difficulty: z.enum(difficulties).optional().describe('编码 resume 可换档，省略沿用。' + codingRoutes),
       model: z.enum(codingModels).optional().describe('resume 省略沿用，改难度时按新难度。讨论仅限 Astra。'),

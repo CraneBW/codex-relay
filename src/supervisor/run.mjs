@@ -130,7 +130,7 @@ export const execution = {
         const idleFollowup = t.resumePlan?.kind === 'followup' && prior?.status === 'inProgress' && data.thread.status?.type === 'idle';
         if (prior?.status === 'completed' || interrupted || idleFollowup) {
           const text = prior.items?.filter(i => i.type === 'agentMessage').at(-1)?.text ?? run.final;
-          t.savedOutcome = prior.status === 'completed' ? outcome(text) || stoppedResult('已找到结束的执行轮次，需要反重力核对结果。', text)
+          t.savedOutcome = prior.status === 'completed' ? outcome(text, t.kind) || stoppedResult('已找到结束的执行轮次，需要反重力核对结果。', text)
             : stoppedResult('Codex 轮次' + (prior.status === 'failed' ? '失败' : '中断'), prior.error?.message || text);
           t.turnPending = false; t.recovering = false;
           this.store.persist(t); return;
@@ -342,7 +342,7 @@ export const execution = {
       if (!t.intent && !run.fallbackStop) {
         t.turnPending = false;
         const text = p.turn.items?.filter(i => i.type === 'agentMessage').at(-1)?.text || run.final;
-        t.savedOutcome = p.turn.status === 'completed' ? outcome(text) ||
+        t.savedOutcome = p.turn.status === 'completed' ? outcome(text, t.kind) ||
           stoppedResult('Codex 已结束，交付结果需要核对。', text || '缺少结构化结果。')
           : stoppedResult('Codex 轮次' + (p.turn.status === 'failed' ? '失败' : '中断'), p.turn.error?.message || run.final);
         this.saveObservation(t, run);

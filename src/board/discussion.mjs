@@ -1,7 +1,7 @@
 import { button, el, hostLabel, interrupted, patch, plainPreview, queueText, stateBadge, statusLabel, time, withKeys } from './ui.mjs';
 import { field, handoffEntry, hasText, interruption, section, taskOverviewEntry } from './content.mjs';
 import { prose } from './markdown.mjs';
-import { acceptedDiscussionConclusion, astraSpeaker, discussionActor } from '../discussion.mjs';
+import { acceptedDiscussionConclusion, astraSpeaker, discussionActor, replyText } from '../discussion.mjs';
 
 const speakers = { main:`${hostLabel} · 主对话`, subagent:`${hostLabel} · 子代理`, astra:'Astra' };
 function actorOf(message) {
@@ -71,6 +71,7 @@ function consensusEntry(task, final, showEmpty) {
       field(body, '核心分歧', outcome.disagreement);
       field(body, '关键依据', outcome.evidence);
       field(body, '后续检验与行动', outcome.next);
+      if (outcome.replyFile) field(body, '本轮全文文件', outcome.replyFile);
       if (body !== root) root.append(body);
       return root;
     }]);
@@ -203,8 +204,7 @@ export function discussionEntries(task, tab, { state, onDiscussionWindow }) {
   }
   const result = task.result;
   const last = rounds.at(-1)?.messages.at(-1)?.[1];
-  const concatenated = [result?.summary, result?.evidence, result?.disagreement, result?.next].filter(Boolean).join('\n\n');
-  const repeated = task.status === 'done' && last && actorOf(last) === 'astra' && last.body === concatenated.slice(0, 16000)
+  const repeated = task.status === 'done' && last && actorOf(last) === 'astra' && last.body === replyText(result)
     ? last.body : '';
   return [
     ...latest,

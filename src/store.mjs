@@ -8,6 +8,7 @@ import { removeWorktree } from './worktrees.mjs';
 import { templateSnapshot } from './templates.mjs';
 import { orderTasks } from './board-order.mjs';
 import { acceptedDiscussionConclusion, discussionActor } from './discussion.mjs';
+import { DiscussionArchive, textPage } from './discussion-archive.mjs';
 import { criticalBusyTimeout, initializeSchema, iterateRows } from './store-schema.mjs';
 
 export const terminal = new Set(['done', 'cancelled']);
@@ -172,6 +173,7 @@ export class Store {
   #selectGoal;
   #selectResult;
   #historyView;
+  #lastReply;
   #derived = new WeakMap();
   #indexed = new WeakMap();
   #nextPosition = 0;
@@ -198,6 +200,7 @@ export class Store {
 
   constructor(dir) {
     this.db = new DatabaseSync(join(dir, 'tasks.sqlite'));
+    this.replies = new DiscussionArchive(dir);
     this.worktreesDir = worktreesPath(dir);
     const concurrency = Number(process.env.CODEX_RELAY_MAX_CONCURRENT);
     this.maxConcurrent = Number.isSafeInteger(concurrency) && concurrency > 0 ? concurrency : 10;
@@ -274,6 +277,8 @@ export class Store {
       throw error;
     }
     for (const task of removed) {
+      if (task.kind === 'discussion') this.replies.remove(task.id);
+      if (this.#lastReply?.id === task.id) this.#lastReply = undefined;
       this.#cancelPreview(task.id);
       if (this.#historyView?.task === task) this.#historyView = undefined;
       this.tasks.delete(task.id);
@@ -498,6 +503,12 @@ export class Store {
     // The runner and its command callbacks retain these live objects. Publish only
     // after the whole transaction commits, before waking any board or notice reader.
     for (const { live, task, diffSource, message, previewOffset } of written) {
+      if (message) {
+        if (this.#lastReply?.id === task.id) this.#lastReply = undefined;
+        for (const entry of Array.isArray(message) ? message : [message]) {
+          if (entry.actor === 'astra') this.replies.file(task.id, entry.key, entry.text);
+        }
+      }
       for (const key of Object.keys(live)) if (!Object.hasOwn(task, key)) delete live[key];
       Object.assign(live, task);
       this.#cancelPreview(task.id);
@@ -539,7 +550,7 @@ export class Store {
     for (const entry of Array.isArray(message) ? message : message ? [message] : []) {
       this.db.prepare(`INSERT INTO discussion_messages(task_id,message_key,speaker,body,at,actor) VALUES(?,?,?,?,?,?)
         ON CONFLICT(task_id,message_key) DO UPDATE SET body=excluded.body WHERE ?`)
-        .run(task.id, entry.key, entry.speaker, clip(entry.text, 16000), task.updated,
+        .run(task.id, entry.key, entry.speaker, entry.text, task.updated,
           discussionActor(entry), Number(!!entry.amend));
     }
     const diffSource = this.#writeDiff(task);
@@ -1082,12 +1093,29 @@ export class Store {
     return page;
   }
 
+  replyPage(task, replyKey = task.runKey + '/reply', offset = 0) {
+    if (task.kind !== 'discussion' || !replyKey.endsWith('/reply')) throw Error('请选择 Astra 讨论回复。');
+    // A sequential reader should not reload the entire message from disk for every page.
+    if (!offset || this.#lastReply?.id !== task.id || this.#lastReply.replyKey !== replyKey) {
+      const row = this.#discussionMessage(task.id, replyKey);
+      if (row?.actor !== 'astra') throw Error('未找到这轮讨论回复。');
+      const replyFile = this.replies.file(task.id, replyKey, row.body);
+      this.#lastReply = { id:task.id, replyKey, replyFile, body:row.body };
+    }
+    const { body, replyFile } = this.#lastReply;
+    return { id:task.id, replyKey, replyFile, ...textPage(body, offset) };
+  }
+
+  #discussionMessage(id, key) {
+    return (this.#discussionByKey ??= this.db.prepare(
+      `SELECT ${discussionColumns} FROM discussion_messages WHERE task_id=? AND message_key=?`
+    )).get(id, key);
+  }
+
   #discussionConclusion(task, history) {
     if (task.status !== 'done') return null;
     // A reopened discussion keeps the previous run's conclusion in its transcript.
-    const row = task.runKey ? (this.#discussionByKey ??= this.db.prepare(
-      `SELECT ${discussionColumns} FROM discussion_messages WHERE task_id=? AND message_key=?`
-    )).get(task.id, task.runKey + '/conclusion') : this.#discussionRows().get(task.id, 1, 0);
+    const row = task.runKey ? this.#discussionMessage(task.id, task.runKey + '/conclusion') : this.#discussionRows().get(task.id, 1, 0);
     if (row?.messageKey.endsWith('/conclusion') && row.body.trim()) return row;
     const details = history ?? (this.#history.has(task) ? this.#readHistory(task) : task);
     return acceptedDiscussionConclusion(task, details.events);
@@ -1116,7 +1144,7 @@ export class Store {
       threadId: task.threadId, upstreams, downstreams: downstreams.map(reference),
       ...(task.template ? { acceptanceCriteria: task.acceptanceCriteria } : {}),
       ...(task.originalOrigin ? { originalOrigin: task.originalOrigin, adoptedAt: task.adoptedAt } : {}),
-      result: history ? history.result : this.readResult(task), ...activity, noticeId: task.noticeId, ...transcript,
+      result: this.replies.result(task, history ? history.result : this.readResult(task)), ...activity, noticeId: task.noticeId, ...transcript,
       ...(task.kind === 'discussion' ? { discussionConclusion:this.#discussionConclusion(task, history) } : {}),
       handoff: task.handoff || null,
       deliveryError: task.deliveryError || '', turnId: task.turnId, turns: task.turns ?? null,

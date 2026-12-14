@@ -1,5 +1,10 @@
 import { effortName, modelName } from './models.mjs';
 
+export const maxDiscussionNote = 64000;
+
+export const replyText = result =>
+  [result?.summary, result?.evidence, result?.disagreement, result?.next].filter(Boolean).join('\n\n');
+
 export const astraSpeaker = ({ model, effort }) =>
   model || effort ? [modelName(model) || 'Astra', effortName(effort)].filter(Boolean).join(' · ') : 'Astra Max';
 

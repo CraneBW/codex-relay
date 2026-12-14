@@ -1,6 +1,6 @@
 import net from 'node:net';
 import { listTemplates } from '../../src/templates.mjs';
-import { conversationReceipt } from '../../src/receipts.mjs';
+import { conversationReceipt, deliveryReceipt } from '../../src/receipts.mjs';
 
 export function createRpcServer({ supervisor, store, notices, runtime, sockets, desktopRoute }) {
   return net.createServer(socket => {
@@ -13,7 +13,7 @@ export function createRpcServer({ supervisor, store, notices, runtime, sockets, 
       for (const controller of active.values()) controller?.abort();
     });
     async function respond({ id, method: wireMethod, args = {}, compact }, legacy) {
-      const method = typeof wireMethod === 'string' ? wireMethod.replace(/^v(?:[2-9]|1[0-2])\//, '') : wireMethod;
+      const method = typeof wireMethod === 'string' ? wireMethod.replace(/^v(?:[2-9]|1[0-3])\//, '') : wireMethod;
       const controller = (method === 'board' && args?.revision || method === 'desktopWait') ? new AbortController() : null;
       active.set(id, controller);
       let response;
@@ -44,6 +44,7 @@ export function createRpcServer({ supervisor, store, notices, runtime, sockets, 
           if (controller?.signal.aborted) return;
           result = store.board(args);
         } else throw Error('未知方法。');
+        result = deliveryReceipt(method, args, result);
         const receipt = compact === true ? conversationReceipt(method, args, result) : result;
         response = receipt === result ? { result } : { result:receipt, compact:true };
       } catch (e) { response = { error: e.message, errorDetails: e.details }; }

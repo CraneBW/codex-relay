@@ -56,6 +56,8 @@ description: 当用户索取可复制的中文示例、派单模板或明确调�
 
 新讨论优先用 `max`。首次调用 `relay_discuss` 和用 `resume` 追问时都可以指定 `effort`，追问默认沿用上一轮。
 
+收到 `result.previewOnly` 时，先在发起端读取 `result.replyFile` 全文再核对结论。若文件不可读，用 `relay_inspect` 传入原任务 `id`、`result.replyKey` 和 `replyOffset: 0`，按返回的 `nextOffset` 逐段读到 `null`。
+
 > 与 Astra 6.3 用 max 档讨论 [具体问题]。当前判断是 [判断]，相关证据和约束见 [材料]。给出依据和仍存的分歧。
 
 > 收到讨论结论后，改用 high 档在原会话追问 [问题]，核对 [材料]。

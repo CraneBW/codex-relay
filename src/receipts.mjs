@@ -13,6 +13,28 @@ const reviewFields = [...identity, ...execution, 'kind', 'result', 'command', 'c
   'worktreeReviewDelta', 'worktreeAcceptance', 'mergeStatus', 'diffAvailable', 'diffTruncated'];
 const linkedEvidence = ['acceptanceCriteria', 'dependsOn', 'upstreams', 'downstreams'];
 
+function discussionReceipt(task) {
+  if (!task?.result?.replyKey || task.result.replyLength <= 8000) return task;
+  const { result:reply, ...meta } = task;
+  const preview = { ...reply };
+  for (const key of ['summary','evidence','disagreement','next']) {
+    const text = reply[key];
+    if (text.length > 600) preview[key] = text.slice(0, 600).replace(/[\uD800-\uDBFF]$/, '') + '…';
+  }
+  // Put the location before any large task metadata, even in an expanded review.
+  const readFull = (reply.replyFile ? '先读发起端 replyFile 全文。无法打开时，' : '文件不可用，') +
+    '用 relay_inspect(id, replyKey, replyOffset: 0) 读取，按 nextOffset 续读至 null。';
+  return { result:{ previewOnly:true, readFull, ...preview }, ...meta };
+}
+
+export function deliveryReceipt(method, args, reply) {
+  if (!['inspect','desktopWait','control'].includes(method) ||
+      args.include?.some(section => section === 'full' || section === 'discussion')) return reply;
+  if (method === 'inspect' && args.items && reply?.tasks)
+    return { ...reply, tasks:reply.tasks.map(item => item.task ? { ...item, task:discussionReceipt(item.task) } : item) };
+  return discussionReceipt(reply);
+}
+
 function pick(reply, fields) {
   return Object.fromEntries(fields.filter(field => reply[field] != null).map(field => [field, reply[field]]));
 }

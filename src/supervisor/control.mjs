@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { maxDiscussionNote } from '../discussion.mjs';
 import { codingProfile, discussionProfile, sessionPermission } from '../models.mjs';
 import { clip, now, taskLabel, terminal } from '../store.mjs';
 import { requireDirectChild } from '../lineage.mjs';
@@ -58,7 +59,8 @@ export const control = {
       }
       t.status = t.result.outcome === 'done' ? 'review' : 'blocked';
       if (!t.turnPending && t.resumePlan?.kind === 'recover') delete t.resumePlan;
-      t.current = t.result.summary; this.store.log(t, t.status, t.current); notify = true;
+      t.current = t.kind === 'discussion' ? clip(t.result.summary, 400) : t.result.summary;
+      this.store.log(t, t.status, t.result.summary); notify = true;
       if (t.savedOutcome) message = discussionReply(t, t.result);
     } else if (intent?.kind === 'shutdown' || afterCrash) {
       t.status = 'queued'; t.recovering = true; t.current = '已保存，重开后继续原任务';
@@ -136,6 +138,8 @@ export const control = {
       throw Error('delegate: subagent 仅用于主对话重新委托讨论续跑。');
     if (main && t.reviewRequired && t.status === 'review' && ['accept', 'resume'].includes(a.action) && t.reviewedRunKey !== t.runKey)
       throw Error('请先用 relay_inspect(id, review: true) 开始本轮主对话审核。');
+    const noteLimit = discussion && ['resume','handover','accept'].includes(a.action) ? maxDiscussionNote : 10000;
+    if (a.note?.length > noteLimit) throw Error('本次操作的 note 最多 ' + noteLimit + ' 字符。');
     if (a.note !== undefined) a = { ...a, note: executionText(a.note) };
     if (a.resumeIntent !== undefined && (a.action !== 'resume' || !['recover', 'followup'].includes(a.resumeIntent)))
       throw Error('resumeIntent 仅用于 resume，取值为 recover 或 followup。');

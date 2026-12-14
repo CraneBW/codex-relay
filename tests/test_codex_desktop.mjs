@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import { join } from 'node:path';
@@ -178,6 +178,46 @@ test('Codex desktop wakes the signed original conversation with review and block
   assert.deepEqual(answer.structuredContent.discussion.map(item=>item.speaker),
     ['Codex 桌面','Astra 6.3 · max','Codex 桌面','Astra 6.3 · high','Codex 桌面']);
 
+  const long = (await call('discuss',args({ ...question, requestKey:'long', question:'QUICK LONG_ASTRA',
+    position:'原'.repeat(6900), materials:'材'.repeat(9800) + '材料尾' }))).structuredContent;
+  const settled = (await call('wait',args({ id:long.id }))).structuredContent;
+  assert.equal(settled.status, 'review');
+  await sent(settled.noticeId);
+  const checked = (await call('inspect',args({ id:long.id, review:true, expectedNotice:settled.noticeId }))).structuredContent;
+  assert.equal(checked.result.previewOnly,true);
+  assert.match(checked.result.readFull,/replyOffset/);
+  const { replyFile, replyKey, replyLength } = checked.result;
+  assert.equal(replyFile,settled.result.replyFile);
+  assert.ok(replyFile.startsWith(join(desktop,'discussion-replies') + '/'));
+  assert.equal(statSync(replyFile).mode & 0o777,0o600);
+  const expected = ['甲'.repeat(2999) + '🌱' + '结'.repeat(5000) + '结论尾', '证据'.repeat(12000) + '证据尾',
+    '反例'.repeat(3200) + '分歧尾', '建议'.repeat(2400) + '建议尾'].join('\n\n');
+  assert.equal(readFileSync(replyFile,'utf8'),expected);
+  assert.equal(replyLength,expected.length);
+  const full = (await call('inspect',args({ id:long.id, include:['discussion'] }))).structuredContent;
+  assert.ok(full.discussion[0].body.endsWith('材料尾'));
+  assert.equal(full.discussion[1].body,expected);
+  assert.ok(full.result.next.endsWith('建议尾'));
+  assert.equal((await call('inspect',args({ id:long.id, replyOffset:0 },other))).isError,true);
+  assert.equal((await call('inspect',args({ id:long.id, replyOffset:3000 }))).isError,true);
+  assert.equal((await call('inspect',args({ id:first.id, replyKey, replyOffset:0 }))).isError,true);
+  rmSync(replyFile);
+  let replyOffset = 0, joined = '';
+  do {
+    const part = (await call('inspect',args({ id:long.id, replyKey, replyOffset }))).structuredContent;
+    assert.equal(part.replyKey,replyKey);
+    assert.equal(part.replyOffset,replyOffset);
+    assert.ok(part.text.isWellFormed());
+    joined += part.text;
+    replyOffset = part.nextOffset;
+  } while (replyOffset !== null);
+  assert.equal(joined,expected);
+  assert.equal(readFileSync(replyFile,'utf8'),expected);
+  const conclusion = '独立核对'.repeat(5000) + '结论末尾';
+  const accepted = (await call('control',args({ id:long.id, action:'accept', note:conclusion,
+    expectedNotice:settled.noticeId, include:['discussion'] }))).structuredContent;
+  assert.equal(accepted.discussionConclusion.body,conclusion);
+  assert.equal(accepted.discussion.at(-1).body,conclusion);
   // Normal macOS launch: no shared listener. Only the original signed conversation receives its backlog.
   for (const connection of app.clients) connection.terminate();
   http.close(); await once(http,'close');

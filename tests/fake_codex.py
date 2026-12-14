@@ -72,6 +72,10 @@ def finish(kind, deliver=True):
         data["disagreement"] = ""
         if "WIDE_CONTEXT" in turn["items"][0]["content"][0]["text"]:
             data.update(summary="摘要" * 700, evidence="证据" * 900, disagreement="替代解释仍需源数据")
+        if "LONG_ASTRA" in turn["items"][0]["content"][0]["text"]:
+            data.update(summary="甲" * 2999 + "🌱" + "结" * 5000 + "结论尾",
+                        evidence="证据" * 12000 + "证据尾",
+                        disagreement="反例" * 3200 + "分歧尾", next="建议" * 2400 + "建议尾")
     i={"type":"agentMessage","text":json.dumps(data),"id":"message","phase":"final_answer"}
     if deliver: event("item/completed", dict(threadId=thread,turnId=turn["id"],item=i))
     turn["items"].append(i); turn["status"]="completed"; save_thread(thread,records)

@@ -108,6 +108,9 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 - `relay_dispatch` 和 `relay_discuss` 可以用同一对话内的 `graphId` 组成任务依赖图。`graphTitle` 设置任务群标题，`nodeLabel` 设置节点短名。先派独立节点，再以任务 UUID 或 `requestKey` 填写下游的 `dependsOn`。上游进入 `review` 后由反重力逐项验收，全部 `accept` 后下游自动参与调度。首次启动时会收到已验收上游的结论、证据与验收备注，讨论上游还会传递分歧与限制和已有的子代理交接纪要。单条结论、证据和验收备注分别最多传递 1200、1600 和 1000 字符，上游上下文合计最多 12000 字符。
 - `relay_control(action: 'cancel')` 默认只取消指定任务。传 `cascade: true` 会一并取消同一对话内仍处于 `queued` 的直接和间接下游，并记录取消原因。已结束的任务也可作为级联起点。
 - 用 `relay_discuss` 提供具体问题、初步判断和可核对的材料。新讨论默认 **Astra 6.3 / `max`**，优先使用 `max`。首轮可传 `effort` 换档。追问用 `relay_control(action: 'resume', effort: 'high', ...)`，省略模型和档位时沿用上一轮。旧讨论默认保留 Astra 6.2，显式传 `model: 'gpt-6.3-astra'` 可在原会话升级。讨论始终只读，交回后由原主对话审核。
+- Relay 完整保存每轮 Astra 的结论、证据、分歧和后续建议。单笔讨论的追问、交接和验收 `note` 最多 64,000 字符。超过 4,000 字符的回复按轮写入发起端 Relay 数据目录的 `discussion-replies/`，随任务过期清理。即使通过 SSH 讨论，也不会改动被讨论的项目。
+- 超过 8,000 字符时，常规回执用 `result.previewOnly` 标出预览。请先按 `result.replyFile` 读取 Markdown。文件不可用时，调用 `relay_inspect`，传入原任务 `id`、`replyKey` 和 `replyOffset: 0`，继续用同一键和返回的 `nextOffset` 读取，直到它为 `null`。偏移量按 UTF-16 计算，每段最多 3,000 个单位。查询历史轮次用相应回复的 `messageKey` 作为 `replyKey`。面板和显式 `include: ["discussion"]` 保留原文。
+- 若旧版回执已截断，可在执行机运行 `python3 scripts/export-discussion.py <原生线程ID或JSONL路径> -o 回复.md`，从本地 Codex 会话记录导出已保存的完整回复。此命令只读取指定记录，要求输出文件尚不存在。
 - 面板的任务列表、依赖图和详情头部都显示当前模型、思考等级和会话权限，续跑调整后随状态刷新。完全开放、免审批和严格审批均有文字标识。详情可查看目标、目录和当前步骤。「执行记录」可查看最近 5 条命令的状态、退出码和输出片段。详情字段 `commands` 按执行顺序返回，`command` 仍指向最新命令。
 - 有任务群时，面板按依赖层级绘制节点和箭头，可切换任务群并点击任意节点查看详情。图外占锁任务通过写锁等待连线接入。任务头部的群徽章可打开对应依赖图，详情中的前置任务和后续任务可直接跳转。
 - 一次命令失败会记入进度。当 Codex 明确报告无法推进、请求宿主介入，或执行轮次异常结束时，插件唤醒反重力。它可以给 Codex 一条新线索，也可以先接手工作目录解决问题，再把结论交还原会话。
