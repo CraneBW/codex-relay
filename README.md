@@ -84,6 +84,14 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 
 新单在目标机 Codex 原生列表中按 `反重力派出_MM_DD_HH_主题` 命名，时间取发起端登记时的本地时间。使用任务 ID 调用 `resume` 续跑，已验收的任务也可继续。执行中用 `steer` 补充材料。执行机、实际绝对目录和 Codex 线程 ID 随任务保留。结果回到发起对话，交付路径按 `主机:路径` 阅读。本机与 SSH 重连均可用 `resumeIntent: 'recover'` 核对原轮次。如果还要执行一条新要求，使用 `resumeIntent: 'followup'` 并在 `note` 中写出要求。
 
+## Astra 6.3 持续模式
+
+在对话中说「用 Astra 6.3 持续模式，只读审查这次改动」。也可以在任务面板打开**模板**，勾选「在派单短句中指定 Astra 6.3 持续模式」，复制短句后发给原对话。重新打开模板时选项恢复关闭。面板支持搜索「持续模式」和 `persistent`。
+
+- 派单、只读讨论或续跑时传 `effort: 'persistent'` 即可。Relay 自动选择 `gpt-6.3-astra`，优先于难度、模板和上一轮的默认模型。显式指定其他模型时会提示冲突。
+- 续跑保留原会话。省略档位和难度会沿用持续模式，改用 `effort: 'max'` 可退出。旧版 Astra 6.2 讨论也可通过指定 `persistent` 在原会话切换到 6.3。
+- 新派单默认仍为 Sol / `high`，新讨论默认仍为 Astra 6.3 / `max`。持续模式使用 Codex 原生思考档位，权限、超时和验收规则保持不变。需要原生 `/goal` 时单独传 `goalMode: true`。
+
 ## 任务如何流转
 
 - 明确要求 Codex 使用 `/goal` 时，派单传 `goalMode: true`，在 `goal` 写目标和通过条件。Relay 在实际执行机的 Codex 原生会话创建目标，跟踪自动续轮，最后把结果发回负责对话验收。续跑沿用原会话。目标与上游材料合计受 Codex 的 4000 字符限制。
@@ -93,13 +101,13 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 - 验收和阻塞处理由负责对话完成。通知只带任务、当前事件、核对入口和远端位置，详情按需查询。讨论审核指南等到主对话开始审核才读取。Relay 会过滤夹带在派单或续跑中的带标记宿主指令，并在本机和 SSH 启动的执行进程中停用桌面 Relay 宿主插件。
 - 升级后继续使用原生会话 ID。旧版已经写入原生记录的内容会随历史保留。执行端按当前任务职责交付，验收仍由负责对话完成。
 - 反重力按任务选择默认模型和思考等级。简单修改用 `simple`（`gpt-6-luna` / `low`），实际点击、填表或截图验收等浏览器操作用 `browser`（`gpt-6.1-terra` / `medium`），纯前端代码修改按开发难度选档。常规开发和调试用 `standard`（`gpt-6.2-sol` / `high`），也是省略 `difficulty` 时的默认值。困难任务用 `hard`（Sol / `xhigh`），极高难度或错误代价高用 `exceptional`（Sol / `max`）。
-- `relay_dispatch` 支持独立指定 `model` 和 `effort`，省略的参数按难度取默认值。例如只指定 `effort: low` 时，默认仍用 Sol。编码任务 `resume` 时也可以独立指定两项。给出 `difficulty` 时，省略的参数按新难度取默认值。省略 `difficulty` 时，省略的参数沿用上一轮。派单或续跑选 Astra 6.3 时传 `model: 'gpt-6.3-astra'`。可用档位为 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`、`persistent`。Relay 也保留 `gpt-6.2-astra`。Terra 最高 `ultra`，Luna、Sol 和 Astra 6.2 最高 `max`。
+- `relay_dispatch` 支持独立指定 `model` 和 `effort`，除持续模式自动选用 Astra 6.3 外，省略的参数按难度取默认值。例如只指定 `effort: low` 时，默认仍用 Sol。编码任务 `resume` 时也可以独立指定两项。给出 `difficulty` 时，省略的参数按新难度取默认值。省略 `difficulty` 时，省略的参数沿用上一轮。派单或续跑选 Astra 6.3 时传 `model: 'gpt-6.3-astra'`。可用档位为 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`、`persistent`。Relay 也保留 `gpt-6.2-astra`。Terra 最高 `ultra`，Luna、Sol 和 Astra 6.2 最高 `max`。
 - 同目录只读任务可以并发，包括 Astra 讨论。工作目录互不包含的写任务也可并发。默认同一目录或上下级目录的共享写任务排队，面板展示排队原因及占锁任务。
 - Git 仓库内的 `relay_dispatch(mode: 'write', worktree: true)` 使用启动时 HEAD 建立独立工作树，同目录写任务可并发。待验收详情展示相对起始提交的 Diff。默认 `accept` 将任务结果以一个提交合入派单分支，并将任务副本移入保留目录。如果副本中有被 Git 忽略的文件、仅存在于暂存区的版本等独有数据，Relay 会保留原路径。可在任务详情中查看位置。冲突或会被覆盖的本地改动会阻止合并，并返回涉及文件和工作树路径供反重力处理。使用 `accept(mergeStrategy: 'skip')` 可只验收，副本保留至过期清理。交付会记录被审阅的 Git 树和派单分支。验收前切换分支，或修改任务副本，都需要处理面板提示后再验收。对耗时合并可传 `waitForMerge: false`，随后查询同一任务。自动合并需要 Git 2.38 或更新版本。
 - 后台组件默认同时运行最多 10 个 Codex 进程。通过环境变量 `CODEX_RELAY_MAX_CONCURRENT` 设置正整数上限。可运行的任务超出上限时，`waitInfo.kind` 为 `concurrency`，`blockers` 列出占用槽位的任务。进程退出后自动调度排队任务。
 - `relay_dispatch` 和 `relay_discuss` 可以用同一对话内的 `graphId` 组成任务依赖图。`graphTitle` 设置任务群标题，`nodeLabel` 设置节点短名。先派独立节点，再以任务 UUID 或 `requestKey` 填写下游的 `dependsOn`。上游进入 `review` 后由反重力逐项验收，全部 `accept` 后下游自动参与调度。首次启动时会收到已验收上游的结论、证据与验收备注，讨论上游还会传递分歧与限制和已有的子代理交接纪要。单条结论、证据和验收备注分别最多传递 1200、1600 和 1000 字符，上游上下文合计最多 12000 字符。
 - `relay_control(action: 'cancel')` 默认只取消指定任务。传 `cascade: true` 会一并取消同一对话内仍处于 `queued` 的直接和间接下游，并记录取消原因。已结束的任务也可作为级联起点。
-- 用 `relay_discuss` 提供具体问题、初步判断和可核对的材料。新讨论默认 **Astra 6.3 / `max`**，优先使用 `max`。首轮可传 `effort` 换档。追问用 `relay_control(action: 'resume', effort: 'high', ...)`，省略模型和档位时沿用上一轮。旧讨论会保留 Astra 6.2，显式传 `model: 'gpt-6.3-astra'` 可在原会话升级。讨论始终只读，交回后由原主对话审核。
+- 用 `relay_discuss` 提供具体问题、初步判断和可核对的材料。新讨论默认 **Astra 6.3 / `max`**，优先使用 `max`。首轮可传 `effort` 换档。追问用 `relay_control(action: 'resume', effort: 'high', ...)`，省略模型和档位时沿用上一轮。旧讨论默认保留 Astra 6.2，显式传 `model: 'gpt-6.3-astra'` 可在原会话升级。讨论始终只读，交回后由原主对话审核。
 - 面板的任务列表、依赖图和详情头部都显示当前模型、思考等级和会话权限，续跑调整后随状态刷新。完全开放、免审批和严格审批均有文字标识。详情可查看目标、目录和当前步骤。「执行记录」可查看最近 5 条命令的状态、退出码和输出片段。详情字段 `commands` 按执行顺序返回，`command` 仍指向最新命令。
 - 有任务群时，面板按依赖层级绘制节点和箭头，可切换任务群并点击任意节点查看详情。图外占锁任务通过写锁等待连线接入。任务头部的群徽章可打开对应依赖图，详情中的前置任务和后续任务可直接跳转。
 - 一次命令失败会记入进度。当 Codex 明确报告无法推进、请求宿主介入，或执行轮次异常结束时，插件唤醒反重力。它可以给 Codex 一条新线索，也可以先接手工作目录解决问题，再把结论交还原会话。

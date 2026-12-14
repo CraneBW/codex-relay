@@ -1,7 +1,7 @@
-import { modelName } from './models.mjs';
+import { effortName, modelName } from './models.mjs';
 
 export const astraSpeaker = ({ model, effort }) =>
-  model || effort ? [modelName(model) || 'Astra', effort].filter(Boolean).join(' · ') : 'Astra Max';
+  model || effort ? [modelName(model) || 'Astra', effortName(effort)].filter(Boolean).join(' · ') : 'Astra Max';
 
 export const discussionActor = message => message.actor ?? (message.speaker?.startsWith('Astra ') ? 'astra' : 'main');
 

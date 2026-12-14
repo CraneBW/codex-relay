@@ -28,7 +28,7 @@ export function installedBuild(root) {
 const protocol = { name: 'relay-worker', min: 1, max: 12 };
 const capabilities = role => [role === 'mcp' ? 'relay_health' : 'health', 'inspect.acknowledge', 'adopt.scope', 'dispatch.worktree',
   'inspect.waitForUser', 'control.resumeIntent', 'control.waitForMerge', 'board.workspaceHost', 'notice.replyRoute', 'inspect.items',
-  'dispatch.inputFiles', 'control.items', 'dispatch.astra63', 'discuss.model', 'discuss.effort'];
+  'dispatch.inputFiles', 'control.items', 'dispatch.astra63', 'discuss.model', 'discuss.effort', 'effort.persistent'];
 
 export function runningRuntime(root, role) {
   return { ...installedBuild(root), version, protocol, capabilities: capabilities(role) };

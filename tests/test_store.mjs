@@ -601,7 +601,7 @@ test('board filters by status, query words and workspace boundary', t => {
   const records = [
     task({ title: 'Fix login', status: 'running', cwd: '/w/app' }),
     task({ title: 'Review API', status: 'review', cwd: '/w/app/api', model: 'gpt-6-luna' }),
-    task({ title: 'Old work', status: 'done', cwd: '/w/application' }),
+    task({ title: 'Old work', status: 'done', cwd: '/w/application', model:'gpt-6.3-astra', effort:'persistent' }),
     task({ title: 'Stuck', status: 'blocked', cwd: '/x' }),
   ];
   for (const record of records) store.persist(record);
@@ -611,6 +611,7 @@ test('board filters by status, query words and workspace boundary', t => {
   assert.deepEqual(titles({ filter: 'done' }), ['Old work']);
   assert.deepEqual(titles({ query: 'LUNA review' }), ['Review API']);
   assert.deepEqual(titles({ query: 'luna login' }), []);
+  for (const query of ['持续模式', 'Astra persistent']) assert.deepEqual(titles({ query }), ['Old work']);
   assert.deepEqual(titles({ workspace: '/w/app' }), ['Fix login', 'Review API']);
   const board = store.board({ limit: 1 });
   assert.equal(board.total, 4);

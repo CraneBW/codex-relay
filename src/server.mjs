@@ -83,7 +83,7 @@ register('relay_discuss', '请 Astra 只读讨论，默认 6.3 / max。结论、
   question:z.string().trim().min(1).max(6000), position:z.string().trim().min(1).max(7000).describe('当前判断或疑点。'),
   materials:z.string().max(10000).optional().describe('证据、路径和约束。'),
   model:z.enum(discussionModels).optional().describe('默认 gpt-6.3-astra。'),
-  effort:z.enum(discussionEfforts).default('max').describe('优先 max。ultra 和 persistent 仅限 Astra 6.3。'),
+  effort:z.enum(discussionEfforts).default('max').describe('优先 max。持续模式用 persistent。ultra 和 persistent 仅限 Astra 6.3。'),
   ...(desktop ? {} : {
     delegate:z.enum(['subagent']).optional().describe('等直系子代理 claim。与 delegateOrigin 互斥。'),
     delegateOrigin:taskId.optional().describe('已就绪的直系子代理对话 ID。与 delegate 互斥。'),

@@ -44,6 +44,20 @@ test('Astra 6.3 accepts its advertised efforts and defaults only discussions to 
   assert.equal(discussionProfile({ effort:'low' }, { model:astra62 }).model, astra62);
 });
 
+test('persistent selects Astra 6.3 only on request and respects explicit model choices', () => {
+  const active = { model:astra, effort:'persistent', difficulty:'hard' };
+  assert.deepEqual(codingProfile('hard', 'persistent'), active);
+  assert.deepEqual(codingProfile(undefined, 'persistent', codingProfile('hard')), active);
+  assert.deepEqual(codingProfile(undefined, undefined, active), active);
+  assert.deepEqual(codingProfile(undefined, 'max', active), { ...active, effort:'max' });
+  assert.deepEqual(codingProfile('standard', undefined, active), codingProfile());
+  assert.throws(() => codingProfile(undefined, undefined, active, sol), /persistent/);
+  const old = { model:astra62, effort:'max', difficulty:null };
+  assert.deepEqual(discussionProfile({}, old), old);
+  assert.deepEqual(discussionProfile({ effort:'persistent' }, old), { ...active, difficulty:null });
+  assert.throws(() => discussionProfile({ model:astra62, effort:'persistent' }), /persistent/);
+});
+
 test('sessionPermission resolves presets, overrides and retention', () => {
   const tuple = value => [value.permission, value.sandbox, value.approvalPolicy];
   assert.deepEqual(tuple(sessionPermission({ mode: 'write' })), ['default', 'workspace-write', 'on-request']);

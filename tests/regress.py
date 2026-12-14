@@ -284,6 +284,7 @@ def check_routing(m):
         ({"model": astra, "effort": "max", "mode": "write", "permission": "full"}, astra, "max", "standard"),
         ({"model": astra, "difficulty": "hard"}, astra, "xhigh", "hard"),
         ({"model": astra, "effort": "persistent"}, astra, "persistent", "standard"),
+        ({"effort": "persistent"}, astra, "persistent", "standard"),
         ({"model": astra, "effort": "ultra"}, astra, "ultra", "standard"),
         ({"model": astra62, "effort": "max"}, astra62, "max", "standard"),
     ]
@@ -297,6 +298,9 @@ def check_routing(m):
         thread, revision = check_profile(m, task, model, effort, difficulty, "thread/start")
         expected = full_access if overrides.get("permission") == "full" else default_write
         assert check_access(m, task, expected, "thread/start") == thread
+        if overrides == {"effort": "persistent"}:
+            assert m.scoped("relay_dispatch", {**args, "model": astra})["id"] == task
+            assert not item.get("goalMode")
         if not overrides:
             for invalid_model in (luna, sol, astra62):
                 rejected(lambda: m.control(task, "resume", "继续核对结果", model=invalid_model, effort="ultra"),
@@ -318,6 +322,9 @@ def check_routing(m):
                 ({"model": terra}, terra, "low", "standard"),
                 ({"effort": "medium"}, terra, "medium", "standard"),
                 ({}, terra, "medium", "standard"),
+                ({"effort": "persistent"}, astra, "persistent", "standard"),
+                ({}, astra, "persistent", "standard"),
+                ({"effort": "max"}, astra, "max", "standard"),
                 ({"difficulty": "hard"}, sol, "xhigh", "hard"),
                 ({"difficulty": "simple", "effort": "high"}, luna, "high", "simple"),
                 ({"difficulty": "browser", "model": sol}, sol, "medium", "browser"),
@@ -373,7 +380,7 @@ def check_routing(m):
     notice(task, timeout=12)
     thread, _ = check_profile(m, task, astra, "medium", None, "thread/start")
     for overrides, effort in [({}, "medium"), ({"effort": "ultra"}, "ultra"),
-                              ({"effort": "persistent"}, "persistent"), ({"effort": "max"}, "max")]:
+                              ({"effort": "persistent"}, "persistent"), ({}, "persistent"), ({"effort": "max"}, "max")]:
         m.review(task)
         n = len(messages())
         m.control(task, "resume", "核对新证据", **overrides)

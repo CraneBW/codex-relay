@@ -511,6 +511,8 @@ button.group-badge:hover { color: var(--accent); background: var(--selection) }
 .reader-scroll { padding: 10px 12px 14px; overflow: auto; overscroll-behavior: contain }
 .reader .reader-prose { font: 13.5px/1.68 var(--sans); max-width: 74ch }
 .templates { max-width: min(560px, calc(100% - 22px)) }
+.template-effort { display: flex; align-items: center; gap: 7px; padding: 8px; background: var(--bg-subtle); border-radius: 5px; cursor: pointer }
+.template-effort input { margin: 0; accent-color: var(--accent) }
 #templates-list { list-style: none; margin: 0; padding: 0 }
 .template { display: grid; gap: 4px; padding: 8px 0; overflow-wrap: anywhere }
 .template + .template { border-top: 1px solid var(--line) }

@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { modelName, sessionPermission } from './models.mjs';
+import { effortName, modelName, sessionPermission } from './models.mjs';
 import { inside, realWorkspacePath, worktreesPath } from './paths.mjs';
 import { removeWorktree } from './worktrees.mjs';
 import { templateSnapshot } from './templates.mjs';
@@ -64,7 +64,7 @@ function searchText(task) {
   const { id, title, nodeLabel, graphTitle, graphId, model, effort, cwd, mode, status, template } = task;
   const { permission, sandbox, approvalPolicy } = sessionPermission({ mode }, task);
   return [id, title, nodeLabel, graphTitle, graphId, model, modelName(model), effort, cwd, task.host, task.sessionName, template,
-    permission, sandbox, approvalPolicy, status].join(' ').toLowerCase();
+    permission, sandbox, approvalPolicy, status, effortName(effort)].join(' ').toLowerCase();
 }
 
 const tokenFields = ['totalTokens', 'inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens',

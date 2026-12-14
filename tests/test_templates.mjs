@@ -30,6 +30,15 @@ test('builtins resolve by ID, Chinese name and alias with the documented default
   assert.throws(() => renderTemplate({ template: 'no-such-template' }, builtins), /未知的任务模板/);
 });
 
+test('persistent overrides a template model for this dispatch and keeps the read-only scope', () => {
+  const registry = loadTemplates({ env:configured({ 'code-review':{ model:'gpt-6.2-sol', effort:'high' } }) });
+  const args = { template:'code-review', effort:'persistent' };
+  const task = renderTemplate(args, registry);
+  assert.deepEqual([task.model, task.effort, task.mode], ['gpt-6.3-astra','persistent','read']);
+  assert.equal(renderTemplate({ ...args, model:'gpt-6-luna' }, registry).model, 'gpt-6-luna');
+  assert.equal(renderTemplate({ template:'code-review' }, registry).model, 'gpt-6.2-sol');
+});
+
 test('file mapping adds and partially overrides templates, with environment JSON taking priority', t => {
   const home = mkdtempSync(join(tmpdir(), 'relay-templates-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));

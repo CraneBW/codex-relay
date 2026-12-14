@@ -71,6 +71,7 @@ test('DSH dispatches in its session workspace and returns delivery and blockers 
   apply(ctx, { stateDir:state });
   assert.equal(guide.name, 'tool:codex-relay');
   assert.match(guide.text, /relay_dispatch.*expectedNotice/s);
+  assert.match(guide.text, /持续模式.*effort=persistent/);
   t.after(async () => {
     for (const dispose of cleanup.reverse()) await dispose();
     const runtime = createHash('sha256').update(state).digest('hex').slice(0, 16);
@@ -78,8 +79,9 @@ test('DSH dispatches in its session workspace and returns delivery and blockers 
     rmSync(directory, { recursive:true, force:true });
   });
   const call = (method, args, agent = first) => tools.get('relay_' + method).execute(args, { agent, signal:scope });
-  const spec = { requestKey:'initial', title:'Workspace check', goal:'QUICK', mode:'read' };
+  const spec = { requestKey:'initial', title:'Workspace check', goal:'QUICK', mode:'read', effort:'persistent' };
   const task = await call('dispatch', spec);
+  assert.deepEqual([task.model, task.effort], ['gpt-6.3-astra', 'persistent']);
   assert.equal(task.executionCwd, project);
   assert.equal(task.usage, undefined);
   assert.equal((await call('dispatch', spec)).id, task.id);

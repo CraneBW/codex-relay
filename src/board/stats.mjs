@@ -1,4 +1,4 @@
-import { difficulties, discussionModels, luna, modelName, sol, terra } from '../models.mjs';
+import { difficulties, discussionModels, effortName, luna, modelName, sol, terra } from '../models.mjs';
 import {
   $, difficultyLabels, el, formatCount, formatDuration, formatPercent, formatTokens, interrupted, labels,
   modelClass, patch, running, setText, statusLabel, svg,
@@ -113,7 +113,7 @@ export function taskOverview(task) {
   const root = el('div', null, 'task-data');
   const model = {
     label:'模型', value:modelLabel(task.model), tone:modelClass(task.model), title:task.model,
-    detail:[task.effort, formatCount(task.turns) + ' 轮', Object.keys(task.modelUsage ?? {}).length > 1 && '含多模型切换']
+    detail:[effortName(task.effort), formatCount(task.turns) + ' 轮', Object.keys(task.modelUsage ?? {}).length > 1 && '含多模型切换']
       .filter(Boolean).join(' · '),
   };
   const taskType = task.difficulty ? difficultyLabels[task.difficulty] ?? task.difficulty

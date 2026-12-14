@@ -43,6 +43,7 @@ const descriptions = {
 };
 
 const dispatchGuide = [
+  '用户选持续模式时，派单或续跑传 effort=persistent，自动使用 Astra 6.3。',
   '用 relay_dispatch 给出目标、必要证据、约束和通过条件。默认当前目录。SSH 用别名和远端绝对路径。执行路径清楚时可降低模型档或 effort。仅需集中回看时共用 notifyGroup。',
   '交付和阻塞会唤醒负责对话。按通知用当前 expectedNotice 核对，确认后验收，续跑沿用任务 ID。',
   '用户在新对话明确要求查看或接手旧任务时用 relay_adopt。接手原对话用 scope: conversation，有多个候选时按标题消歧。接手单笔用 id。',

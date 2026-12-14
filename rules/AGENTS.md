@@ -6,6 +6,7 @@
 
 ## 派单与续跑
 
+- 用户选「持续模式」时，派单、讨论或续跑传 `effort: 'persistent'`，自动选 Astra 6.3。续跑可传 `effort: 'max'` 切回 max。原生 `/goal` 单独指定。
 - 写明目标、范围、必要证据与通过条件。新任务用稳定的 `requestKey`，重试沿用首次参数。纯阅读用 `read`，有写入用 `write`。模板用 `template`，需要查预设时用 `relay_templates`。
 - 简单修改用 `simple`，需要实际点击、填表或截图验收用 `browser`，常规开发用 `standard`，复杂排障用 `hard`，极高代价用 `exceptional`。执行路径和验收明确时可降低模型或 effort，例如用 Sol 的 `low` 或 `medium`。指定 Astra 派单时优先用 `model: 'gpt-6.3-astra'`。用户明确要求原生 `/goal` 时传 `goalMode: true`。
 - 本机沿用当前项目。SSH 用发起端已配置的 `host` 别名和目标机绝对 `cwd`，交付标明 `host:路径`。优先复用已知位置。续跑按原 ID 保持主机、目录和原生会话，已验收任务也可追问。

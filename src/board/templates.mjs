@@ -16,12 +16,26 @@ export function templateRow(template) {
 
 export function createTemplatesDialog() {
   const dialog = $('templates'), toggle = $('templates-toggle'), error = $('templates-error');
-  toggle.onclick = () => dialog.showModal();
+  const persistent = $('templates-persistent');
+  let presets = [];
+  const render = () => patch($('templates-list'), presets.map(template => {
+    const row = persistent.checked ? { ...template,
+      promptHint:template.promptHint + ' 本次派单用 Astra 6.3 持续模式（effort=persistent）。' } : template;
+    return [template.id, row, templateRow];
+  }));
+  persistent.onchange = render;
+  toggle.onclick = () => {
+    persistent.checked = false;
+    render();
+    dialog.showModal();
+  };
   $('templates-close').onclick = () => dialog.close();
   return ({ templates = [], templateError }) => {
     toggle.hidden = !templates.length && !templateError;
     setText(error, templateError || '');
     error.hidden = !templateError;
-    patch($('templates-list'), templates.map(template => [template.id, template, templateRow]));
+    presets = templates;
+    persistent.disabled = !presets.length;
+    render();
   };
 }

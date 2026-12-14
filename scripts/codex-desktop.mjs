@@ -34,6 +34,7 @@ if (mode === 'bridge') {
   if (event.hook_event_name === 'SessionStart') {
     const { hostGuide } = await import('../src/prompt-scope.mjs');
     const guide = '按用户要求用 relay_dispatch 派单，指定 Astra 6.3 时传 model=gpt-6.3-astra。用 relay_discuss 只读讨论，默认 Astra 6.3 / max，effort 可选。' +
+      '用户选持续模式时传 effort=persistent，自动使用 Astra 6.3。' +
       (shared ? '交付与阻塞回到原对话，空闲时会自动唤醒。' : '当前轮需要结果时用 relay_wait(id) 等到交付或阻塞，单次最多 18 秒。') +
       '按当前事件用 relay_inspect(review: true) 核对结果。追问用 relay_control(resume)，沿用任务 ID，可换 effort。面板用 relay_board。';
     console.log(JSON.stringify({ hookSpecificOutput:{ hookEventName:'SessionStart', additionalContext:hostGuide(guide) } }));

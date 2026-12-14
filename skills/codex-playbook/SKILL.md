@@ -26,6 +26,12 @@ description: 当用户索取可复制的中文示例、派单模板或明确调�
 
 模板可用 `target` 指定范围，`goal` 追加条件。查看自定义模板用 `relay_templates`。配置可从 `CODEX_RELAY_TEMPLATES` 或 `~/.gemini/config/codex-relay-templates.json` 读取。
 
+## Astra 6.3 持续模式
+
+> 用 Astra 6.3 持续模式，只读审查 [变更]，按严重程度列出问题和复现方法。
+
+派单、模板、讨论和续跑都能传 `effort: 'persistent'`。若省略模型，Relay 自动选 Astra 6.3。要退出持续模式，在原会话追问时换档，例如 `effort: 'max'`。
+
 ## 并行与依赖
 
 > 把 [材料] 的复核拆为独立的「证据核对」和 Astra 6.3 的「反例与替代解释」。原始材料在 [路径]，核对 [分母、对照和异常样例]。再派一个依赖前两项的汇总节点。先逐项验收上游，最后报告结论、分歧和最小验证步骤。

@@ -5,6 +5,7 @@ export const luna = 'gpt-6-luna';
 export const terra = 'gpt-6.1-terra';
 const modelNames = new Map([[astra, 'Astra 6.3'], [astra62, 'Astra 6.2'], [sol, 'Sol'], [terra, 'Terra'], [luna, 'Luna']]);
 export const modelName = id => modelNames.get(id) || id;
+export const effortName = effort => effort === 'persistent' ? '持续模式' : effort;
 export const discussionModels = [astra, astra62];
 export const codingModels = [luna, terra, sol, ...discussionModels];
 export const efforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
@@ -23,6 +24,10 @@ export const difficulties = Object.keys(routes);
 
 export const supportsUltra = model => model === terra || model === astra;
 
+// Only an explicit choice of persistent overrides a template, difficulty or previous model.
+// A supplied model still goes through checkedEffort, including on retries and follow-ups.
+export const requestedModel = (model, effort) => model ?? (effort === 'persistent' ? astra : undefined);
+
 function checkedEffort(model, effort) {
   if (!efforts.includes(effort)) throw Error('不支持的思考等级。');
   if (effort === 'persistent' && model !== astra) throw Error('persistent 仅适用于 ' + astra + '。');
@@ -32,7 +37,7 @@ function checkedEffort(model, effort) {
 
 export function discussionProfile(args, previous) {
   if (args.difficulty !== undefined) throw Error('Astra 讨论不接受编码难度，请用 effort 选择思考等级。');
-  const model = args.model ?? previous?.model ?? astra;
+  const model = requestedModel(args.model, args.effort) ?? previous?.model ?? astra;
   if (!discussionModels.includes(model)) throw Error('讨论仅支持 Astra 模型。');
   const effort = checkedEffort(model, args.effort ?? previous?.effort ?? 'max');
   return { model, effort, difficulty:null };
@@ -44,7 +49,7 @@ export function codingProfile(difficulty, effort, previous, model) {
   if (!Object.hasOwn(routes, level)) throw Error('未知的任务难度。');
   const defaults = routes[level];
   const retained = difficulty == null ? previous : undefined;
-  const selected = model ?? retained?.model ?? defaults.model;
+  const selected = requestedModel(model, effort) ?? retained?.model ?? defaults.model;
   const depth = effort ?? retained?.effort ?? defaults.effort;
   if (!codingModels.includes(selected)) throw Error('不支持的编码模型。');
   return { model:selected, effort:checkedEffort(selected, depth), difficulty:level };

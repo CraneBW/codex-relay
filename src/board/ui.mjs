@@ -1,4 +1,4 @@
-import { discussionModels, luna, modelName, sol, terra } from '../models.mjs';
+import { discussionModels, effortName, luna, modelName, sol, terra } from '../models.mjs';
 
 const relayHost = globalThis.document?.documentElement?.dataset?.relayHost;
 export const hostLabel = { dsh:'DSH', 'codex-desktop':'Codex 桌面' }[relayHost] ?? '反重力';
@@ -69,7 +69,7 @@ export const modelClass = id => 'model-' + (modelTones.get(id) || 'sol');
 
 export function modelBadge(task) {
   const name = modelName(task.model);
-  return el('span', [name, task.effort].filter(Boolean).join(' · '), 'model-badge ' + modelClass(task.model));
+  return el('span', [name, effortName(task.effort)].filter(Boolean).join(' · '), 'model-badge ' + modelClass(task.model));
 }
 
 export const worktreeBadge = () => el('span', '独立 Worktree', 'worktree-badge');

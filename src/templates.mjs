@@ -2,7 +2,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { codingModels, codingProfile, difficulties, efforts } from './models.mjs';
+import { codingModels, codingProfile, difficulties, efforts, requestedModel } from './models.mjs';
 
 const builtins = [
   {
@@ -157,6 +157,6 @@ export function renderTemplate(args, registry = loadTemplates()) {
     ...args, template: t.id, title: args.title?.trim() || t.title?.trim() || t.name.trim(),
     goal: parts.join('\n\n'), acceptanceCriteria,
     mode: args.mode ?? t.mode, difficulty: args.difficulty ?? t.difficulty,
-    model: args.model ?? t.model, effort: args.effort ?? t.effort, worktree: args.worktree ?? t.worktree,
+    model: requestedModel(args.model, args.effort) ?? t.model, effort: args.effort ?? t.effort, worktree: args.worktree ?? t.worktree,
   };
 }

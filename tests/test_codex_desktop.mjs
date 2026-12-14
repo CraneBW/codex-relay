@@ -124,6 +124,7 @@ test('Codex desktop wakes the signed original conversation with review and block
   assert.match(guide,/relay_discuss/);
   assert.match(guide,/relay_wait/);
   assert.match(guide,/6.3 \/ max/);
+  assert.match(guide,/持续模式.*effort=persistent/);
   const started = await call('inspect',args({ id, review:true, expectedNotice:task.noticeId }));
   assert.equal(started.isError,undefined);
   assert.deepEqual(started.structuredContent.result, task.result);
@@ -132,10 +133,11 @@ test('Codex desktop wakes the signed original conversation with review and block
   const acceptance = { action:'accept', items:[{ id, expectedNotice:task.noticeId, note:'Verified fixture output.' }] };
   assert.equal((await call('control',args(acceptance,owner,'plan'))).isError,true);
   assert.equal((await call('control',args(acceptance))).structuredContent.tasks[0].status,'done');
-  const followup = await call('control',args({ id, action:'resume', note:'QUICK verify the same directory' }));
+  const followup = await call('control',args({ id, action:'resume', effort:'persistent', note:'QUICK verify the same directory' }));
   assert.equal(followup.isError,undefined);
   const resumed = (await call('wait',args({ id }))).structuredContent;
   assert.equal(resumed.threadId,task.threadId);
+  assert.deepEqual([resumed.model,resumed.effort,resumed.mode],['gpt-6.3-astra','persistent','read']);
   assert.equal(resumed.sessionName,task.sessionName);
   assert.notEqual(resumed.noticeId,task.noticeId);
   const blocker = (await call('dispatch',args({ ...spec, requestKey:'community-blocker', goal:'BLOCK needs input' }))).structuredContent;

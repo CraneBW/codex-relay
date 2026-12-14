@@ -67,6 +67,7 @@ test('status, model, delegation and permission badges emit readable labels', t =
   assert.equal(delegateBadge(discussion).textContent, '子代理讨论中');
   assert.equal(modelBadge({ model: terra, effort: 'ultra' }).textContent, 'Terra · ultra');
   assert.equal(modelBadge({ model: astra, effort: 'high' }).textContent, 'Astra 6.3 · high');
+  assert.equal(modelBadge({ model: astra, effort: 'persistent' }).textContent, 'Astra 6.3 · 持续模式');
   assert.equal(modelBadge({ model: astra62, effort: 'max' }).textContent, 'Astra 6.2 · max');
   assert.equal(permissionBadge({ mode: 'read' }).textContent, '只读');
   const open = permissionBadge({ mode: 'write', sandbox: 'danger-full-access', approvalPolicy: 'never' });
@@ -340,7 +341,7 @@ test('board shows and clears storage failures independently of connection errors
 });
 
 test('template dialog lists built-in and custom presets, copies a phrase and reports configuration errors', async t => {
-  const { elements, copied } = mockDom(t, ['templates', 'templates-list', 'templates-error', 'templates-toggle', 'templates-close']);
+  const { elements, copied } = mockDom(t, ['templates', 'templates-list', 'templates-error', 'templates-toggle', 'templates-close', 'templates-persistent']);
   const render = createTemplatesDialog();
   const promptHint = '用 custom-fix 模板处理当前项目。';
   const preset = { id: 'custom-fix', name: '隔离修复', description: '审查当前变更',
@@ -365,6 +366,21 @@ test('template dialog lists built-in and custom presets, copies a phrase and rep
   assert.equal(copy.textContent, '已复制');
   t.mock.timers.tick(1500);
   assert.equal(copy.textContent, '复制');
+  const persistent = elements.get('templates-persistent');
+  assert.equal(persistent.checked, false);
+  persistent.checked = true;
+  persistent.onchange();
+  const enhanced = list.children[1];
+  await enhanced.children[0].children[1].onclick();
+  assert.equal(copied(), enhanced.children.at(-1).textContent);
+  assert.ok(copied().startsWith(promptHint));
+  assert.match(copied(), /Astra 6\.3 持续模式.*effort=persistent/);
+  assert.equal(preset.promptHint, promptHint);
+  elements.get('templates-close').onclick();
+  elements.get('templates-toggle').onclick();
+  assert.equal(persistent.checked, false);
+  await list.children[1].children[0].children[1].onclick();
+  assert.equal(copied(), promptHint);
   elements.get('templates-close').onclick();
   assert.equal(dialog.open, false);
   render({ templateError: '配置格式错误' });

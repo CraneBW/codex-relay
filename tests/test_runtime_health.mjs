@@ -235,6 +235,7 @@ test('live bundled MCP, sidecar and doctor distinguish upgrades, legacy host, of
       ['relay_dispatch', 'replyRoute', 'notice.replyRoute'],
       ['relay_dispatch', 'inputFiles', 'dispatch.inputFiles'],
       ['relay_dispatch', 'model', 'dispatch.astra63'],
+      ['relay_dispatch', 'effort', 'effort.persistent'],
       ['relay_discuss', 'model', 'discuss.model'],
       ['relay_discuss', 'effort', 'discuss.effort'],
     ]) {
