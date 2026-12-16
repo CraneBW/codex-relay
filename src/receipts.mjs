@@ -1,3 +1,5 @@
+import { discussionReadGuide } from './prompt-scope.mjs';
+
 const active = new Set(['queued', 'starting', 'running', 'stopping']);
 const identity = ['id', 'status', 'noticeId', 'threadId'];
 const execution = ['title', 'host', 'executionCwd', 'sessionName', 'mode', 'model', 'effort',
@@ -22,8 +24,7 @@ function discussionReceipt(task) {
     if (text.length > 600) preview[key] = text.slice(0, 600).replace(/[\uD800-\uDBFF]$/, '') + '…';
   }
   // Put the location before any large task metadata, even in an expanded review.
-  const readFull = (reply.replyFile ? '先读发起端 replyFile 全文。无法打开时，' : '文件不可用，') +
-    '用 relay_inspect(id, replyKey, replyOffset: 0) 读取，按 nextOffset 续读至 null。';
+  const readFull = discussionReadGuide;
   return { result:{ previewOnly:true, readFull, ...preview }, ...meta };
 }
 

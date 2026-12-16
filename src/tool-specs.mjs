@@ -60,7 +60,7 @@ export const relayTools = {
   },
   templates: { description: '列出派单模板、默认参数和示例。', shape: {} },
   inspect: {
-    description: '查看本对话任务。用 id 单查，items 批量核对，省略时列出。',
+    description: '查看本对话任务。用 id 单查，items 批量核对，省略时列出。讨论结果若有 result.previewOnly，按 result.readFull 读完全文再总结、交接或验收。',
     shape: {
       id:taskId.optional(), offset:z.number().int().nonnegative().optional(),
       replyKey:z.string().max(160).optional().describe('指定讨论回复的 messageKey，省略时读取当前轮。搭配 replyOffset。'),

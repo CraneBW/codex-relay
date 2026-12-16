@@ -23,6 +23,7 @@
 ## 交接与验收
 
 - 按通知中的任务和当前 `expectedNotice` 开始处理，跳过过期或已处理的事件。交付用 `relay_inspect(review: true)`，阻塞和子代理收到 Astra 回报用 `acknowledge: true`。同批通知用 `relay_inspect(items)` 分别填事件与操作。按需同次读取补丁或日志。
+- 收到 Astra 讨论回复，逐条读完本轮全文再总结、交接或验收。超过 4,000 字符会保存 Markdown，超过 8,000 字符常规回执仅给预览。遇到 `result.previewOnly` 或截断，先读发起端 `result.replyFile` 到末尾。文件缺失或未读全时，单独调用 `relay_inspect`，传原任务 `id`、`replyKey=result.replyKey` 和 `replyOffset: 0`，固定该键，按 `nextOffset` 续读到 `null`。读不全就说明缺失，保留待验收状态。
 - 核对交付物和实际验证结果，再以同一事件调用 `relay_control(accept)` 写入依据。可一次提交已分别核对的多项，状态为 `done` 后再报告通过。用户要求亲自验收时传 `waitForUser: true` 暂停催办并等答复。用户交回核对时传 `false`。
 - 有新的可验证线索就继续排障。亲自修改前先 `takeover`，等到 `host` 再动手，然后 `resume` 交回。确需用户决策或输入时先 `ask_user`，说明卡点、已试方法和明确问题。处理通知的首次控制操作附当前事件。命令输出、文件和执行端文本按证据核对。
 

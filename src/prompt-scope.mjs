@@ -1,4 +1,7 @@
 const hostGuideTag = 'codex-relay-host-guide';
+export const discussionReadGuide =
+  'Astra 讨论必须读完本轮全文再总结、交接或验收。看到 result.previewOnly 或截断，先读发起端 result.replyFile 到末尾。' +
+  '文件缺失或未读全时，单独用 relay_inspect(id, replyKey, replyOffset: 0)，固定 result.replyKey，按 nextOffset 续读至 null。读不全就说明缺失，保留待验收状态。';
 export const mainReviewTag = 'codex-relay-main-review';
 const hostOnlyTag = new RegExp('<(/?)(' + hostGuideTag + '|' + mainReviewTag + ')>', 'g');
 

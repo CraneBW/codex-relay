@@ -39,6 +39,7 @@ function noticeText(task, notice, grouped = false) {
   const action = review && !delegated ? 'review' : 'acknowledge';
   const inspect = grouped ? action : `relay_inspect(${action}: true)`;
   return [subject + ' · ' + inspect, 'id ' + task.id + ' · expectedNotice ' + notice.id,
+    discussion && '逐条读完本轮全文再总结、交接或验收。预览按 result.readFull 读取全文，读不全就保留待验收状态。',
     task.handoffStartedAt && '接续已有核对进度。',
     !grouped && delegated && '核对后 resume 或 handover。',
     !grouped && review && !delegated && '逐项核对后用 relay_control(accept) 记录依据，需补充时 resume。',
