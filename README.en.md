@@ -47,6 +47,8 @@ Use `relay read ID --key REPLY_KEY --offset 0` for full replies and patches. Use
 
 For interactive use, start with `relay dispatch --wait "goal"`, then `relay reply ID`, `relay reply ID --wait "follow-up"`, `relay review ID --diff` and `relay accept ID --notice EVENT "verification evidence"`. See `relay --help` for templates, dependencies, discussions and control commands.
 
+For longer text, use `relay dispatch --key inspect-1 --wait - < task.txt` or `relay accept ID --notice EVENT - < review.txt`. The dash reads UTF-8 from standard input through EOF before checking length. Close the pipe when the caller finishes writing. Reuse the same dispatch key if the terminal disconnects.
+
 ## Codex desktop
 
 Pass an absolute `cwd` for an additional mounted folder or an existing Git checkout registered under `$CODEX_HOME/worktrees/<id>/<project>` with a repository inside the mounted project. Subdirectory mounts keep their relative scope. Omit `worktree` for existing checkouts. Setting it to true creates a new copy.

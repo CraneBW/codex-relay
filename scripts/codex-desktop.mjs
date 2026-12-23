@@ -1,6 +1,7 @@
 import { localEndpoint } from '../src/local-endpoint.mjs';
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
+import { readStdin } from './stdin.mjs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,7 +27,10 @@ if (mode === 'bridge') {
   process.argv[1] = join(root, 'dist', 'server.cjs');
   await import('../dist/server.cjs');
 } else if (mode === 'hook') {
-  const event = JSON.parse(readFileSync(0, 'utf8'));
+  await runHook(JSON.parse(await readStdin()));
+} else throw Error('用法为 codex-desktop.mjs worker、mcp、hook 或 bridge。');
+
+async function runHook(event) {
   const name = event.hook_event_name;
   const pre = name === 'PreToolUse';
   const shared = process.env.CODEX_RELAY_COMMUNITY_SESSION === desktopSocket;
@@ -41,9 +45,9 @@ if (mode === 'bridge') {
       (shared ? '交付与阻塞回到原对话，空闲时会自动唤醒。' : '当前轮需要结果时用 relay_wait(id) 等到交付或阻塞，单次最多 18 秒。') +
       '等待超时后若仍在运行，继续等或处理其他工作。面板用 relay_board。';
     console.log(JSON.stringify({ hookSpecificOutput:{ hookEventName:'SessionStart', additionalContext:hostGuide(guide) } }));
-    process.exit(0);
+    return;
   }
-  if (!pre && (shared || !['UserPromptSubmit','PostToolUse'].includes(name))) process.exit(0);
+  if (!pre && (shared || !['UserPromptSubmit','PostToolUse'].includes(name))) return;
   try {
     const { session_id:session, cwd } = event;
     if (process.env.CODEX_RELAY_NEEDS_DESKTOP === '1' && !shared)
@@ -71,7 +75,7 @@ if (mode === 'bridge') {
     if (pre) response = alert('Codex Relay 后台或会话上下文不可用。' + e.message);
   }
   console.log(JSON.stringify(response));
-} else throw Error('用法为 codex-desktop.mjs worker、mcp、hook 或 bridge。');
+}
 
 async function desktopReceipt(event, context) {
   const post = event.hook_event_name === 'PostToolUse';

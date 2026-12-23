@@ -80,7 +80,7 @@ relay review ID --diff
 relay accept ID --notice 事件ID "写明你实际检查的内容、结果和结论"
 ```
 
-`relay --help` 列出模板、依赖、讨论、恢复、取消和 JSON 输出等选项。用 `-` 从标准输入读取正文。传 `--key` 可在终端中断后安全重试同一派单。任务数据库位于 `~/.local/state/codex-relay-cli`。
+`relay --help` 列出模板、依赖、讨论、恢复、取消和 JSON 输出等选项。长正文可用 `relay dispatch --key inspect-1 --wait - < task.txt`，讨论验收可用 `relay accept ID --notice 事件ID - < review.txt`。用 `-` 时按 UTF-8 读到输入结束，再校验长度。上游程序写完要关闭输入管道。传 `--key` 可在终端中断后安全重试同一派单。任务数据库位于 `~/.local/state/codex-relay-cli`。
 
 `relay read ID --key REPLY_KEY --offset 0` 读取正文或补丁。`relay files ID --key FILES_KEY --offset 0` 读取变更清单，`--all` 连续输出清单 JSONL。每页用返回的 `nextOffset` 直到 null。`reconciliation` 表示必须先检查原轮和真实写入。用 `relay recover ID --wait` 核对，有新证据时用当前事件回复具体剩余工作。
 

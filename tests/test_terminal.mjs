@@ -26,6 +26,8 @@ test('terminal dispatch and follow-up are local, scoped and bound to the reviewe
     for (const file of [socket,dir]) rmSync(file,{recursive:true,force:true});
   });
   const run = (...args) => spawnSync(process.execPath,[entry,...args,'--json'],{env,cwd,timeout:10000,encoding:'utf8'});
+  const pipe = (input,...args) => spawnSync(process.execPath,[entry,...args,'-','--json'],
+    {env,cwd,input,timeout:4000,encoding:'utf8'});
   const call = (...args) => JSON.parse(success(run(...args)));
   for(let i=0;i<40 && run('health').status!==0;i++) await delay(40);
   const health = call('health');
@@ -85,7 +87,22 @@ test('terminal dispatch and follow-up are local, scoped and bound to the reviewe
     text += part.text; offset = part.nextOffset;
   } while (offset !== null);
   assert.ok(text.endsWith('建议尾') && text.includes('证据尾'));
-  assert.equal(call('accept',review.id,'--notice',review.noticeId,'compared evidence').status,'done');
+  const acceptFromPipe = input => pipe(input,'accept',review.id,'--notice',review.noticeId);
+  const note = '核对🌱'.repeat(15999) + '建议已读';
+  assert.equal(note.length,64000);
+  const tooLong = acceptFromPipe(note+'尾');
+  assert.equal(tooLong.status,1);
+  assert.match(tooLong.stderr,/正文超出长度限制/);
+  assert.equal(JSON.parse(success(acceptFromPipe(note))).status,'done');
+  const goal = 'QUICK ' + '文'.repeat(23992) + '🌱';
+  assert.equal(goal.length,24000);
+  const fromPipe = body => pipe(body,'dispatch','--key','pipe','--wait');
+  assert.match(fromPipe(goal+'尾').stderr,/正文超出长度限制/);
+  const piped = JSON.parse(success(fromPipe(goal)));
+  assert.equal(piped.status,'review');
+  assert.equal(call('dispatch','--key','pipe',goal).id,piped.id);
+  assert.equal(call('review',piped.id).noticeId,piped.noticeId);
+  assert.equal(call('accept',piped.id,'--notice',piped.noticeId,'verified pipe').status,'done');
   const held = call('dispatch','--timeout','0','HOLD');
   assert.equal(held.waitTimedOut,true);
   await assert.rejects(prepareUpgrade(socket,data),/活动任务/);

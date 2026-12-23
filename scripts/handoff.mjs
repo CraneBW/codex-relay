@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readStdin } from './stdin.mjs';
 import { fileURLToPath } from 'node:url';
 import { sign } from '../src/context.mjs';
 import { socketPath } from '../src/paths.mjs';
@@ -56,7 +56,7 @@ async function handle(event) {
 
 let response = stop;
 try {
-  response = await handle(JSON.parse(readFileSync(0, 'utf8')));
+  response = await handle(JSON.parse(await readStdin()));
 } catch {
   // A missing or slow Relay worker must not prevent Antigravity from stopping.
 }

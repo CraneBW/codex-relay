@@ -43,6 +43,8 @@ node scripts/file-lists.mjs --data "$CODEX_RELAY_DATA"
 
 ### 大任务
 
+桌面工具调用、反重力的上下文与停止钩子、终端的 `-` 共用流式 UTF-8 读取。写入管道时发完整正文并关闭写端。检查长文本可用 `node --test tests/test_codex_desktop.mjs tests/test_terminal.mjs`。测试会在隔离任务中核对含中文与表情的 64,000 个 UTF-16 单元讨论结论，检查多一个单元时拒绝并保留本轮验收机会。
+
 任务正文和完整输出保存在 SQLite。超过 128 项的变更清单按每页 128 项存入 `task_file_pages`，主记录保留 16 项预览和计数。对外按约 48 KiB 的页预算切分，单个超大条目保留完整。每页校验任务、清单版本和摘要。首次升级会迁移已有长清单，需预留磁盘和写入日志空间。`scripts/file-lists.mjs` 省略操作时只读核对，`--pack` 转分页，`--expand` 展开供旧版读取。转换要求该库执行端已停且能取得排他锁。先做一致性备份，详情见 [安装与回退](release.md)。
 
 ## 实测方式

@@ -1,6 +1,7 @@
 import { localEndpoint } from '../src/local-endpoint.mjs';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
+import { readStdin } from './stdin.mjs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -103,7 +104,7 @@ async function main() {
   const id = ['dispatch','discuss','list','inbox','templates','health'].includes(cmd) ? null : args.shift();
   if (id !== null && !uuid.test(id || '')) throw Error('请提供完整任务 ID。');
   if (args.length && !['dispatch','discuss','reply','accept','steer','ask-user'].includes(cmd)) throw Error('参数过多。');
-  const body = (args.length === 1 && args[0] === '-' ? readFileSync(0,'utf8') : args.join(' ')).trim();
+  const body = (args.length === 1 && args[0] === '-' ? await readStdin() : args.join(' ')).trim();
   if ((cmd === 'dispatch' && !v.template || ['discuss','accept','steer','ask-user'].includes(cmd) || cmd === 'reply' && (args.length || gemini)) && !body)
     throw Error('请填写任务内容、回复或验收依据。');
   if (['实际核对的证据和结论','具体问题和新证据','必须由用户决定的事项'].includes(body)) throw Error('请将示例文字换成实际依据。');

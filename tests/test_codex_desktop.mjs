@@ -240,7 +240,8 @@ test('Codex desktop wakes the signed original conversation with review and block
   } while (replyOffset !== null);
   assert.equal(joined,expected);
   assert.equal(readFileSync(replyFile,'utf8'),expected);
-  const conclusion = '独立核对'.repeat(5000) + '结论末尾';
+  const conclusion = '独立核对🌱'.repeat(10666) + '结论末尾';
+  assert.equal(conclusion.length,64000);
   const accepted = (await call('control',args({ id:long.id, action:'accept', note:conclusion,
     expectedNotice:settled.noticeId, include:['discussion'] }))).structuredContent;
   assert.equal(accepted.discussionConclusion.body,conclusion);

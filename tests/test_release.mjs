@@ -267,7 +267,7 @@ test('every recorded file and each release manifest is required before deploymen
   const f = fixture(t);
   const required = new Set([...Object.keys(json(join(f.source, manifest)).files), manifest, 'dist/build-manifest.json', 'release-provenance.json']);
   for (const entry of ['hooks.json', 'mcp_config.json', 'scripts/run-node.sh', 'scripts/context.mjs',
-    'scripts/handoff.mjs', 'scripts/install.mjs', 'scripts/doctor.mjs', 'sidecars/events/sidecar.json',
+    'scripts/handoff.mjs', 'scripts/stdin.mjs', 'scripts/install.mjs', 'scripts/doctor.mjs', 'sidecars/events/sidecar.json',
     'sidecars/events/worker.mjs', 'src/context.mjs', 'src/worker-client.mjs', 'src/paths.mjs',
     'dist/server.cjs', 'dist/board.html', 'dist/THIRD-PARTY-NOTICES.txt'])
     assert.ok(required.has(entry), 'missing runtime manifest entry ' + entry);

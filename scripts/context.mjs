@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readStdin } from './stdin.mjs';
 import { normalizeSourceTitle, sign, signAdoption, signConversationAdoption } from '../src/context.mjs';
 import { conversationAdoptionRequested } from '../src/adoption-intent.mjs';
 import { currentReplyRoute } from '../src/reply-route.mjs';
@@ -82,4 +82,4 @@ function handle(event) {
   }
 }
 
-console.log(JSON.stringify(handle(JSON.parse(readFileSync(0, 'utf8')))));
+console.log(JSON.stringify(handle(JSON.parse(await readStdin()))));
