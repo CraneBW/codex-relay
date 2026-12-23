@@ -2,7 +2,7 @@
 
 [English](README.en.md)
 
-日常工作只和反重力交互。直接在 Antigravity 对话里描述目标、补充信息、询问进度或叫停任务。反重力自行选择执行模型、邀请 Astra 讨论、处理阻塞，并在原对话给出验收结果。Codex 在选定执行机的工作目录执行。Codex 交付或遇阻时，插件向原对话发送事件。平时可以继续聊天、切换项目或关闭任务面板。
+可从终端、Codex 桌面版或 Antigravity 发起任务。在 Antigravity 对话里描述目标、补充信息、询问进度或叫停任务。反重力自行选择执行模型、邀请 Astra 讨论、处理阻塞，并在原对话给出验收结果。Codex 在选定执行机的工作目录执行。Codex 交付或遇阻时，插件向原对话发送事件。平时可以继续聊天、切换项目或关闭任务面板。
 
 ## Mac 实拍演示
 
@@ -48,7 +48,36 @@ dsh web
 
 任务数据默认存放在 `$DSH_HOME/codex-relay`（通常是 `~/.dsh/codex-relay`）。多个 DSH 宿主进程分别使用任务库时，可在插件行的 `config.stateDir` 指定各自的绝对目录。退出 DSH 进程会保存运行进度。下次启动恢复同一任务库，待投递事件会在原对话重新打开后继续投递。
 
+## 终端和 Gemini
+
+在固定的发行目录执行 `node scripts/install-cli.mjs`。它安装用户级终端后台和 `~/.local/bin/relay`。需要 Node.js 22.13+ 和已登录的 Codex CLI。可用 `--bin` 指定命令目录，`--codex` 指定 Codex 路径。终端使用独立的收件箱，按本机目录的真实路径区分项目。在另一个目录操作同一项目时，每条命令都传 `-C /项目绝对路径`。
+
+在支持本地终端的 Gemini 对话中选中项目，要求 Gemini 在该目录运行下面的命令。默认只读，明确允许写入时加 `--write`。
+
+```sh
+relay gemini "核对这个项目的构建步骤，列出具体依据"
+relay gemini --write --worktree "修复失败的测试并说明如何复现"
+relay gemini --position "可能是边界条件" "请分析另一种解释"
+```
+
+`relay gemini` 默认等待 300 秒。执行端交付后它打开本轮审核，遇阻则接收阻塞，把目标、证据和下一步操作交给调用命令的 Gemini。由 Gemini 独立检查，再决定验收、退回或向用户提问。回复较长时，按 `readPages` 分段读取，保持全文键不变，沿 `nextOffset` 读到 `null`。仅 `done` 表示验收完成。命令超时或中断后任务继续，执行 `relay gemini --watch ID` 接回。`relay inbox` 列出当前目录待处理的事件。终端通过命令返回结果，关闭对话后不能主动唤醒它。
+
+直接在终端使用时，常用流程如下。
+
+```sh
+relay dispatch --key inspect-1 --wait "读完说明并总结运行条件"
+relay reply ID
+relay reply ID --wait "补充检查依赖版本和冲突"
+relay review ID --diff
+relay accept ID --notice 事件ID "写明你实际检查的内容、结果和结论"
+```
+
+`relay --help` 列出模板、依赖、讨论、恢复、取消和 JSON 输出等选项。用 `-` 从标准输入读取正文。传 `--key` 可在终端中断后安全重试同一派单。任务数据库位于 `~/.local/state/codex-relay-cli`。
+
 ## Codex 桌面版
+
+工作目录默认取当前对话目录。对话挂载的其他目录可传绝对路径 `cwd`。若项目中有嵌套仓库，桌面还支持 `$CODEX_HOME/worktrees/<编号>/<项目>` 下经 Git 双向登记的工作树及其子目录。在已有工作树执行时省略 `worktree`。`worktree: true` 会另建副本，默认验收合入。仅挂载仓库子目录时，仍限该工作树内对应子目录。
+
 
 Mac 官方客户端和 Linux Community 的本地项目对话都支持 `relay_dispatch`、`relay_discuss`、`relay_wait`、核对、续跑、验收与面板。安装或更新后，在 Codex 设置的钩子页面或 CLI 的 `/hooks` 中审核 Codex Relay 的钩子。派单指定 `model: 'gpt-6.3-astra'` 即可使用 Astra 6.3。讨论默认 Astra 6.3 / `max`，可以指定 `effort`，追问时沿用原任务 ID，省略档位时沿用上一轮。讨论固定只读，规划模式仅可发起本机只读任务。
 
@@ -91,6 +120,14 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 - 派单、只读讨论或续跑时传 `effort: 'persistent'` 即可。Relay 自动选择 `gpt-6.3-astra`，优先于难度、模板和上一轮的默认模型。显式指定其他模型时会提示冲突。
 - 续跑保留原会话。省略档位和难度会沿用持续模式，改用 `effort: 'max'` 可退出。旧版 Astra 6.2 讨论也可通过指定 `persistent` 在原会话切换到 6.3。
 - 新派单默认仍为 Sol / `high`，新讨论默认仍为 Astra 6.3 / `max`。持续模式使用 Codex 原生思考档位，权限、超时和验收规则保持不变。需要原生 `/goal` 时单独传 `goalMode: true`。
+
+## 长结果与补丁
+
+普通派单和 Astra 讨论都保留原始回复。正文超过 4,000 字符时会另存 Markdown，普通派单位于发起端 Relay 数据目录的 execution-replies 文件夹。常规回执超过 8,000 字符时只展示预览。读完 result.replyFile 或对原任务调用 relay_inspect，传入 replyKey=result.replyKey 和 replyOffset=0，按 nextOffset 继续读取直到返回 null。
+
+补丁全文留在 SQLite。大补丁及工作树复核增量会返回分页键 diffReplyKey 和 worktreeReviewDelta.diffReplyKey，分别作为 replyKey 读取。版本变化时旧键失效，需重新核对。旧版已经丢失的原文需回到执行机核对。面板可直接展开当前补丁。
+
+上游文字材料超过 12,000 字符，或目标含上游材料和标记超出原生 /goal 的 4,000 字符预算时，Relay 在执行机建立当前用户专用的临时文件，给出读取路径，任务轮次结束时清理。文件交付失败时报告阻塞。长任务仍受无活动及命令停滞超时控制。
 
 ## 任务如何流转
 
@@ -171,7 +208,7 @@ Linux 上的反重力桌面和 SSH 后台可以共用一份任务队列。派单
 
 对话中的派单回执带任务 ID、执行地点、原生会话名称和有效权限。验收完成回执带任务状态和工作树合入信息。需要交付证据或过程时，用 `relay_inspect` 查看原任务。
 
-同批回传可用 `relay_inspect(items)` 打开审核。逐笔核对后，用 `relay_control(action: 'accept', items)` 提交至多十笔，各自填写 `id`、`expectedNotice` 和 `note`。返回值逐项显示状态或错误。工作树合并在后台执行，状态为 `done` 时验收完成。
+同批回传可用 `relay_inspect(items)` 打开审核。逐笔核对后，用 `relay_control(action: 'accept', items)` 提交至多十笔，各自填写 `id`、`expectedNotice` 和 `note`，批量每笔说明最多 3,500 字符。返回值逐项显示状态或错误。工作树合并在后台执行，状态为 `done` 时验收完成。
 
 更换反重力账号后，在同一调度台的项目里打开新对话并发送「查看之前派出去的任务」。Relay 能唯一确认原会话时，新对话立即接管这条会话的全部未结束任务。需要选择原会话时，按提示回复「接手『[标题]』」，用最近任务的标题选一次。
 

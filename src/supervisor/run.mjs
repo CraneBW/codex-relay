@@ -1,3 +1,4 @@
+import { checkDesktopLink } from './dispatch.mjs';
 import { randomUUID } from 'node:crypto';
 import { Codex, discussionInstructions, discussionSchema, instructions, outcome, resultSchema } from '../codex.mjs';
 import { discussionProfile, sol, supportsUltra } from '../models.mjs';
@@ -26,6 +27,8 @@ export const execution = {
     this.runs.set(t.id, run);
     try {
       let cwd = t.host ? t.executionCwd || t.cwd : t.cwd;
+      if (t.desktopLinkRoot && !checkDesktopLink(t.desktopLinkRoot, t.cwd))
+        throw Error('Codex 工作树已移动或登记已变更，请核对后重新派单。');
       if (t.worktree) {
         try {
           if (!t.worktreePath) {
@@ -130,7 +133,7 @@ export const execution = {
         const idleFollowup = t.resumePlan?.kind === 'followup' && prior?.status === 'inProgress' && data.thread.status?.type === 'idle';
         if (prior?.status === 'completed' || interrupted || idleFollowup) {
           const text = prior.items?.filter(i => i.type === 'agentMessage').at(-1)?.text ?? run.final;
-          t.savedOutcome = prior.status === 'completed' ? outcome(text, t.kind) || stoppedResult('已找到结束的执行轮次，需要反重力核对结果。', text)
+          t.savedOutcome = prior.status === 'completed' ? outcome(text, t.kind) || stoppedResult('已找到结束的执行轮次，需要发起方核对结果。', text)
             : stoppedResult('Codex 轮次' + (prior.status === 'failed' ? '失败' : '中断'), prior.error?.message || text);
           t.turnPending = false; t.recovering = false;
           this.store.persist(t); return;
@@ -148,7 +151,7 @@ export const execution = {
       this.watchTurn(t, run);
       if (!live) {
         const recovery = t.recovering ? '\n上轮中断。请先核对现场再继续。' : '';
-        const context = initialPrompt ? this.dependencyContext(t) : '';
+        const context = initialPrompt ? await this.dependencyInput(t, run) : '';
         const snapshot = initialPrompt && t.turnIntent === 'original' && t.inputFiles?.length
           ? await inputSnapshots(rpc, cwd, t.inputFiles) : '';
         if (t.intent || run.fallbackStop) return;
@@ -186,7 +189,7 @@ export const execution = {
     } catch (e) {
       if (!t.intent && !run.fallbackStop && !t.savedOutcome) {
         if (t.host && !t.turnPending) t.lease = false;
-        t.savedOutcome = stoppedResult(t.host ? t.host + ' 上的执行需要处理。' : 'Codex 需要反重力处理。', e.message,
+        t.savedOutcome = stoppedResult(t.host ? t.host + ' 上的执行需要处理。' : 'Codex 需要发起方处理。', e.message,
           '检查错误后继续原任务。');
       }
     } finally {
@@ -198,6 +201,7 @@ export const execution = {
         ]).catch(() => {});
       }
       if (run.rpc) await run.rpc.close();
+      if (run.evidenceFile) await run.evidenceFile.remove().catch(error => console.error(error.message));
       try {
         if (run.rpc?.targetId && !t.targetId) t.targetId = run.rpc.targetId;
         if (run.rpc?.targetStatus === 'busy' && !t.intent && !run.fallbackStop) {

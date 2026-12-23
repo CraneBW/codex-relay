@@ -19,6 +19,10 @@ export function initializeSchema(db) {
         id TEXT PRIMARY KEY, origin TEXT NOT NULL, request_key TEXT NOT NULL, body TEXT NOT NULL,
         UNIQUE(origin,request_key)
       );
+      CREATE TABLE IF NOT EXISTS task_outputs (
+        task_id TEXT NOT NULL, reply_key TEXT NOT NULL, body TEXT NOT NULL,
+        PRIMARY KEY(task_id,reply_key)
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS task_diffs (
         id TEXT PRIMARY KEY, diff TEXT NOT NULL, updated INTEGER NOT NULL
       );

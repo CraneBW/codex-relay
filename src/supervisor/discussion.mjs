@@ -2,7 +2,7 @@ import { now, terminal } from '../store.mjs';
 import { astraSpeaker, replyText } from '../discussion.mjs';
 import { isDesktopReplyRoute } from '../reply-route.mjs';
 
-export const discussionHost = task => isDesktopReplyRoute(task.replyRoute) ? 'Codex 桌面' : '反重力';
+export const discussionHost = task => isDesktopReplyRoute(task.replyRoute) ? 'Codex 桌面' : process.env.CODEX_RELAY_TERMINAL === '1' ? '终端' : '反重力';
 
 export function discussionReply(task, result) {
   if (task.kind === 'discussion' && result?.disagreement !== undefined)

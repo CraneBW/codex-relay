@@ -1,29 +1,44 @@
 import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
 import { statSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { codingProfile, discussionProfile, sessionPermission } from '../models.mjs';
 import { clip, now } from '../store.mjs';
 import { inside, realWorkspacePath } from '../paths.mjs';
 import { requireDirectChild } from '../lineage.mjs';
 import { renderTemplate } from '../templates.mjs';
-import { worktreeDestination, worktreeRepo } from '../worktrees.mjs';
+import { linkedDesktopWorkspace, worktreeDestination, worktreeRepo } from '../worktrees.mjs';
 import { executionHost, remoteCwd, sessionTitle } from '../execution.mjs';
 import { executionText } from '../prompt-scope.mjs';
 import { isDesktopReplyRoute, isDshReplyRoute } from '../reply-route.mjs';
-import { maxGoalText } from './goal.mjs';
 import { checkedInputFiles } from '../task-inputs.mjs';
 import { discussionHost } from './discussion.mjs';
 import { checkedNotifyGroup, owner, taskPermission } from './task.mjs';
 import { timeoutKeys, timeoutOptions } from './timeouts.mjs';
 
-function checkedCwd(value, roots) {
-  if (!Array.isArray(roots) || !roots.length) throw Error('请在反重力项目中派单。当前对话没有挂载工作目录。');
-  const path = value || (roots.length === 1 ? roots[0] : '');
+export function checkDesktopLink(root, cwd) {
+  return linkedDesktopWorkspace(root, cwd, process.env.CODEX_HOME || join(homedir(), '.codex'));
+}
+
+function checkedCwd({ cwd:value, roots, replyRoute }) {
+  const desktop = isDesktopReplyRoute(replyRoute);
+  const host = desktop ? 'Codex 桌面' : isDshReplyRoute(replyRoute) ? 'DSH' : '反重力';
+  if (!Array.isArray(roots) || !roots.length) throw Error(host + '当前对话没有挂载工作目录。');
+  const path = value || (desktop || roots.length === 1 ? roots[0] : '');
   if (!isAbsolute(path)) throw Error('请指定当前项目中的绝对工作目录。');
   const cwd = realWorkspacePath(path);
-  if (!statSync(cwd).isDirectory() || !roots.some(r => { try { return inside(realWorkspacePath(r), cwd); } catch { return false; } }))
-    throw Error('派单目录必须位于当前反重力对话挂载的工作区。');
-  return cwd;
+  if (statSync(cwd).isDirectory()) {
+    const mounted = roots.flatMap(r => {
+      try { return isAbsolute(r) ? [realWorkspacePath(r)] : []; } catch { return []; }
+    });
+    if (mounted.some(r => inside(r, cwd))) return { cwd };
+    if (desktop) {
+      const desktopLinkRoot = mounted.find(root => checkDesktopLink(root, cwd));
+      if (desktopLinkRoot) return { cwd, desktopLinkRoot };
+    }
+  }
+  throw Error('派单目录必须位于当前' + host + '对话挂载的工作区' + (desktop
+    ? '，或该工作区内仓库已登记的 Codex 工作树。请检查 cwd 和 git worktree list。' : '。'));
 }
 
 export const dispatch = {
@@ -53,7 +68,7 @@ export const dispatch = {
   async dispatch(a, discussion = false) {
     const dispatched = new Date();
     const origin = owner(a), host = executionHost(a.host);
-    const cwd = host ? remoteCwd(host, a.cwd) : checkedCwd(a.cwd, a.roots);
+    const { cwd, desktopLinkRoot } = host ? { cwd:remoteCwd(host, a.cwd) } : checkedCwd(a);
     const templated = !discussion && a.template !== undefined;
     if (templated) a = renderTemplate(a);
     const template = templated ? a.template : null;
@@ -69,7 +84,6 @@ export const dispatch = {
     if (!a.title?.trim() || !goal?.trim() || !a.requestKey?.trim())
       throw Error('派单需要标题、任务和唯一 requestKey。');
     if (a.goalMode && discussion) throw Error('原生 /goal 仅用于 Codex 执行派单。');
-    if (a.goalMode && goal.length > maxGoalText) throw Error('原生 /goal 正文最多 ' + maxGoalText + ' 字符，请精简目标。');
     const title = clip(a.title, 160);
     if (!['write', 'read'].includes(mode)) throw Error('无效的工作区模式。');
     if (a.worktree !== undefined && typeof a.worktree !== 'boolean') throw Error('worktree 必须是布尔值。');
@@ -136,6 +150,7 @@ export const dispatch = {
     const dependencyAliases = dependencyKeys.filter(key => !this.store.tasks.has(key));
     const t = { id, origin, host, cwd, title, goal, requestKey: a.requestKey, graphId, graphTitle, nodeLabel, dependsOn,
       ...(inputFiles.length ? { inputFiles } : {}),
+      ...(desktopLinkRoot ? { desktopLinkRoot } : {}),
       ...(a.goalMode === true ? { goalMode:true } : {}),
       ...(a.replyRoute ? { replyRoute:a.replyRoute } : {}),
       ...(dependencyAliases.length ?
@@ -148,7 +163,8 @@ export const dispatch = {
       ...access, initialSandbox:access.sandbox, initialApprovalPolicy:access.approvalPolicy,
       timeouts, initialTimeouts: timeouts, modelUsage: {},
       status: 'queued', current: '等待执行', created: dispatched.toISOString(), updated: now(),
-      sessionName: sessionTitle(title, dispatched, isDshReplyRoute(a.replyRoute) ? 'DSH' : isDesktopReplyRoute(a.replyRoute) ? 'Codex桌面' : undefined),
+      sessionName: sessionTitle(title, dispatched, isDshReplyRoute(a.replyRoute) ? 'DSH' : isDesktopReplyRoute(a.replyRoute) ? 'Codex桌面' :
+        process.env.CODEX_RELAY_TERMINAL === '1' ? '终端' : undefined),
       startedAt: null, finishedAt: null, turns: 0,
       lease: false, threadId: null, turnId: null, turnPending: false, turnIntent:'original',
       runKey: randomUUID(), prompt: goal, events: [], command: null, commands: [],

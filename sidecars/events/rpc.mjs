@@ -2,7 +2,7 @@ import net from 'node:net';
 import { listTemplates } from '../../src/templates.mjs';
 import { conversationReceipt, deliveryReceipt } from '../../src/receipts.mjs';
 
-export function createRpcServer({ supervisor, store, notices, runtime, sockets, desktopRoute }) {
+export function createRpcServer({ supervisor, store, notices, runtime, sockets, desktopRoute, terminal }) {
   return net.createServer(socket => {
     sockets.add(socket); socket.setEncoding('utf8');
     const active = new Map();
@@ -29,7 +29,7 @@ export function createRpcServer({ supervisor, store, notices, runtime, sockets, 
         else if (method === 'inspect') result = supervisor.inspect(args);
         else if (method === 'handoffStop' && !desktopRoute) result = notices.onStop(args);
         else if (method === 'desktopInbox' && desktopRoute) result = notices.desktopInbox(args);
-        else if (method === 'desktopWait' && desktopRoute) {
+        else if (method === 'desktopWait' && (desktopRoute || terminal)) {
           const deadline = AbortSignal.timeout(18000);
           const signal = AbortSignal.any([controller.signal, deadline]);
           for (;;) {

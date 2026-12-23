@@ -812,8 +812,11 @@ test('diff files and line counts survive truncation, persistence and a new snaps
   store.close();
   const reopened = f.open(), loaded = reopened.tasks.get(record.id);
   const detail = reopened.view(loaded, true);
-  assert.equal(detail.diff, diff.slice(0, 131072));
-  assert.equal(detail.diffTruncated, true);
+  assert.equal(detail.diff, diff);
+  assert.equal(detail.diffTruncated, false);
+  const last = reopened.replyPage(loaded,detail.diffReplyKey,131072);
+  assert.equal(last.text,diff.slice(131072));
+  assert.equal(last.nextOffset,null);
   assert.deepEqual(detail.changedFiles, [
     { path: 'long.txt', kind: 'add', additions: 1, deletions: 0 },
     { path: 'short.txt', kind: 'delete', additions: 0, deletions: 1 },
@@ -822,6 +825,8 @@ test('diff files and line counts survive truncation, persistence and a new snaps
   assert.equal(summary.changedFilesCount, 2);
   assert.equal(summary.diff, undefined);
   recordDiff(loaded, 'two', '');
+  reopened.persist(loaded);
+  assert.throws(() => reopened.replyPage(loaded,detail.diffReplyKey,0), /补丁已变化/);
   assert.deepEqual([reopened.readDiff(loaded), loaded.diffTruncated, loaded.changedFiles], ['', false, []]);
 });
 

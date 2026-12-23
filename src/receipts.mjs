@@ -1,4 +1,4 @@
-import { discussionReadGuide } from './prompt-scope.mjs';
+import { discussionReadGuide, patchGuide } from './prompt-scope.mjs';
 
 const active = new Set(['queued', 'starting', 'running', 'stopping']);
 const identity = ['id', 'status', 'noticeId', 'threadId'];
@@ -12,16 +12,25 @@ const reviewFields = [...identity, ...execution, 'kind', 'result', 'command', 'c
   'discussionConclusion', 'handoff', 'handoffState', 'handoffStartedAt', 'handoffDeadlineAt', 'handoffReminderAt',
   'delegateOrigin', 'awaitingDelegate', 'originalOrigin', 'adoptedAt', 'delivery', 'turnId', 'notifyGroup',
   'graphId', 'graphTitle', 'nodeLabel', 'worktree', 'worktreePath', 'worktreeBranch', 'worktreeTarget', 'baseCommit',
-  'worktreeReviewDelta', 'worktreeAcceptance', 'mergeStatus', 'diffAvailable', 'diffTruncated'];
+  'worktreeReviewDelta', 'worktreeAcceptance', 'mergeStatus', 'diffAvailable', 'diffTruncated', 'diffReplyKey', 'diffLength', 'diffPreviewOnly', 'readDiff'];
 const linkedEvidence = ['acceptanceCriteria', 'dependsOn', 'upstreams', 'downstreams'];
 
-function discussionReceipt(task) {
+function deliveryItem(task) {
+  if (!task) return task;
+  const delta = task.worktreeReviewDelta;
+  if (task.diffTruncated || delta?.truncated || task.diffLength > 8000 || delta?.diffLength > 8000) {
+    task = { ...task, readDiff:patchGuide };
+    if (task.diffReplyKey && task.diff?.length > 8000)
+      Object.assign(task, { diff:task.diff.slice(0, 600).replace(/[\uD800-\uDBFF]$/, '') + '…', diffPreviewOnly:true });
+    if (delta?.diffReplyKey && delta.diff?.length > 8000)
+      task.worktreeReviewDelta = { ...delta, diff:delta.diff.slice(0, 600).replace(/[\uD800-\uDBFF]$/, '') + '…', diffPreviewOnly:true };
+  }
   if (!task?.result?.replyKey || task.result.replyLength <= 8000) return task;
   const { result:reply, ...meta } = task;
   const preview = { ...reply };
   for (const key of ['summary','evidence','disagreement','next']) {
     const text = reply[key];
-    if (text.length > 600) preview[key] = text.slice(0, 600).replace(/[\uD800-\uDBFF]$/, '') + '…';
+    if (typeof text === 'string' && text.length > 600) preview[key] = text.slice(0, 600).replace(/[\uD800-\uDBFF]$/, '') + '…';
   }
   // Put the location before any large task metadata, even in an expanded review.
   const readFull = discussionReadGuide;
@@ -32,8 +41,8 @@ export function deliveryReceipt(method, args, reply) {
   if (!['inspect','desktopWait','control'].includes(method) ||
       args.include?.some(section => section === 'full' || section === 'discussion')) return reply;
   if (method === 'inspect' && args.items && reply?.tasks)
-    return { ...reply, tasks:reply.tasks.map(item => item.task ? { ...item, task:discussionReceipt(item.task) } : item) };
-  return discussionReceipt(reply);
+    return { ...reply, tasks:reply.tasks.map(item => item.task ? { ...item, task:deliveryItem(item.task) } : item) };
+  return deliveryItem(reply);
 }
 
 function pick(reply, fields) {

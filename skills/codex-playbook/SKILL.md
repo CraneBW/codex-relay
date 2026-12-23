@@ -52,6 +52,13 @@ description: 当用户索取可复制的中文示例、派单模板或明确调�
 
 > 在原会话继续验证 [新增问题]，必要证据在 [路径]。
 
+## 接收与验收
+
+- 编码和讨论都要读完全文。回执是预览时用 replyFile 或 replyKey 补读。代码补丁用 include=["diff"]。大补丁或复核增量分别用 diffReplyKey 或 worktreeReviewDelta.diffReplyKey 作为 replyKey 分页。旧版已截断的补丁回执行机核对。
+- 交付用 review，阻塞用 acknowledge。按本轮事件核对，用户亲自验收时用 waitForUser，缺少答复时才用 ask_user。批量验收最多十笔，每笔 3500 字符，逐项查到 done。若合并失败或已变更，按新状态处理。
+- 恢复原轮用 resumeIntent=recover，新增要求用 followup 和非空 note。持续模式重传同一难度会保留，换难度会重选默认档位，讨论不接受难度。持续模式仍有无活动及命令停滞超时。
+- 上游长材料与超出原生 /goal 预算的目标会放在执行机的临时文件中，必须读完再执行。读不全请报告阻塞。
+
 ## 与 Astra 6.3 讨论
 
 新讨论优先用 `max`。首次调用 `relay_discuss` 和用 `resume` 追问时都可以指定 `effort`，追问默认沿用上一轮。

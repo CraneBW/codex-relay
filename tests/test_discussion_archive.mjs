@@ -22,13 +22,11 @@ const base = { id:randomUUID(), runKey:randomUUID(), origin:randomUUID(), reques
   kind:'discussion', model:'gpt-6.3-astra', effort:'max', mode:'read', status:'done', current:'done',
   created:new Date().toISOString(), lease:false, dependsOn:[], events:[], commands:[], result };
 
-test('discussion parsing is lossless, normal coding limits stay unchanged', () => {
+test('discussion and execution parsing are both lossless', () => {
   const data = JSON.stringify(result);
   assert.deepEqual(outcome(data,'discussion'), result);
   const execution = outcome(data,'execution');
-  assert.equal(execution.summary.length,4000);
-  assert.equal(execution.evidence.length,4000);
-  assert.equal(execution.next.length,2400);
+  assert.deepEqual(execution,result);
   assert.equal(outcome('broken json','discussion'),null);
 });
 
@@ -104,4 +102,27 @@ test('offline export reads only marked discussion responses and refuses to overw
   assert.ok(!text.includes('unrelated'));
   assert.equal(statSync(output).mode & 0o777,0o600);
   assert.notEqual(run().status,0);
+});
+
+test('execution archives survive resume, pagination and restart without losing evidence', t => {
+  const dir = fixture(t);
+  let store = new Store(dir);
+  const first = { ...base, cwd:dir, kind:'execution', status:'review',
+    result:{ outcome:'done', summary:'摘要', evidence:'文'.repeat(21000)+'尾部🌰', next:'完成' } };
+  const expected = replyText(first.result);
+  store.persist(first);
+  const { result:preview } = deliveryReceipt('inspect',{},store.view(first,true,{include:[]}));
+  assert.equal(preview.previewOnly,true);
+  assert.equal(readFileSync(preview.replyFile,'utf8'),expected);
+  store.persist({ ...first, runKey:randomUUID(), result:null, status:'queued' });
+  store.close();
+  store = new Store(dir);
+  try {
+    let offset = 0, text = '';
+    do {
+      const page = store.replyPage(store.tasks.get(first.id),preview.replyKey,offset);
+      text += page.text; offset = page.nextOffset;
+    } while (offset !== null);
+    assert.equal(text,expected);
+  } finally { store.close(); }
 });

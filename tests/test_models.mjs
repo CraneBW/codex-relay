@@ -49,6 +49,7 @@ test('persistent selects Astra 6.3 only on request and respects explicit model c
   assert.deepEqual(codingProfile('hard', 'persistent'), active);
   assert.deepEqual(codingProfile(undefined, 'persistent', codingProfile('hard')), active);
   assert.deepEqual(codingProfile(undefined, undefined, active), active);
+  assert.deepEqual(codingProfile('hard', undefined, active), active);
   assert.deepEqual(codingProfile(undefined, 'max', active), { ...active, effort:'max' });
   assert.deepEqual(codingProfile('standard', undefined, active), codingProfile());
   assert.throws(() => codingProfile(undefined, undefined, active, sol), /persistent/);

@@ -33,8 +33,8 @@ const sessionPermissions = {
   approvalPolicy: z.enum(approvalPolicies).optional().describe('单独覆盖审批。on-request 按需，untrusted 审批非可信命令，never 免审批。'),
 };
 const timeouts = {
-  idleTimeoutMs: z.number().int().nonnegative().optional().describe('RPC 无活动毫秒上限，0 关闭。省略沿用原值或默认。'),
-  commandTimeoutMs: z.number().int().nonnegative().optional().describe('命令无输出或状态变更的毫秒上限，0 关闭。省略沿用原值或默认。'),
+  idleTimeoutMs: z.number().int().nonnegative().optional().describe('RPC 无活动毫秒上限（默认30分钟，持续模式同样适用），0 关闭。省略沿用原值或默认。'),
+  commandTimeoutMs: z.number().int().nonnegative().optional().describe('命令无输出或状态变更的毫秒上限（默认10分钟），0 关闭。省略沿用原值或默认。'),
   timeoutMs: z.number().int().min(1).optional().describe('单轮总毫秒上限，首次省略为不限，续跑省略沿用。'),
 };
 const reportSections = z.array(z.enum(['goal','diff','activity','discussion','full'])).max(5).default([]);
@@ -47,7 +47,7 @@ export const relayTools = {
       template: z.string().trim().min(1).max(160).optional().describe('预设 ID、名称或别名。'),
       title: z.string().trim().min(1).max(160).optional().describe('普通派单必填，可覆盖模板标题。'),
       goal: z.string().trim().min(1).max(24000).optional().describe('目标、约束和通过条件。普通派单必填，模板中用于补充。'),
-      goalMode: z.boolean().optional().describe('用户明确要求原生 /goal 时传 true。'),
+      goalMode: z.boolean().optional().describe('原生 /goal 用 true。4000 字符含标记和依赖材料，超长自动转为执行机文件。'),
       inputFiles: z.array(z.string().min(1).max(maxInputPath)).max(maxInputFiles).optional()
         .describe('普通只读任务首轮预读的小型文本。相对执行目录，每个最多 4 KiB。'),
       target: z.string().trim().min(1).max(4096).optional().describe('模板的文件、模块或测试范围。'),
@@ -60,11 +60,11 @@ export const relayTools = {
   },
   templates: { description: '列出派单模板、默认参数和示例。', shape: {} },
   inspect: {
-    description: '查看本对话任务。用 id 单查，items 批量核对，省略时列出。讨论结果若有 result.previewOnly，按 result.readFull 读完全文再总结、交接或验收。',
+    description: '查看本对话任务。用 id 单查，items 批量核对，省略时列出。结果若有 result.previewOnly，按 result.readFull 读完再验收。diffReplyKey 和增量中的同名键用于补丁全文分页。',
     shape: {
       id:taskId.optional(), offset:z.number().int().nonnegative().optional(),
-      replyKey:z.string().max(160).optional().describe('指定讨论回复的 messageKey，省略时读取当前轮。搭配 replyOffset。'),
-      replyOffset:z.number().int().nonnegative().optional().describe('按 id 从 0 开始分段读讨论全文，沿用 replyKey 和返回的 nextOffset，直到 nextOffset 为 null。'),
+      replyKey:z.string().max(160).optional().describe('传 result.replyKey、历史发言 messageKey 或补丁 diffReplyKey。固定同一键配合 replyOffset。'),
+      replyOffset:z.number().int().nonnegative().optional().describe('按 id 从 0 开始分段读回复或补丁全文，沿用 replyKey 和返回的 nextOffset，直到 nextOffset 为 null。'),
       items:z.array(z.object({ id:taskId, expectedNotice:taskId,
         action:z.enum(['review','acknowledge']) })).min(1).max(10).optional()
         .describe('逐项填事件。交付用 review，阻塞或子代理回报用 acknowledge。'),
@@ -82,8 +82,8 @@ export const relayTools = {
       id: taskId.optional(), action: z.enum(['steer','takeover','resume','ask_user','accept','cancel','claim','handover']),
       items:z.array(z.strictObject({ id:taskId, expectedNotice:taskId, note:z.string().trim().min(1).max(3500),
         mergeStrategy:z.enum(['merge','skip']).optional() })).min(1).max(10).optional()
-        .describe('批量 accept 时替代 id，逐笔填已审核的事件和依据。合并可返回处理中。'),
-      resumeIntent: z.enum(['recover','followup']).optional().describe('recover 只核对原轮。followup 核对后在原会话执行 note 一次。省略时按当前状态判断。'),
+        .describe('批量 accept 时替代 id，最多十笔，每笔依据最多3500字符。逐项检查错误，异步合并后查询至 done。'),
+      resumeIntent: z.enum(['recover','followup']).optional().describe('recover 只核对原轮，可省略 note。followup 需非空 note，执行一次追加指令。省略时按当前状态判断。'),
       cascade: z.boolean().optional().describe('cancel 时同时取消仍排队的全部下游，默认 false。'),
       waitForMerge: z.boolean().optional().describe('工作树合并默认等结果。false 返回操作回执，可用 relay_inspect 查询。'),
       mergeStrategy: z.enum(['merge','skip']).optional().describe('工作树 accept 默认合入，冲突保持 review。skip 只验收。'),
@@ -91,7 +91,7 @@ export const relayTools = {
       note: z.string().max(maxDiscussionNote).optional().describe('单笔讨论追问、交接和验收最多 64000 字符，其余操作最多 10000。'),
       expectedNotice: z.string().uuid().optional().describe('当前通知事件 ID。'),
       include:reportSections.describe('默认仅回执，可附加详情。'),
-      difficulty: z.enum(difficulties).optional().describe('编码 resume 可换档，省略沿用。' + codingRoutes),
+      difficulty: z.enum(difficulties).optional().describe('编码续跑需保留模型和档位时省略难度，持续模式重传同一难度也会保留，改难度会重置。讨论禁止传难度。' + codingRoutes),
       model: z.enum(codingModels).optional().describe('resume 省略沿用，改难度时按新难度。讨论仅限 Astra。'),
       effort: z.enum(efforts).optional().describe('resume 省略沿用，改难度时按新难度。讨论优先 max。' + effortLimit),
       notifyGroup: notifyGroup.describe('resume 省略沿用，null 独立回传。'),

@@ -48,7 +48,9 @@ export function codingProfile(difficulty, effort, previous, model) {
   const level = requested === 'complex' ? 'standard' : requested;
   if (!Object.hasOwn(routes, level)) throw Error('未知的任务难度。');
   const defaults = routes[level];
-  const retained = difficulty == null ? previous : undefined;
+  const retained = difficulty == null ||
+    (previous?.effort === 'persistent' && previous.difficulty === level && model == null && effort == null)
+    ? previous : undefined;
   const selected = requestedModel(model, effort) ?? retained?.model ?? defaults.model;
   const depth = effort ?? retained?.effort ?? defaults.effort;
   if (!codingModels.includes(selected)) throw Error('不支持的编码模型。');

@@ -72,7 +72,7 @@ export const inspection = {
     const t = this.store.tasks.get(a.id);
     if (!t || t.origin !== caller && t.delegateOrigin !== caller) throw Error(isDshReplyRoute(a.replyRoute)
       ? '当前 DSH 对话没有这项派单。要接手旧对话的任务，请明确要求查看之前派出的任务。'
-      : '当前反重力对话没有这项派单。');
+      : '当前会话没有这项派单。');
     if (a.expectedNotice && a.expectedNotice !== t.noticeId) throw Error('这条通知已过期，请检查任务的最新状态。');
     if (a.review) {
       const discussion = t.kind === 'discussion';
@@ -123,6 +123,11 @@ export const inspection = {
         next.events = [...task.events];
         const event = !task.handoffStartedAt ? 'handoff_started' : waiting ? 'handoff_wait' : 'handoff_resumed';
         this.store.log(next, event, waiting ? '按用户要求等待人工验收。' : '负责的对话已开始处理本轮结果。');
+      }
+      // A CLI caller pulls this event directly. There is no external chat destination.
+      if (process.env.CODEX_RELAY_TERMINAL === '1') {
+        next.delivery = 'sent';
+        return { task:next, noticeState:{delivered:1,retryAt:0} };
       }
       // An early manual review still allows the pending first delivery to finish.
       if (waiting || task.handoffState === 'waiting_user' || task.delivery === 'sent' || task.delivery === 'failed')

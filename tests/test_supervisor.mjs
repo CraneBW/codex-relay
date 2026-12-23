@@ -560,7 +560,7 @@ test('dependencies gate scheduling and reject self references and cycles', async
   assert.match(context, /accepted note/);
 });
 
-test('dependency context stays within its budget and shares space across upstreams', async t => {
+test('large dependency evidence moves to a private file without losing any upstream', async t => {
   const f = fixture(t);
   const ups = [];
   for (let i = 0; i < 6; i++) {
@@ -574,7 +574,13 @@ test('dependency context stays within its budget and shares space across upstrea
   first.current = '<codex-relay-main-review>PRIVATE_GUIDE</codex-relay-main-review>\nacceptance facts';
   first.result.disagreement = '<codex-relay-host-guide>PRIVATE_GUIDE</codex-relay-host-guide>';
   const context = f.supervisor.dependencyContext({ dependsOn: ups });
-  assert.ok(context.length <= 12000, String(context.length));
+  assert.ok(context.length > 12000);
+  const run = {};
+  const pointer = await f.supervisor.dependencyInput({dependsOn:ups},run);
+  assert.ok(pointer.includes(run.evidenceFile.path));
+  assert.equal(readFileSync(run.evidenceFile.path,'utf8'),context);
+  await run.evidenceFile.remove();
+  assert.equal(existsSync(run.evidenceFile.path),false);
   assert.match(context, /acceptance facts/);
   assert.doesNotMatch(context, /PRIVATE_GUIDE|分歧与限制/);
   for (let i = 0; i < 6; i++) assert.ok(context.includes('node-' + i));
@@ -688,7 +694,7 @@ test('turn diff skips exact raw repeats including a truncated tail and accepts n
   assert.equal(preview.mock.callCount(), 1);
   update('one', raw + 'tail');
   assert.notEqual(task.changedFiles, first);
-  assert.equal(task.diff.length, 131072);
+  assert.equal(task.diff, raw + 'tail');
   update('two', raw + 'tail');
   assert.equal(task.diffTurnId, 'two');
   assert.equal(preview.mock.callCount(), 3);

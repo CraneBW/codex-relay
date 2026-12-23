@@ -63,9 +63,15 @@ function register(name, description, shape, method) {
   });
 }
 function registerShared(method) {
-  const { description, shape } = relayTools[method];
+  let { description, shape } = relayTools[method];
   const fields = { ...shape };
   if (desktop) for (const field of ['permission','sandbox','approvalPolicy','delegate']) delete fields[field];
+  if (desktop && method === 'control') {
+    fields.action = fields.action.exclude(['claim','handover']);
+    description = '桌面端由主对话处理。验收先审核再带同一事件和依据。规划模式仅能查看结果，不能控制任务。核对原轮用 recover，追加要求用 followup 和非空 note。';
+  }
+  if (desktop && method === 'dispatch')
+    description = '派任务给 Codex。现有工作树用 cwd 并省略 worktree，允许已挂载项目及其在 Codex 工作树目录登记的 Git 副本。规划模式限本机，含模板也须显式 mode=read。用 relay_wait 等待或由已接入唤醒的桌面接收通知。';
   register('relay_' + method, description, method === 'templates' ? fields : {
     ...fields, ...context, ...desktopContext,
   }, method);
@@ -103,7 +109,7 @@ if (!desktop) register('relay_adopt', '用户明确说「查看之前派出去�
   ...context,
 }, 'adopt');
 
-if (desktop) register('relay_wait', '等待本对话的指定任务至多 18 秒。结束或阻塞时返回状态与当前通知 ID。', {
+if (desktop) register('relay_wait', '等待本对话的指定任务至多 18 秒。结束或阻塞时返回状态与当前通知 ID。仍在运行可继续等。带 expectedNotice，review 用 review: true，blocked 用 acknowledge: true。', {
   id:taskId, ...context, ...desktopContext,
 }, 'desktopWait');
 

@@ -121,6 +121,9 @@ for raw in sys.stdin:
     elif m=="thread/goal/set":
         info = json.loads(metadata.read_text())
         goal = {**info.get("goal", {}), **p}
+        if "codex-relay-evidence-" in goal.get("objective",""):
+            file = next(v for v in goal["objective"].split() if v.startswith("/tmp/codex-relay-evidence-"))
+            assert len(goal["objective"]) <= 4000 and Path(file).read_text().endswith("GOAL_END")
         info["goal"] = goal
         metadata.write_text(json.dumps(info))
         reply(x, {"goal":goal})

@@ -92,7 +92,7 @@ export async function findOriginalTurn(rpc, task, marker) {
 export function needsReconciliation(task, result = task.result) {
   if (task.turnPending || task.resumePlan || task.targetStopPending && task.threadId) return true;
   return !task.turnIntent && !!task.threadId &&
-    ['Codex 执行中断。', 'Codex 需要反重力处理。', '执行意外停止。'].includes(result?.summary);
+    ['Codex 执行中断。', 'Codex 需要反重力处理。', 'Codex 需要发起方处理。', '执行意外停止。'].includes(result?.summary);
 }
 
 export const recovery = {

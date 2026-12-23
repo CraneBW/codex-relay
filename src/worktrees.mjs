@@ -1,7 +1,8 @@
 import { spawnSync } from 'node:child_process';
-import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, statSync } from 'node:fs';
-import { basename, dirname, join, relative } from 'node:path';
-import { maxDiffSize, storeDiff } from './diffs.mjs';
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { createHash } from 'node:crypto';
+import { storeDiff } from './diffs.mjs';
 import { unlinkIfPresent } from './file-cleanup.mjs';
 import { inside, realWorkspacePath } from './paths.mjs';
 
@@ -32,6 +33,48 @@ export function worktreeRepo(cwd) {
     throw Error(`Worktree 写任务的 cwd 必须位于 Git 仓库的工作区。 ${cwd}\n${error.message}`);
   }
   throw Error(`Worktree 写任务的 cwd 必须位于 Git 仓库的工作区。 ${cwd}`);
+}
+
+// The desktop can mount a parent of several repositories. A worktree path or
+// a .git pointer alone is not evidence of membership. Resolve both directions
+// and ask the authorized repository for its live registrations.
+function gitPointer(file, prefix = '') {
+  const stat = lstatSync(file);
+  if (!stat.isFile() || stat.size > 16384) throw Error('无效的 Git 工作树登记。');
+  const line = readFileSync(file, 'utf8').replace(/\r?\n$/, '');
+  if (!line.startsWith(prefix) || line.includes('\n')) throw Error('无效的 Git 工作树登记。');
+  return realWorkspacePath(resolve(dirname(file), line.slice(prefix.length)));
+}
+
+export function linkedDesktopWorkspace(root, cwd, profile) {
+  try {
+    if (realWorkspacePath(root) !== root || realWorkspacePath(cwd) !== cwd) return false;
+    const managed = join(realWorkspacePath(profile), 'worktrees');
+    if (!inside(managed, cwd)) return false;
+    const parts = relative(managed, cwd).split(sep);
+    if (parts.length < 2 || parts.some(p => p.toLowerCase() === '.git')) return false;
+    const tree = join(managed, parts[0], parts[1]);
+    const marker = join(tree, '.git');
+    const admin = gitPointer(marker, 'gitdir: ');
+    const common = dirname(dirname(admin));
+    if (basename(dirname(admin)) !== 'worktrees' || basename(common) !== '.git') return false;
+    root = realWorkspacePath(root);
+    const primary = dirname(common);
+    const anchor = inside(root, primary) ? primary : worktreeRepo(root);
+    if (realWorkspacePath(gitText(anchor, ['rev-parse','--path-format=absolute','--git-common-dir'])) !== common ||
+        gitPointer(join(admin, 'gitdir')) !== marker) return false;
+    // A conversation scoped to a repository subdirectory keeps that scope.
+    const scope = inside(root, primary) ? tree : join(tree, relative(anchor, root));
+    if (!inside(scope, cwd) || !inside(tree, scope)) return false;
+    const records = gitText(anchor, ['worktree','list','--porcelain','-z']).split('\0\0');
+    if (!records.some(entry => {
+      const [path, ...fields] = entry.split('\0');
+      return path === 'worktree ' + tree && !fields.some(f => /^(prunable|bare)( |$)/.test(f));
+    })) return false;
+    return worktreeRepo(cwd) === tree &&
+      realWorkspacePath(gitText(cwd, ['rev-parse','--absolute-git-dir'])) === admin &&
+      realWorkspacePath(gitText(cwd, ['rev-parse','--path-format=absolute','--git-common-dir'])) === common;
+  } catch { return false; }
 }
 
 export function worktreeDestination(cwd) {
@@ -150,10 +193,7 @@ function readPatch(cwd, base, tree) {
   try {
     git(cwd, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--find-renames', '--ignore-submodules=dirty',
       '--src-prefix=a/', '--dst-prefix=b/', base, tree], { output: fd });
-    // Read enough for the existing character cap even when the patch starts with multi-byte UTF-8.
-    const buffer = Buffer.alloc(maxDiffSize * 4 + 4);
-    const size = readSync(fd, buffer, 0, buffer.length, 0);
-    return { text:buffer.toString('utf8', 0, size), truncated:size === buffer.length };
+    return { text:readFileSync(path, 'utf8'), truncated:false };
   } finally {
     closeSync(fd);
     unlinkIfPresent(path);
@@ -167,8 +207,8 @@ export function captureWorktreeDiff(task) {
   storeDiff(task, task.turnId, patch.text, changedFiles(cwd, task.baseCommit, tree), patch.truncated);
   if (task.deliveryTree && task.deliveryTree !== tree) {
     const delta = readPatch(cwd, task.deliveryTree, tree);
-    task.worktreeReviewDelta = { from:task.deliveryTree, to:tree, diff:delta.text.slice(0, maxDiffSize),
-      truncated:delta.truncated || delta.text.length > maxDiffSize };
+    task.worktreeReviewDelta = { from:task.deliveryTree, to:tree, diff:delta.text, diffLength:delta.text.length,
+      diffReplyKey:'delta:' + createHash('sha256').update(delta.text, 'utf16le').digest('hex'), truncated:false };
   }
   // A tree made from unstaged files is otherwise unreachable and can disappear during Git GC.
   git(cwd, ['update-ref', 'refs/codex-relay/tasks/' + task.id + '/trees/' + tree, tree]);

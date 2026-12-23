@@ -53,7 +53,7 @@ pwd -P | base64 | tr -d '\\r\\n'
 printf '\\n'
 exec "$codex" ${executionAppServerArgs.map(quote).join(' ')}`;
 
-function sshExec(host, command) {
+export function sshExec(host, command) {
   return { file: process.env.CODEX_RELAY_SSH || 'ssh',
     args: ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=10',
       '-o', 'ServerAliveCountMax=2', '--', host, command] };

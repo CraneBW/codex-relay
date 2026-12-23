@@ -32,11 +32,13 @@ if (mode === 'bridge') {
   const alert = message => ({ decision:'block', reason:message });
   let response = {};
   if (event.hook_event_name === 'SessionStart') {
-    const { discussionReadGuide, hostGuide } = await import('../src/prompt-scope.mjs');
+    const { discussionReadGuide, patchGuide, receiverGuide, resumeGuide, hostGuide } = await import('../src/prompt-scope.mjs');
     const guide = '按用户要求用 relay_dispatch 派单，指定 Astra 6.3 时传 model=gpt-6.3-astra。用 relay_discuss 只读讨论，默认 Astra 6.3 / max，effort 可选。' +
-      '用户选持续模式时传 effort=persistent，自动使用 Astra 6.3。' + discussionReadGuide +
+      '规划模式只能明确指定 mode=read 派本机只读任务，只查结果，不执行控制操作。桌面讨论由主对话直接负责。' +
+      '已有工作树直接传绝对路径 cwd，省略 worktree。worktree=true 会另建副本。' +
+      resumeGuide + discussionReadGuide + patchGuide + receiverGuide +
       (shared ? '交付与阻塞回到原对话，空闲时会自动唤醒。' : '当前轮需要结果时用 relay_wait(id) 等到交付或阻塞，单次最多 18 秒。') +
-      '按当前事件用 relay_inspect(review: true) 核对结果。追问用 relay_control(resume)，沿用任务 ID，可换 effort。面板用 relay_board。';
+      '等待超时后若仍在运行，继续等或处理其他工作。面板用 relay_board。';
     console.log(JSON.stringify({ hookSpecificOutput:{ hookEventName:'SessionStart', additionalContext:hostGuide(guide) } }));
     process.exit(0);
   }
@@ -49,7 +51,10 @@ if (mode === 'bridge') {
         typeof cwd !== 'string' || !isAbsolute(cwd))
       throw Error('Codex 桌面未提供可恢复的原对话 ID 或绝对工作目录。');
     const origin = session;
-    const roots = [cwd];
+    // Only host-provided mounts enter the signed context. The tool input is untrusted.
+    const mounts = event.runtime_workspace_roots ?? event.workspace_roots;
+    const roots = [...new Set([cwd, ...(Array.isArray(mounts)
+      ? mounts.filter(p => typeof p === 'string' && isAbsolute(p)) : [])])].slice(0, 100);
     const { signPayload } = await import('../src/context-proof.mjs');
     const desktopReadOnly = event.permission_mode === 'plan';
     const hostProof = signPayload(join(directory, 'context.key'), [origin, roots, 'desktop-reply', replyRoute, desktopReadOnly]);

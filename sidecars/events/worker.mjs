@@ -18,7 +18,8 @@ const runtime = runningRuntime(pluginRoot, 'worker');
 process.umask(0o077);
 if (socketDir !== workerSocketDir) throw Error('套接字目录已由旧 worker 占用：' + socketDir + '。退出旧 worker 后重启会使用 ' + workerSocketDir);
 prepareSocketDirectory(socketDir);
-const replyRoute = currentReplyRoute();
+const terminal = process.env.CODEX_RELAY_TERMINAL === '1';
+const replyRoute = terminal ? undefined : currentReplyRoute();
 const desktopRoute = isDesktopReplyRoute(replyRoute);
 const antigravityRoute = replyRoute && !desktopRoute && !isDshReplyRoute(replyRoute);
 const startup = new AbortController();
@@ -75,8 +76,10 @@ const desktopTransport = desktopRoute
   : undefined;
 const notices = new Notices(store, { transport:desktopTransport, routeRequired:!!replyRoute ||
   process.platform === 'linux' && !!process.env.ANTIGRAVITY_LS_ADDRESS });
+// The terminal is a pull-only inbox. Never send its tasks to a chat host.
+if (terminal) notices.close();
 const sockets = new Set();
-const server = createRpcServer({ supervisor, store, notices, runtime, sockets, desktopRoute });
+const server = createRpcServer({ supervisor, store, notices, runtime, sockets, desktopRoute, terminal });
 
 const pruneIntervalMs = 6 * 3600000;
 function prune() {
@@ -114,6 +117,6 @@ process.on('SIGINT', () => void quit());
 process.off('SIGTERM', stopStartup);
 process.off('SIGINT', stopStartup);
 await supervisor.recover();
-notices.recover();
+if (!terminal) notices.recover();
 prune();
-if (!quitting) server.listen(socketPath, () => { chmodSync(socketPath, 0o600); notices.signal(); });
+if (!quitting) server.listen(socketPath, () => { chmodSync(socketPath, 0o600); if (!terminal) notices.signal(); });

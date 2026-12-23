@@ -31,7 +31,18 @@ Open an Antigravity project and say something like "fix the login tests and tell
 
 In a write-capable DSH conversation, explicitly authorized write tasks can use `permission: 'full'` on dispatch or resume. Use `permission: 'default'` on resume to restore the default sandbox and approvals. Read-only conversations and tasks retain their read-only scope.
 
+## Terminal and Gemini
+
+Run `node scripts/install-cli.mjs` in the permanent release directory. It installs a per-user service and `~/.local/bin/relay` on macOS or Linux. Use Node.js 22.13+ and a signed-in Codex CLI. Use `--bin` or `--codex` for alternate paths. The local CLI inbox is separate from GUI hosts and scoped to the physical project directory. Keep the same working directory or supply `-C /path/to/project` on each call.
+
+From a Gemini conversation with local terminal access, run `relay gemini "check the build"` in the selected project. Read-only is the default. Use `--write` for authorized changes. The command waits up to 300 seconds, opens the current review or acknowledges a blocker, and returns evidence and event-bound actions. Gemini checks the work and decides whether to accept, send a follow-up or ask the user. Follow every `readPages` key through a null `nextOffset`. Only `done` confirms acceptance. Results return through the calling terminal. After disconnection or timeout use `relay inbox` and `relay gemini --watch ID`. A closed chat cannot be woken through the terminal.
+
+For interactive use, start with `relay dispatch --wait "goal"`, then `relay reply ID`, `relay reply ID --wait "follow-up"`, `relay review ID --diff` and `relay accept ID --notice EVENT "verification evidence"`. See `relay --help` for templates, dependencies, discussions and control commands.
+
 ## Codex desktop
+
+Pass an absolute `cwd` for an additional mounted folder or an existing Git checkout registered under `$CODEX_HOME/worktrees/<id>/<project>` with a repository inside the mounted project. Subdirectory mounts keep their relative scope. Omit `worktree` for existing checkouts. Setting it to true creates a new copy.
+
 
 Local project chats in both desktop clients support dispatch, read-only Astra discussions, waiting, review, follow-up, acceptance and the task panel. Review the Codex Relay hooks in Settings or run `/hooks` after installing or upgrading. Use `model: 'gpt-6.3-astra'` for Astra dispatch. New discussions prefer Astra 6.3 with `effort: 'max'`. Use the same task ID to follow up, optionally changing the effort. Plan mode permits only local read-only tasks.
 
@@ -89,6 +100,12 @@ Ask for “Astra 6.3 persistent mode” in a task or a read-only discussion. In 
 - Set `effort: 'persistent'` on dispatch, discussion or resume. Relay selects `gpt-6.3-astra` over the difficulty, template or previous model. An explicit incompatible model is rejected.
 - Follow-ups keep the same thread. Omit both effort and difficulty to keep the selection, or set `effort: 'max'` to exit persistent mode. Requesting persistent mode in a 6.2 discussion upgrades that thread to 6.3.
 - New tasks still default to Sol at `high` and new discussions to Astra 6.3 at `max`. This native Codex effort leaves permissions, timeouts and review unchanged. Native `/goal` remains a separate option via `goalMode: true`.
+
+## Reading full results
+
+Execution and discussion replies are retained in full. Read result.replyFile or use relay_inspect with the task ID, result.replyKey and replyOffset=0. Continue with nextOffset until null. Use diffReplyKey or worktreeReviewDelta.diffReplyKey for patches. Reopen the task if the patch changes. Legacy truncated patches require checking the original workspace.
+
+Long dependencies and native goals that exceed their inline budget are staged in private temporary files on the execution host. Read the entire file before proceeding. Report a blocker if it is unavailable.
 
 ## How tasks flow
 

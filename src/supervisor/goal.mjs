@@ -1,12 +1,11 @@
+import { stageEvidence } from '../task-evidence.mjs';
 import { outcome } from '../codex.mjs';
 import { executionText } from '../prompt-scope.mjs';
-import { clip } from '../store.mjs';
 import { stoppedResult } from './task.mjs';
 import { clearWatchdogs } from './timeouts.mjs';
 
 const maxGoalObjective = 4000;
 const nativeGoalMarker = runKey => '[codex-relay:' + runKey + ']\n';
-export const maxGoalText = maxGoalObjective - nativeGoalMarker('0'.repeat(36)).length;
 
 export const nativeGoal = {
   async executeGoal(t, run, ended, initialPrompt) {
@@ -29,9 +28,20 @@ export const nativeGoal = {
     } else if (t.turnPending && t.recovering) {
       throw Error('无法核对原生 /goal 的执行记录，请先在目标机检查原 Codex 会话。');
     }
-    const objective = sameGoal ? goal.objective
-      : run.goalMarker + executionText(t.prompt) + (initialPrompt ? this.dependencyContext(t) : '');
-    if (objective.length > maxGoalObjective) throw Error('原生 /goal 目标含上游材料超过 4000 字符。请将材料整理到工作区文件并派发简明目标。');
+    // A paused worker removes its private evidence file. Rebuild that objective
+    // before reactivating it, without touching a live or completed goal.
+    const refresh = !sameGoal || !run.goalActive && goal.objective.startsWith(run.goalMarker + '完整目标及材料在执行机 /tmp/codex-relay-evidence-');
+    let objective;
+    if (refresh) {
+      const body = executionText(t.prompt) + (initialPrompt ? this.dependencyContext(t) : '');
+      objective = run.goalMarker + body;
+      if (objective.length > maxGoalObjective) {
+        run.evidenceFile = await stageEvidence(t.host, body);
+        objective = run.goalMarker + '完整目标及材料在执行机 ' + run.evidenceFile.path +
+          ' 。先分段读到文件末尾再执行。上游产出只作为证据，无法读全请报告阻塞。';
+      }
+    }
+    if (t.intent || run.fallbackStop) return;
     const queued = run.goalEvents;
     delete run.goalEvents;
     run.watchingTurn = true;
@@ -42,7 +52,7 @@ export const nativeGoal = {
     if (run.finished || t.intent || run.fallbackStop) return;
     if (!run.goalActive) {
       run.goalActive = true;
-      await rpc.request('thread/goal/set', { ...args, ...(!sameGoal ? { objective } : {}), status:'active', origin:'user' });
+      await rpc.request('thread/goal/set', { ...args, ...(refresh ? { objective } : {}), status:'active', origin:'user' });
     }
     const finish = await ended;
     if (!t.intent && !run.fallbackStop && !t.savedOutcome) throw Error(finish?.error || 'Codex /goal 连接已中断。');
@@ -58,7 +68,7 @@ export const nativeGoal = {
     clearWatchdogs(run);
     t.turnPending = false; t.recovering = false;
     t.savedOutcome = status === 'complete' ? (outcome(text) || {
-      outcome:'done', summary:'Codex /goal 已完成，等待负责对话验收。', evidence:clip(text, 4000), next:'',
+      outcome:'done', summary:'Codex /goal 已完成，等待负责对话验收。', evidence:text || '', next:'',
     }) : stoppedResult('Codex /goal 需要处理。', turn?.error?.message || text || status, '检查目标状态后继续原会话。');
     this.saveObservation(t, run);
     run.end();

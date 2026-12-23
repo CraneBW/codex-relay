@@ -131,7 +131,7 @@ export const worktree = {
       } });
     }
     // Keep the durable intent until both Git and the task commit agree. Recovery uses the recorded Git ref.
-    const done = { ...this.store.tasks.get(id), status:'done', current:clip(operation.note), lease:false,
+    const done = { ...this.store.tasks.get(id), status:'done', acceptanceNote:operation.note, current:clip(operation.note), lease:false,
       mergeStatus:'merged', mergeError:null, conflicts:[], worktreeAcceptance:{ ...operation, status:'done', commit },
       events:[...task.events] };
     this.store.log(done, 'accepted', done.current);

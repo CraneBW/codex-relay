@@ -57,9 +57,10 @@ export const control = {
           this.store.log(t, 'handover', '讨论轮次超时，控制权已交还主对话');
         }
       }
+      t.fullResult = true;
       t.status = t.result.outcome === 'done' ? 'review' : 'blocked';
       if (!t.turnPending && t.resumePlan?.kind === 'recover') delete t.resumePlan;
-      t.current = t.kind === 'discussion' ? clip(t.result.summary, 400) : t.result.summary;
+      t.current = clip(t.result.summary, 400);
       this.store.log(t, t.status, t.result.summary); notify = true;
       if (t.savedOutcome) message = discussionReply(t, t.result);
     } else if (intent?.kind === 'shutdown' || afterCrash) {
@@ -126,12 +127,12 @@ export const control = {
 
   async controlTask(a, caller) {
     let t = this.store.tasks.get(a.id);
-    if (!t) throw Error('当前反重力对话没有这项派单。');
+    if (!t) throw Error('当前会话没有这项派单。');
     const main = t.origin === caller;
     const discussion = t.kind === 'discussion';
     if (discussion && !main && ['accept', 'cancel'].includes(a.action))
       throw Error('只有主对话可以验收或取消讨论。请先调用 handover 交还主对话。');
-    if (a.action !== 'claim' && !main && t.delegateOrigin !== caller) throw Error('当前反重力对话没有这项派单。');
+    if (a.action !== 'claim' && !main && t.delegateOrigin !== caller) throw Error('当前会话没有这项派单。');
     if ((a.action === 'claim' || a.action === 'handover') && !discussion) throw Error('只有讨论任务支持认领和交接。');
     if (!main && !['claim', 'handover', 'resume'].includes(a.action)) throw Error('此操作仅限主对话。');
     if (a.delegate !== undefined && (a.delegate !== 'subagent' || !main || !discussion || a.action !== 'resume'))
@@ -243,6 +244,7 @@ export const control = {
       this.schedule();
     } else if (a.action === 'resume') {
       const reopening = t.status === 'done';
+      if (a.resumeIntent === 'recover' && !a.note?.trim()) a = { ...a, note:'仅核对中断的原轮次。' };
       if (!(['host', 'blocked', 'waiting_user', 'review'].includes(t.status) || reopening && t.threadId) || !a.note?.trim())
         throw Error('继续任务需要原任务和具体的新线索或用户答复。');
       const previousResult = this.store.readResult(t);
@@ -310,6 +312,7 @@ export const control = {
         t.runKey = nextKey; t.turnId = null;
       }
       t.intent = null; t.recovering = reconciling; t.status = 'queued'; t.current = '等待继续执行';
+      delete t.acceptanceNote;
       t.result = null; t.noticeId = null; t.delivery = null; t.deliveryError = '';
       delete t.reviewedNoticeId;
       this.store.log(t, 'host', a.note);
@@ -339,7 +342,7 @@ export const control = {
       if (discussion) { accepted.delegateOrigin = null; accepted.awaitingDelegate = false; }
       if (accepted.worktree) Object.assign(accepted, { mergeStatus:'skipped', mergeError:null, conflicts:[] });
       if (accepted.targetEpoch) accepted.targetReleasePending = true;
-      accepted.status = 'done'; accepted.current = clip(a.note); accepted.lease = false;
+      accepted.status = 'done'; accepted.acceptanceNote = a.note; accepted.current = clip(a.note); accepted.lease = false;
       this.store.log(accepted, 'accepted', accepted.current);
       this.store.persist(accepted, false, discussion ? { key:t.runKey+'/conclusion', speaker:discussionHost(t), actor:'main', text:a.note } : null);
       if (accepted.targetReleasePending) void this.releaseTarget(accepted);

@@ -501,7 +501,7 @@ def check_dag(m):
     prompt = turns[0]['items'][0]['content'][0]['text']
     assert merge_args['goal'] in prompt
     sources = json.loads(prompt.split('已验收的上游产出。以下内容供本任务引用。\n', 1)[1])
-    assert sources == [{'节点': view['nodeLabel'], '结论': view['result']['summary'],
+    assert sources == [{'节点': view['nodeLabel'], '任务': view['id'], '结论': view['result']['summary'],
                         '证据': view['result']['evidence'], '验收结论': view['current']} for view in (a_view, b_view)]
     m.control(merge, 'accept')
     notice(follow, timeout=12)
@@ -687,7 +687,7 @@ def check_context_budget():
           result: { summary: text, evidence: text, disagreement: text },
         }]));
         const context = new Supervisor({ tasks, readResult:task => task.result }).dependencyContext({ dependsOn: [...tasks.keys()] });
-        assert.ok(context.length <= 12000, context.length);
+        assert.ok(context.length > 12000, context.length);
         const packed = JSON.parse(context.trim().split('\n').at(-1));
         assert.ok(packed.rows.some(row => row.some(value => Number.isInteger(value))));
         const sources = packed.rows.map(row => Object.fromEntries(packed.columns.map((key, i) => [
@@ -695,9 +695,9 @@ def check_context_budget():
         ])));
         assert.deepEqual(sources.map(source => source.节点), [...tasks.values()].map(task => task.title));
         assert.ok(sources.every(source => source.结论 && source.证据 && source.验收结论 && source.分歧与限制 && source.子代理交接纪要));
-        assert.ok(sources.every(source => source.证据.length > 250));
+        assert.ok(sources.every(source => source.证据 === text));
     '''], check=True, cwd=ROOT, env=ENV)
-    print('PASS serialized DAG context stays within 12000 characters with all 24 upstreams')
+    print('PASS serialized DAG context preserves all 24 upstreams')
 
 
 def check_delegation(m):
@@ -802,10 +802,10 @@ def check_delegation(m):
     turns = json.loads((TEMP / (downstream['threadId'] + '.history')).read_text())
     prompt = turns[0]['items'][0]['content'][0]['text']
     sources = json.loads(prompt.split('已验收的上游产出。以下内容供本任务引用。\n', 1)[1])
-    assert sources == [{'节点': close['title'], '结论': second['result']['summary'][:1200],
-                       '证据': second['result']['evidence'][:1600], '验收结论': approval,
+    assert sources == [{'节点': close['title'], '任务':task, '结论': second['result']['summary'],
+                       '证据': second['result']['evidence'], '验收结论': approval,
                        '分歧与限制': '替代解释仍需源数据', '子代理交接纪要': handover['handoff']['note']}]
-    assert len(sources[0]['结论']) == 1200 and len(sources[0]['证据']) == 1600
+    assert len(sources[0]['结论']) == 1400 and len(sources[0]['证据']) == 1800
     print('PASS downstream prompt includes expanded discussion summary, evidence, full acceptance note, disagreement and handoff')
     m.control(child, 'accept')
 
@@ -1484,9 +1484,9 @@ def check_telemetry(m):
     assert stats['difficulties'] == {'standard': 1, 'browser': 1} and stats['statuses'] == {'review': 1, 'blocked': 1}
     assert board['stats']['global']['total'] == board['total'] > stats['total']
     assert next(g for g in board['graphs'] if g['graphId'] == 'telemetry')['stats'] == stats
-    assert panel['status'] == 'blocked' and panel['diffTruncated'] and len(panel['diff']) == 131072
+    assert panel['status'] == 'blocked' and not panel['diffTruncated'] and len(panel['diff']) > 131072
     assert panel['changedFiles'][-1] == dict(path='deleted.txt', kind='delete', additions=0, deletions=1)
-    assert 'deleted.txt' not in panel['diff'] and board['tasks'][0]['changedFilesCount'] == 3
+    assert 'deleted.txt' in panel['diff'] and board['tasks'][0]['changedFilesCount'] == 3
     m.control(large, 'cancel')
     review = m.review(task, expected_notice=second['noticeId'])
     signed = m.scoped_args('relay_control', dict(id=task, action='accept', note='已核对变更与用量记录',
@@ -1494,7 +1494,7 @@ def check_telemetry(m):
     receipt = m.req('tools/call', {'name':'relay_control', 'arguments':signed})['structuredContent']
     assert receipt['status'] == 'done' and receipt['threadId'] == second['threadId']
     assert {'result', 'diff', 'goal', 'commands', 'events', 'discussion'}.isdisjoint(receipt)
-    print('PASS panel telemetry, initial selection and incremental MCP payload, including truncated Diff metadata')
+    print('PASS panel telemetry, initial selection and incremental MCP payload, including complete large patches')
 
 
 def git(cwd, *args):
@@ -1733,7 +1733,7 @@ def check_stale_worker(entrypoint='dist/server.cjs'):
 def check_native_goal(m):
     for mode in ('read', 'write'):
         args = dict(requestKey='native-goal-' + mode, title='Native goal ' + mode,
-            goal='Verify the result with evidence.', mode=mode, goalMode=True)
+            goal='Verify the result with evidence.' + '长目标' * 2200 + 'GOAL_END', mode=mode, goalMode=True)
         if mode == 'write':
             args.update(host='fixture-arch', cwd=str(PROJECT))
         task = m.scoped('relay_dispatch', args)
@@ -2672,13 +2672,13 @@ def check():
                 def cold_diff():
                     with sqlite3.connect(TEMP / "state" / "tasks.sqlite") as db:
                         row = db.execute("SELECT diff FROM task_diffs WHERE id=?", (t,)).fetchone()
-                        return row if row and len(row[0]) == 131072 else None
+                        return row if row and len(row[0]) > 131072 and row[0].endswith('-old\n') else None
                 streamed_diff, = until(cold_diff)
                 with sqlite3.connect(TEMP / "state" / "tasks.sqlite") as db:
                     hot, = db.execute("SELECT body FROM tasks WHERE id=?", (t,)).fetchone()
                 live = json.loads(hot)
-                assert len(hot.encode()) < 4096 and 'diff' not in live and len(streamed_diff) == 131072
-                assert live['diffTruncated'] and live['changedFiles']
+                assert len(hot.encode()) < 4096 and 'diff' not in live and len(streamed_diff) > 131072
+                assert not live['diffTruncated'] and live['changedFiles'] and live['diffReplyKey']
                 assert live["birth"] and not process_exited(live["pid"])
                 worker.kill(); worker.wait(timeout=10)
                 assert not process_exited(live["pid"])
@@ -2695,8 +2695,12 @@ def check():
             worker=start_worker();notice(t,n)
             if how == "crash":
                 until(lambda: process_exited(live["pid"]))
-                view = m.inspect(t)
-                assert view['diff'] == streamed_diff and view['changedFiles'] == live['changedFiles'] and view['diffTruncated']
+                preview = m.scoped('relay_inspect', dict(id=t,include=['diff']))
+                assert preview['diffPreviewOnly'] and preview['diffReplyKey'] == live['diffReplyKey']
+                tail = m.scoped('relay_inspect', dict(id=t, replyKey=preview['diffReplyKey'], replyOffset=131072))
+                assert tail['text'] == streamed_diff[131072:] and tail['nextOffset'] is None
+                view = m.scoped('relay_inspect', dict(id=t, include=['full']))
+                assert view['diff'] == streamed_diff and view['changedFiles'] == live['changedFiles'] and not view['diffTruncated']
                 assert cold_diff() == (streamed_diff,)
                 with sqlite3.connect(TEMP / "state" / "tasks.sqlite") as db:
                     merged, = db.execute("SELECT body FROM tasks WHERE id=?", (t,)).fetchone()

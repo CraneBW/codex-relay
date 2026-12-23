@@ -1,10 +1,9 @@
 import { sessionPermission } from '../models.mjs';
-import { clip } from '../store.mjs';
 import { realWorkspacePath } from '../paths.mjs';
 import { checkContext } from '../context.mjs';
 import { isDesktopReplyRoute } from '../reply-route.mjs';
 
-export const stoppedResult = (summary, evidence = '', next = '') => ({ outcome: 'blocked', summary: clip(summary), evidence: clip(evidence), next: clip(next) });
+export const stoppedResult = (summary, evidence = '', next = '') => ({ outcome: 'blocked', summary:String(summary ?? ''), evidence:String(evidence ?? ''), next:String(next ?? '') });
 
 export const taskDraft = task => task.events ? { ...task, events:[...task.events] } : { ...task };
 

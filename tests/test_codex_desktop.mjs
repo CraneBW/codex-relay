@@ -149,6 +149,25 @@ test('Codex desktop wakes the signed original conversation with review and block
   const panel = await client.readResource({ uri:resource.uri });
   assert.match(panel.contents[0].text,/data-relay-host="codex-desktop"/);
 
+  // Reproduce Desktop dispatching from a parent folder into existing sibling Git trees.
+  const nested = join(project, 's1', 'lumix-s1');
+  mkdirSync(nested, {recursive:true});
+  const git = (...args) => success(spawnSync('git', ['-C',nested, ...args],{env,encoding:'utf8'}));
+  git('init','-q');
+  git('-c','user.name=Test','-c','user.email=test@localhost','commit','--allow-empty','-qm','base');
+  const tree = join(home,'worktrees','s1-guides-1221','lumix-s1');
+  git('worktree','add','-q','--detach',tree);
+  const target = { ...spec, requestKey:'linked-task', cwd:tree, goal:'QUICK verify linked checkout', mode:'write' };
+  const linked = await call('dispatch',args(target));
+  assert.equal(linked.isError, undefined, linked.content[0].text);
+  const done = await call('wait',args({id:linked.structuredContent.id}));
+  assert.equal(done.structuredContent.executionCwd,tree);
+  assert.equal(done.structuredContent.status,'review');
+  assert.equal((await call('dispatch',args(target,owner,'plan'))).isError,true);
+  const invalid = await call('dispatch',args({ ...target, cwd:dir, roots:[dir], workspace_roots:[dir] }));
+  assert.equal(invalid.isError,true);
+  assert.match(invalid.content[0].text,/Codex 桌面/);
+  assert.doesNotMatch(invalid.content[0].text,/反重力/);
   const discussion = (await client.listTools()).tools.find(tool => tool.name === 'relay_discuss').inputSchema;
   assert.equal(discussion.properties.effort.default, 'max');
   assert.equal(discussion.properties.effort.enum[0], 'max');

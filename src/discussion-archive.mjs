@@ -14,8 +14,8 @@ function privateDirectory(dir) {
 }
 
 export class DiscussionArchive {
-  constructor(dataDir) {
-    this.dir = resolve(dataDir, 'discussion-replies');
+  constructor(dataDir, kind = 'discussion') {
+    this.dir = resolve(dataDir, kind + '-replies');
   }
 
   file(id, key, body) {
@@ -40,7 +40,7 @@ export class DiscussionArchive {
   }
 
   result(task, result) {
-    if (task.kind !== 'discussion' || result?.disagreement === undefined) return result;
+    if (!result || !task.runKey) return result;
     const body = replyText(result);
     if (body.length <= fileThreshold) return result;
     const replyKey = task.runKey + '/reply';

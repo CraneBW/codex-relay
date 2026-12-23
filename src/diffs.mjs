@@ -72,8 +72,8 @@ export function diffFiles(diff, cwd) {
 
 export function storeDiff(task, turnId, diff, changedFiles, truncated = false) {
   task.diffTurnId = turnId;
-  task.diff = diff.slice(0, maxDiffSize);
-  task.diffTruncated = truncated || diff.length > maxDiffSize;
+  task.diff = diff;
+  task.diffTruncated = truncated;
   task.changedFiles = changedFiles;
 }
 
@@ -114,8 +114,6 @@ export function recordFileChanges(task, turnId, changes, previousDiff = task.dif
     files.set(path, { path, kind, additions, deletions });
     if (patch && !truncated) {
       diff += (diff && !diff.endsWith('\n') ? '\n' : '') + patch;
-      truncated = diff.length > maxDiffSize;
-      if (truncated) diff = diff.slice(0, maxDiffSize);
     }
   }
   storeDiff(task, turnId, diff, [...files.values()], truncated);

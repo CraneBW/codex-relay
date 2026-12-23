@@ -39,10 +39,11 @@ function noticeText(task, notice, grouped = false) {
   const action = review && !delegated ? 'review' : 'acknowledge';
   const inspect = grouped ? action : `relay_inspect(${action}: true)`;
   return [subject + ' · ' + inspect, 'id ' + task.id + ' · expectedNotice ' + notice.id,
-    discussion && '逐条读完本轮全文再总结、交接或验收。预览按 result.readFull 读取全文，读不全就保留待验收状态。',
+    '读完本轮全文再总结、交接或验收。预览按 result.readFull 补读，读不全就保留待验收状态。',
+    !discussion && task.mode === 'write' && '核对补丁及增量，按 diffReplyKey 分页。旧补丁截断时回到执行目录核查。',
     task.handoffStartedAt && '接续已有核对进度。',
     !grouped && delegated && '核对后 resume 或 handover。',
-    !grouped && review && !delegated && '逐项核对后用 relay_control(accept) 记录依据，需补充时 resume。',
+    !grouped && review && !delegated && '核对后用 relay_control(accept) 记录依据，仅 done 算完成。补充要求用 resume 和非空 note，resumeIntent 选 followup。',
     task.host && '执行位置 ' + executionLocation(task)].filter(Boolean).join('\n');
 }
 
@@ -201,7 +202,7 @@ export class Notices {
     const grouped = notices.length > 1;
     const messages = notices.map(notice => (notice.delivered !== 0 ? '待处理结果提醒\n' : '') +
       noticeText(this.store.tasks.get(notice.task_id), notice, grouped));
-    const guide = grouped ? '一次调用 relay_inspect(items) 打开下列结果。每项填 id、expectedNotice、action。逐项核对后分别操作。\n' : '';
+    const guide = grouped ? '一次调用 relay_inspect(items) 打开下列结果。每项填 id、expectedNotice、action。逐项核对后分别操作。批量验收每笔依据最多3500字符，逐项检查错误与合并进度，仅 done 算完成。\n' : '';
     const text = hostGuide('Codex 调度台 · 跳过过期或已处理事件。\n' + guide + '\n' + messages.join('\n\n'));
     let failure;
     try { await this.transport(route, target, text, signal, this.routeRequired); }

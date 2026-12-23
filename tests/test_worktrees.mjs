@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { symlinkSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { maxDiffSize } from '../src/diffs.mjs';
 import { Store } from '../src/store.mjs';
-import { captureWorktreeDiff, createWorktree, mergeWorktree, planWorktree, removeWorktree } from '../src/worktrees.mjs';
+import { linkedDesktopWorkspace, captureWorktreeDiff, createWorktree, mergeWorktree, planWorktree, removeWorktree } from '../src/worktrees.mjs';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
 
@@ -45,7 +45,7 @@ test('worktree leases do not cause write blocking in either direction', t => {
   assert.deepEqual(store.writeBlockers(task({ worktree: false }), [isolated, shared]), [shared]);
 });
 
-test('canonical diff preserves the original index and describes renamed, binary and truncated patches', t => {
+test('canonical diff preserves the original index and complete renamed, binary and large patches', t => {
   const { checkout } = fixture(t);
   const record = checkout();
   const wt = record.worktreePath;
@@ -55,8 +55,9 @@ test('canonical diff preserves the original index and describes renamed, binary 
   const status = git(wt, 'status', '--porcelain');
   captureWorktreeDiff(record);
   assert.equal(git(wt, 'status', '--porcelain'), status);
-  assert.equal(record.diff.length, maxDiffSize);
-  assert.equal(record.diffTruncated, true);
+  assert.ok(record.diff.length > maxDiffSize);
+  assert.equal(record.diffTruncated, false);
+  assert.match(record.diff,/z-binary/);
   assert.deepEqual(record.changedFiles, [
     { path: 'a-long.txt', kind: 'add', additions: 1, deletions: 0 },
     { path: 'renamed 中文.txt', kind: 'rename', additions: 0, deletions: 0 },
@@ -129,4 +130,33 @@ test('prune cleans expired retained worktrees and tolerates an already removed c
   assert(!git(repo, 'branch', '--list', retained.worktreeBranch, removed.worktreeBranch));
   assert(existsSync(live.worktreePath));
   assert.deepEqual([...store.tasks.keys()], [live.id]);
+});
+
+test('desktop resolves registered worktrees of a nested mounted repository and only its authorized scope', t => {
+  const { repo } = fixture(t);
+  const profile = realpathSync(mkdtempSync(join(tmpdir(), 'relay-desktop-wt-')));
+  t.after(() => rmSync(profile, { recursive:true, force:true }));
+  const tree = join(profile, 'worktrees', 's1-guides-1221', 'lumix-s1');
+  const sibling = join(profile, 'worktrees', 's1-movie-1221', 'lumix-s1');
+  for (const path of [tree, sibling]) git(repo, 'worktree', 'add', '-q', '--detach', path);
+  const from = (dir, path) => linkedDesktopWorkspace(dir, path, profile);
+  assert.equal(from(repo, tree), true);
+  assert.equal(from(realpathSync(join(repo, '..')), tree), true);
+  assert.equal(from(sibling, tree), true);
+  for (const path of [repo, tree]) mkdirSync(join(path, 'docs'));
+  assert.equal(from(join(repo,'docs'), join(tree,'docs')), true);
+  assert.equal(from(join(repo,'docs'), tree), false);
+  assert.equal(from(repo, join(tree,'.git')), false);
+  assert.equal(from(profile, tree), false);
+  const fake = join(profile, 'worktrees', 'other', 'lumix-s1');
+  mkdirSync(fake,{recursive:true});
+  writeFileSync(join(fake,'.git'),readFileSync(join(tree,'.git')));
+  assert.equal(from(repo, fake), false);
+  symlinkSync(profile, join(tree, 'outside'));
+  assert.equal(from(repo, join(tree, 'outside')), false);
+  const nested = join(tree, 'docs');
+  git(nested,'init','-q');
+  assert.equal(from(repo, nested), false);
+  writeFileSync(join(tree,'.git'),readFileSync(join(sibling,'.git')));
+  assert.equal(from(repo, tree), false);
 });

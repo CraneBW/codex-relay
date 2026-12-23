@@ -7,7 +7,7 @@ import { inside, realWorkspacePath, worktreesPath } from './paths.mjs';
 import { removeWorktree } from './worktrees.mjs';
 import { templateSnapshot } from './templates.mjs';
 import { orderTasks } from './board-order.mjs';
-import { acceptedDiscussionConclusion, discussionActor } from './discussion.mjs';
+import { acceptedDiscussionConclusion, discussionActor, replyText } from './discussion.mjs';
 import { DiscussionArchive, textPage } from './discussion-archive.mjs';
 import { criticalBusyTimeout, initializeSchema, iterateRows } from './store-schema.mjs';
 
@@ -201,6 +201,7 @@ export class Store {
   constructor(dir) {
     this.db = new DatabaseSync(join(dir, 'tasks.sqlite'));
     this.replies = new DiscussionArchive(dir);
+    this.outputs = new DiscussionArchive(dir, 'execution');
     this.worktreesDir = worktreesPath(dir);
     const concurrency = Number(process.env.CODEX_RELAY_MAX_CONCURRENT);
     this.maxConcurrent = Number.isSafeInteger(concurrency) && concurrency > 0 ? concurrency : 10;
@@ -267,7 +268,7 @@ export class Store {
       this.#sync('FULL');
       this.db.exec('BEGIN IMMEDIATE');
       inTransaction = true;
-      const statements = ['tasks WHERE id', 'task_diffs WHERE id', 'notices WHERE task_id', 'discussion_messages WHERE task_id']
+      const statements = ['tasks WHERE id', 'task_diffs WHERE id', 'notices WHERE task_id', 'discussion_messages WHERE task_id', 'task_outputs WHERE task_id']
         .map(target => this.db.prepare('DELETE FROM ' + target + '=?'));
       for (const task of removed) for (const statement of statements) statement.run(task.id);
       this.pruneAdoptionBindings();
@@ -278,6 +279,7 @@ export class Store {
     }
     for (const task of removed) {
       if (task.kind === 'discussion') this.replies.remove(task.id);
+      else this.outputs.remove(task.id);
       if (this.#lastReply?.id === task.id) this.#lastReply = undefined;
       this.#cancelPreview(task.id);
       if (this.#historyView?.task === task) this.#historyView = undefined;
@@ -377,6 +379,11 @@ export class Store {
     if (!edited && prior !== 'legacy') return undefined;
     const patch = this.readDiff(task);
     delete task.diff;
+    delete task.diffReplyKey; delete task.diffLength;
+    if (patch && !task.diffTruncated) {
+      task.diffReplyKey = 'diff:' + createHash('sha256').update(patch, 'utf16le').digest('hex');
+      task.diffLength = patch.length;
+    }
     if (typeof patch === 'string' && patch.length) {
       // Text bindings cannot round trip NULs or isolated UTF-16 surrogate code units.
       const value = patch.isWellFormed() && !patch.includes('\0') ? patch : Buffer.from(patch, 'utf16le');
@@ -503,6 +510,8 @@ export class Store {
     // The runner and its command callbacks retain these live objects. Publish only
     // after the whole transaction commits, before waking any board or notice reader.
     for (const { live, task, diffSource, message, previewOffset } of written) {
+      if (task.result && task.runKey && task.kind !== 'discussion' && task.result !== live.result)
+        this.outputs.result(task, task.result);
       if (message) {
         if (this.#lastReply?.id === task.id) this.#lastReply = undefined;
         for (const entry of Array.isArray(message) ? message : [message]) {
@@ -552,6 +561,12 @@ export class Store {
         ON CONFLICT(task_id,message_key) DO UPDATE SET body=excluded.body WHERE ?`)
         .run(task.id, entry.key, entry.speaker, entry.text, task.updated,
           discussionActor(entry), Number(!!entry.amend));
+    }
+    // Run-scoped text survives a follow-up that clears the live result.
+    if (task.runKey && task.result && task.kind !== 'discussion' && !streaming) {
+      const body = replyText(task.result);
+      if (body.length > 4000) this.db.prepare('INSERT OR REPLACE INTO task_outputs VALUES(?,?,?)')
+        .run(task.id, task.runKey + '/reply', body.includes('\0') || !body.isWellFormed() ? Buffer.from(body, 'utf16le') : body);
     }
     const diffSource = this.#writeDiff(task);
     const previewOffset = this.#writeCheckpoint(task, live, streaming && diffSource === undefined);
@@ -1094,7 +1109,27 @@ export class Store {
   }
 
   replyPage(task, replyKey = task.runKey + '/reply', offset = 0) {
-    if (task.kind !== 'discussion' || !replyKey.endsWith('/reply')) throw Error('请选择 Astra 讨论回复。');
+    if (typeof replyKey !== 'string') throw Error('请指定回复键。');
+    if (replyKey.startsWith('diff:') || replyKey.startsWith('delta:')) {
+      const delta = replyKey.startsWith('delta:');
+      const meta = delta ? task.worktreeReviewDelta : task;
+      if (!meta || replyKey !== meta.diffReplyKey) throw Error('补丁已变化，请重新检查当前任务和事件。');
+      if (!offset || this.#lastReply?.id !== task.id || this.#lastReply.replyKey !== replyKey) {
+        const body = delta ? meta.diff : this.readDiff(task);
+        if (!body || body.length !== meta.diffLength || replyKey !== (delta ? 'delta:' : 'diff:') +
+            createHash('sha256').update(body, 'utf16le').digest('hex')) throw Error('补丁原文不可用，请核对执行目录。');
+        this.#lastReply = {id:task.id,replyKey,body};
+      }
+      return { id:task.id, replyKey, ...textPage(this.#lastReply.body, offset) };
+    }
+    if (!replyKey.endsWith('/reply')) throw Error('请选择任务回复。');
+    if (task.kind !== 'discussion' || replyKey === task.runKey + '/reply' && this.readResult(task)?.disagreement === undefined) {
+      const row = this.db.prepare('SELECT body FROM task_outputs WHERE task_id=? AND reply_key=?').get(task.id, replyKey);
+      const body = row && typeof row.body !== 'string' ? Buffer.from(row.body).toString('utf16le') :
+        row?.body ?? (replyKey === task.runKey + '/reply' ? replyText(this.readResult(task)) : '');
+      if (!body) throw Error('未找到这轮执行回复。');
+      return { id:task.id, replyKey, replyFile:offset ? undefined : (task.kind === 'discussion' ? this.replies : this.outputs).file(task.id, replyKey, body), ...textPage(body, offset) };
+    }
     // A sequential reader should not reload the entire message from disk for every page.
     if (!offset || this.#lastReply?.id !== task.id || this.#lastReply.replyKey !== replyKey) {
       const row = this.#discussionMessage(task.id, replyKey);
@@ -1121,6 +1156,15 @@ export class Store {
     return acceptedDiscussionConclusion(task, details.events);
   }
 
+  #deliveryResult(task, result) {
+    if (task.kind === 'discussion') return this.replies.result(task, result);
+    const reply = this.outputs.result(task, result);
+    if (result && !task.fullResult && (result.summary?.length === 4000 || result.evidence?.length === 4000 ||
+        result.next?.length === 2400 || result.disagreement?.length === 3000))
+      return { ...reply, legacyWarning:'旧版回执可能已裁剪，当前存档仅含当时保留的内容。验收前请核对执行机原会话。' };
+    return reply;
+  }
+
   #detail(task, summary, limit, discussionOffset, downstreams, { pages, include, primaryPatch = true } = {}) {
     const full = include === undefined || include.includes('full');
     const wants = section => full || include.includes(section);
@@ -1144,13 +1188,14 @@ export class Store {
       threadId: task.threadId, upstreams, downstreams: downstreams.map(reference),
       ...(task.template ? { acceptanceCriteria: task.acceptanceCriteria } : {}),
       ...(task.originalOrigin ? { originalOrigin: task.originalOrigin, adoptedAt: task.adoptedAt } : {}),
-      result: this.replies.result(task, history ? history.result : this.readResult(task)), ...activity, noticeId: task.noticeId, ...transcript,
+      result: this.#deliveryResult(task, history ? history.result : this.readResult(task)), ...activity, noticeId: task.noticeId, ...transcript,
       ...(task.kind === 'discussion' ? { discussionConclusion:this.#discussionConclusion(task, history) } : {}),
       handoff: task.handoff || null,
       deliveryError: task.deliveryError || '', turnId: task.turnId, turns: task.turns ?? null,
       startedAt: task.startedAt ?? null, finishedAt: task.finishedAt ?? null, durationMs: task.durationMs ?? null,
       timeouts: task.timeouts ?? {},
       ...(primaryPatch ? patch ? { diff:this.readDiff(task) } : { diffAvailable:this.hasDiff(task) } : {}),
+      ...(task.diffReplyKey ? { diffReplyKey:task.diffReplyKey, diffLength:task.diffLength } : {}),
       diffTruncated: !!task.diffTruncated, changedFiles: task.changedFiles ?? [] };
   }
 
