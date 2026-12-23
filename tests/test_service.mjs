@@ -1,17 +1,13 @@
+import { directory as dir, issueFixtureKey } from './private-context.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { serviceEnvironment } from '../src/worker-service.mjs';
 import { decodeMethod, encodeMethod, replayableRead } from '../src/protocol.mjs';
 import { signPayload } from '../src/context-proof.mjs';
-
-const dir = mkdtempSync('/tmp/relay-ready-');
-process.env.CODEX_RELAY_SOCKET_DIR = dir;
-const { checkRouteReady, contextKey } = await import('../src/context.mjs');
-const { Store } = await import('../src/store.mjs');
-const { Notices } = await import('../src/notices.mjs');
-test.after(() => rmSync(dir, { recursive:true, force:true }));
+import { checkRouteReady, contextKey } from '../src/context.mjs';
+import { Store } from '../src/store.mjs';
+import { Notices } from '../src/notices.mjs';
 
 test('service only inherits execution settings and has no route or host credentials', () => {
   const env = serviceEnvironment('ag', dir, dir, { HOME:dir, CODEX_RELAY_CODEX:'/fixture', CODEX_RELAY_COMMAND_IDLE_MS:'200',
@@ -23,11 +19,13 @@ test('service only inherits execution settings and has no route or host credenti
 
 test('route proofs are bound to worker generation and exact address', () => {
   const replyRoute='d-a9912bcd';
-  writeFileSync(contextKey,'first');
+  assert.throws(() => issueFixtureKey(join(dir, 'wrong.key')), { code:'ERR_ASSERTION' });
+  issueFixtureKey(contextKey);
+  assert.throws(() => issueFixtureKey(contextKey), { code:'EEXIST' });
   const hostProof=signPayload(contextKey,['route-ready',replyRoute]);
   assert(checkRouteReady({replyRoute,hostProof}));
   assert(!checkRouteReady({replyRoute:'s-a9912bcd',hostProof}));
-  writeFileSync(contextKey,'second generation');
+  issueFixtureKey(contextKey, true);
   assert(!checkRouteReady({replyRoute,hostProof}));
   assert(!checkRouteReady({replyRoute,hostProof:'invalid'}));
   assert.equal(encodeMethod('routeReady',{}),'v14/routeReady');

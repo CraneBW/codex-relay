@@ -1,8 +1,9 @@
+import { directory as temp, issueFixtureKey } from './private-context.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -16,13 +17,10 @@ import { reviewPacket } from '../src/terminal-guide.mjs';
 import { convertFilePages } from '../src/file-pages.mjs';
 import { lockDirectory } from '../src/ipc.mjs';
 import { dataLockName } from '../src/paths.mjs';
+import { contextKey, sign } from '../src/context.mjs';
+import { Supervisor } from '../src/supervisor.mjs';
 
-const temp = realpathSync(mkdtempSync('/tmp/relay-file-test-'));
-process.env.CODEX_RELAY_SOCKET_DIR=temp;
-const { contextKey, sign } = await import('../src/context.mjs');
-const { Supervisor } = await import('../src/supervisor.mjs');
-writeFileSync(contextKey,'fixture');
-test.after(()=>rmSync(temp,{recursive:true,force:true}));
+issueFixtureKey(contextKey);
 
 const origin=randomUUID();
 const paths = (n,width=0) => Array.from({length:n},(_,i) => ({
