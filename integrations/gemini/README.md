@@ -27,7 +27,7 @@ python3 -B upgrade.py --role mac --prepare ./next-mac --previous-bridge "$HOME/L
 
 1. 核对执行端、队列、授权、工作区绑定和已签收记录。排空需要切换的服务。先安装 CLI 和 Arch 接收端，再更新 Arch 桌面端和 Mac 发送端。使用同一 buildId，保留在途任务、原始凭据、日志和授权清单，按文件覆盖受管程序。不要用空目录替换运行目录。
 2. Arch 将准备目录的 `.local` 和 `.config` 下的受管文件按相对路径安装。核对 `~/.local/share/gemini-arch-bridge` 的项目、接收命令和现有传输限制。在 `~/.local/share/relay-gemini-wake` 运行 `python3 -B config.py`，确认 `--shared` 和 `useAntigravityMcp`。将 `GEMINI.md` 中的 Relay 段同步到用户指令，保留其他内容。启用桌面用户脚本。执行 `systemctl --user daemon-reload` 和 `systemctl --user enable --now relay-gemini-wake.timer`，检查 `python3 -B notify.py --check`。详见 [Arch 说明](arch/README.md)。
-3. Mac 使用 `~/Library/Application Support/GeminiArchBridge`，保留 Tasks 下的读写队列与证据。`workspace.md`、`Tasks/manual.md`、`Tasks/receipts.md` 分别对应本机的“本地工作区.md”“Tasks/使用说明.md”“Tasks/自动回执.md”。把项目私有验收条件写入本机说明，更新 `Relay.html`。`manual/Relay.skill` 替换 Gemini 里现有“Arch 派单与 SD 卡”技能的内容。`Ax.swift` 和 `Wake.swift` 用于本机签名的唤醒助手，更新后通过独立用户服务核对 `--diagnose` 结果。辅助功能授权由本人确认。任务箱接收、传输和助手需要既有用户服务与受限 SSH 通道。
+3. Mac 使用 `~/Library/Application Support/GeminiArchBridge`，保留 Tasks 下的读写队列与证据。`workspace.md`、`Tasks/manual.md`、`Tasks/receipts.md` 分别对应本机的“本地工作区.md”“Tasks/使用说明.md”“Tasks/自动回执.md”。把项目私有验收条件写入本机说明，更新 `Relay.html`。在 Gemini 中将 `manual/Relay.skill` 全文安装为 `arch-relay-sd`（Arch 派单与 SD 卡）。退出编辑器再打开，核对名称、正文和启用状态。若旧条目保存失败，先用这个名称新建并核对完整指令，再移除旧的 Relay 条目。保留一个启用的派单技能。`Ax.swift` 和 `Wake.swift` 用于本机签名的唤醒助手，更新后通过独立用户服务核对 `--diagnose` 结果。辅助功能授权由本人确认。任务箱接收、传输和助手需要既有用户服务与受限 SSH 通道。
 4. 核对服务实际加载的脚本和技能，在独立测试会话做一次缺资料的派单、补证和验收。临时失联时保留原身份和编号，别另发一个新任务。
 
 ## 收件约定

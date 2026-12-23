@@ -23,6 +23,8 @@ test('host and receiver instructions cover control boundaries, full pages and in
     assert.ok(payload.includes(n),n);
     assert.ok(read('integrations/gemini/'+n).length>200,n);
   }
+  for (const guide of ['README.md','README.en.md','integrations/gemini/README.md','integrations/gemini/mac/workspace.md'])
+    assert.ok(read(guide).includes('arch-relay-sd'),guide);
   const skill=read('integrations/gemini/mac/Relay.skill');
   assert.match(skill,/start --project __OFFLINE_ALIAS__ -- '/);
   assert.doesNotMatch(skill,/start --project \S+ --write/);
