@@ -1,3 +1,4 @@
+import { localEndpoint } from '../src/local-endpoint.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -12,7 +13,7 @@ import { WorkerClient } from '../src/worker-client.mjs';
 const data = join(homedir(), '.local', 'state', 'codex-relay-cli');
 const digest = text => createHash('sha256').update(text).digest('hex');
 Object.assign(process.env, { CODEX_RELAY_TERMINAL:'1', CODEX_RELAY_DATA:data,
-  CODEX_RELAY_SOCKET_DIR:join('/tmp', 'codex-relay-cli-' + process.getuid() + '-' + digest(data).slice(0,12)) });
+  CODEX_RELAY_SOCKET_DIR:localEndpoint('cli', data) });
 const help = [
   'relay 在本机当前文件夹工作。换目录时给每条命令传同一个 -C 目录。',
   '  relay gemini [--write] "任务"                    等交付或阻塞，返回本轮审核材料和操作',

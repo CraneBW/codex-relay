@@ -1,3 +1,4 @@
+import { localEndpoint } from '../src/local-endpoint.mjs';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -8,7 +9,7 @@ const [, , mode] = process.argv;
 const profile = realpathSync(resolve(process.env.CODEX_HOME || join(homedir(), '.codex')));
 const hash = value => createHash('sha256').update(value).digest('hex');
 const suffix = hash(profile).slice(0, 16);
-const directory = join('/tmp', 'codex-relay-desktop-' + process.getuid() + '-' + suffix);
+const directory = localEndpoint('desktop', profile);
 const replyRoute = 'c-' + suffix.slice(0, 8);
 const data = join(profile, 'codex-relay-desktop');
 const desktopSocket = process.env.CODEX_RELAY_DESKTOP_SOCKET || join(data, 'app-server.sock');

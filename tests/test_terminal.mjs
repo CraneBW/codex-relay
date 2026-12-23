@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
+import { waitForWorker } from '../scripts/service-ready.mjs';
 import { environment, repo, success } from './release-fixture.mjs';
 
 test('terminal dispatch and follow-up are local, scoped and bound to the reviewed event', async t => {
@@ -26,7 +27,10 @@ test('terminal dispatch and follow-up are local, scoped and bound to the reviewe
   const run = (...args) => spawnSync(process.execPath,[entry,...args,'--json'],{env,cwd,timeout:10000,encoding:'utf8'});
   const call = (...args) => JSON.parse(success(run(...args)));
   for(let i=0;i<40 && run('health').status!==0;i++) await delay(40);
-  assert.ok(call('health').capabilities.includes('terminal.local'));
+  const health = call('health');
+  assert.ok(health.capabilities.includes('terminal.local'));
+  await waitForWorker(join(socket,'events.sock'),health.buildId,300);
+  await assert.rejects(waitForWorker(join(socket,'events.sock'),'old-build',100),/目标版本/);
   const input = ['dispatch','--key','one','--effort','persistent','QUICK read'];
   const job = call(...input);
   assert.deepEqual([job.cwd,job.mode,job.effort],[cwd,'read','persistent']);

@@ -1,3 +1,5 @@
+import { bootstrapAgent, waitForWorker } from './service-ready.mjs';
+import { localEndpoint } from '../src/local-endpoint.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
@@ -83,7 +85,7 @@ if (mac && !values['plugin-only']) {
   if (spawnSync('/bin/launchctl',['print',domain + '/' + label],{ stdio:'ignore' }).status === 0)
     ctl('bootout',domain + '/' + label);
   writeFileSync(plist, xml, { mode:0o600 });
-  ctl('bootstrap',domain,plist);
+  await bootstrapAgent(domain,plist);
   console.log('Codex Relay LaunchAgent ' + plist);
 } else if (!values['plugin-only']) {
   const service = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'systemd', 'user', serviceName);
@@ -95,8 +97,10 @@ if (mac && !values['plugin-only']) {
     'Restart=on-failure', 'RestartSec=3', 'TimeoutStopSec=25', '[Install]', 'WantedBy=default.target', '',
   ].join('\n'));
   system('daemon-reload');
-  system('enable','--now',serviceName);
+  system('enable',serviceName);
+  system('restart',serviceName);
 }
+if (!values['plugin-only']) await waitForWorker(join(localEndpoint('desktop', profile), 'events.sock'), buildId);
 codex('plugin','marketplace','add',marketplace);
 codex('plugin','add',packageName + '@' + marketName);
 if (values.panel) codex('features','enable','enable_mcp_apps');

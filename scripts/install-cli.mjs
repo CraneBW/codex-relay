@@ -1,8 +1,11 @@
+import { bootstrapAgent, waitForWorker } from './service-ready.mjs';
+import { localEndpoint } from '../src/local-endpoint.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { verifiedPayload } from './dist-status.mjs';
 import { parseArgs } from 'node:util';
 
 process.umask(0o077);
@@ -10,6 +13,7 @@ const { values } = parseArgs({ options:{ bin:{type:'string'}, codex:{type:'strin
 const home = homedir(), mac = process.platform === 'darwin';
 const node = process.execPath;
 const script = fileURLToPath(new URL('./relay.mjs',import.meta.url));
+const { buildId } = verifiedPayload(dirname(dirname(script)));
 const category = 'codex-relay-cli';
 const directory = join(home,'.local','state',category);
 const bin = resolve(values.bin || join(home,'.local','bin'));
@@ -39,10 +43,7 @@ if (mac) {
   if (spawnSync('/bin/launchctl',['print',domain+'/'+label],{stdio:'ignore'}).status===0)
     ctl('bootout',domain+'/'+label);
   atomic(agent,xml);
-  for (let i=0; ;i++) {
-    try { ctl('bootstrap',domain,agent); break; }
-    catch (e) { if (i>=4) throw e; await new Promise(resolve=>setTimeout(resolve,600)); }
-  }
+  await bootstrapAgent(domain,agent);
 } else if (process.platform==='linux') {
   const unit = category + '.service';
   const path = join(process.env.XDG_CONFIG_HOME || join(home,'.config'),'systemd','user',unit);
@@ -55,6 +56,7 @@ if (mac) {
     'Restart=on-failure','RestartSec=3','TimeoutStopSec=30','[Install]','WantedBy=default.target',''].join('\n'));
   for (const a of [['daemon-reload'],['enable',unit],['restart',unit]]) execFileSync('systemctl',['--user',...a],{stdio:'inherit'});
 } else throw Error('支持 macOS 和 Linux。');
+await waitForWorker(join(localEndpoint('cli', directory), 'events.sock'), buildId);
 const quote = a => "'" + a.replaceAll("'", "'\\''") + "'";
 atomic(command,'#!/bin/sh\n'+marker+'\nexec '+args.slice(0,-1).map(quote).join(' ')+' "$@"\n',0o700);
 console.log('已安装',command);

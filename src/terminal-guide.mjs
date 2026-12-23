@@ -32,8 +32,8 @@ export function reviewPacket(task) {
   if (task.worktreeReviewDelta?.diffReplyKey) readPages.push(page(task.worktreeReviewDelta.diffReplyKey));
   const { goal, acceptanceCriteria, waitInfo, upstreams, changedFiles, command, worktreePath, worktreeBranch,
     mergeStatus, mergeError, conflicts, diffTruncated, diffReplyKey, diffLength, worktreeReviewDelta } = task;
-  return { next:geminiReceipt(task), goal, acceptanceCriteria, waitInfo, upstreams, changedFiles,
+  return { next:geminiReceipt(task), ...(readPages.length ? {readPages} : {}), goal, acceptanceCriteria, waitInfo, upstreams, changedFiles,
     command:command ? {text:command.text, status:command.status, code:command.code} : null,
     worktreePath, worktreeBranch, mergeStatus, mergeError, conflicts, diffTruncated, diffReplyKey, diffLength,
-    ...(readPages.length ? {readPages} : {}), worktreeReviewDelta };
+    worktreeReviewDelta };
 }
