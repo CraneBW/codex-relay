@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
+import { protocol, capabilities } from './protocol.mjs';
 import { version } from './version.mjs';
 
 // Capture once at startup for a running process. Read again when checking its installation.
@@ -24,12 +25,6 @@ export function installedBuild(root) {
     return { buildId: null, manifest: legacy, detail: error.code === 'ENOENT' ? '缺少构建清单' : error.message };
   }
 }
-
-const protocol = { name: 'relay-worker', min: 1, max: 13 };
-const capabilities = role => [role === 'mcp' ? 'relay_health' : 'health', 'inspect.acknowledge', 'adopt.scope', 'dispatch.worktree',
-  'inspect.waitForUser', 'control.resumeIntent', 'control.waitForMerge', 'board.workspaceHost', 'notice.replyRoute', 'inspect.items',
-  'dispatch.inputFiles', 'control.items', 'dispatch.astra63', 'discuss.model', 'discuss.effort', 'effort.persistent',
-  'discussion.replyFile', 'inspect.replyOffset', 'execution.replyFile', 'inspect.diffReplyKey', 'dependency.fullText', 'desktop.linkedWorktree', 'terminal.local'];
 
 export function runningRuntime(root, role) {
   return { ...installedBuild(root), version, protocol, capabilities: capabilities(role) };
@@ -110,7 +105,8 @@ export function diagnoseRuntime(role, installed, observation) {
       if (problems.length) { status = 'incompatible'; detail = problems.join(' · '); }
     }
   }
-  const reload = role === 'worker' ? '重启 codex-relay/events 后台组件后复查。' : '重新连接当前宿主的 Relay MCP 后复查。';
+  const reload = role === 'worker' ? runtime?.service ? '请排空任务后切换独立服务 ' + runtime.service + ' 并复查。' :
+    '重启 codex-relay/events 后台组件后复查。' : '重新连接当前宿主的 Relay MCP 后复查。';
   const advice = {
     current: '运行构建与磁盘清单一致。',
     stale: '运行构建与磁盘清单不同。' + reload,

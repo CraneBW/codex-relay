@@ -44,9 +44,27 @@ function birth(pid) {
   try {
     const command = process.platform === 'linux' ? readFileSync('/proc/' + pid + '/cmdline','utf8') :
       execFileSync('/bin/ps',['-ww','-p',String(pid),'-o','stat=','-o','command='],{encoding:'utf8',stdio:['ignore','pipe','ignore']});
-    if (!command.trim() || process.platform === 'darwin' && command.trimStart().startsWith('Z')) return null;
+    if (!command.trim() || process.platform === 'darwin' &&
+        (command.trimStart().startsWith('Z') || /^\s*\S+\s+\(sh\)\s*$/.test(command))) return null;
     return command.match(/codex-relay-guard-([a-f0-9-]{36})(?:\s|\0|$)/)?.[1] || 'other';
   } catch { return null; }
+}
+function registeringChild(pid, nonce) {
+  // Immediately after posix_spawn, macOS ps can return only "RNs (sh)".
+  // This dedicated runner still has the child's unopened gate. Retry only
+  // an unreadable identity and never accept a different marker. Bound the
+  // wait inside the lease transaction, with no delay on the normal path.
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  let stamp = birth(pid);
+  if (stamp === null) {
+    const cell = new Int32Array(new SharedArrayBuffer(4));
+    for (const pause of [3, 8, 16, 32]) {
+      Atomics.wait(cell, 0, 0, pause);
+      stamp = birth(pid);
+      if (stamp !== null) break;
+    }
+  }
+  return stamp === nonce;
 }
 function groupLives(pid) {
   try { process.kill(-pid, 0); } catch (error) { if (error.code === 'ESRCH') return false; throw error; }
@@ -138,9 +156,8 @@ exit "$status"`;
     child = spawn('/bin/sh',['-c',guard,'codex-relay-guard-' + nonce,codex,...codexArgs],
       {cwd,detached:true,stdio:['pipe','pipe','pipe','pipe']});
     child.stdio[3].on('error',()=>{});
-    const stamp = birth(child.pid);
-    if (stamp !== nonce) { child.stdio[3].end(); throw Error('目标机无法核实执行进程身份。'); }
-    try { register(child.pid,stamp); }
+    if (!registeringChild(child.pid, nonce)) { child.stdio[3].end(); throw Error('目标机无法核实执行进程身份。'); }
+    try { register(child.pid,nonce); }
     catch (error) { child.stdio[3].end(); throw error; }
     return null;
   });

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { maxDiscussionNote } from './discussion.mjs';
+import { terminalLimits } from './task-contract.mjs';
 import { approvalPolicies, codingModels, difficulties, efforts, permissions, sandboxModes } from './models.mjs';
 import { builtinTemplateIds } from './templates.mjs';
 import { maxInputFiles, maxInputPath } from './task-inputs.mjs';
@@ -46,7 +47,7 @@ export const relayTools = {
       requestKey: z.string().trim().min(1).max(140).describe('本对话内唯一，重试沿用。'),
       template: z.string().trim().min(1).max(160).optional().describe('预设 ID、名称或别名。'),
       title: z.string().trim().min(1).max(160).optional().describe('普通派单必填，可覆盖模板标题。'),
-      goal: z.string().trim().min(1).max(24000).optional().describe('目标、约束和通过条件。普通派单必填，模板中用于补充。'),
+      goal: z.string().trim().min(1).max(terminalLimits.dispatch).optional().describe('目标、约束和通过条件。普通派单必填，模板中用于补充。'),
       goalMode: z.boolean().optional().describe('原生 /goal 用 true。4000 字符含标记和依赖材料，超长自动转为执行机文件。'),
       inputFiles: z.array(z.string().min(1).max(maxInputPath)).max(maxInputFiles).optional()
         .describe('普通只读任务首轮预读的小型文本。相对执行目录，每个最多 4 KiB。'),
@@ -64,6 +65,8 @@ export const relayTools = {
     shape: {
       id:taskId.optional(), offset:z.number().int().nonnegative().optional(),
       replyKey:z.string().max(160).optional().describe('传 result.replyKey、历史发言 messageKey 或补丁 diffReplyKey。固定同一键配合 replyOffset。'),
+      filesKey:taskId.optional().describe('变更清单版本。changedFilesPreview 为真时配合 filesOffset 逐页核对。'),
+      filesOffset:z.number().int().nonnegative().optional().describe('文件序号，从 0 开始。固定 filesKey，沿用 nextOffset 直到 null。'),
       replyOffset:z.number().int().nonnegative().optional().describe('按 id 从 0 开始分段读回复或补丁全文，沿用 replyKey 和返回的 nextOffset，直到 nextOffset 为 null。'),
       items:z.array(z.object({ id:taskId, expectedNotice:taskId,
         action:z.enum(['review','acknowledge']) })).min(1).max(10).optional()
@@ -107,6 +110,7 @@ export const boardFields = { selected: taskId.optional(), revision: z.string().m
     knownRevision: z.string().max(100).optional().describe('仅在已有同一筛选、页码和图开关的完整视图时传入。'),
     templatesVersion: z.string().max(100).optional(),
     knownDiffKey: z.string().max(100).optional(),
+    filesKey:taskId.optional(), filesOffset:z.number().int().nonnegative().optional(),
     offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(50).default(40),
     filter: z.enum(['all', 'active', 'attention', 'done']).optional().describe('任务列表的状态筛选，默认 all。'),
     query: z.string().max(4096).optional().describe('忽略大小写，所有空白分隔的关键词均须匹配。'),

@@ -8,6 +8,7 @@ import { fingerprint } from './dist-status.mjs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { unlinkIfPresent } from '../src/file-cleanup.mjs';
+import { convertFilePages } from '../src/file-pages.mjs';
 
 export const receiptName = '.codex-relay-installed.json';
 export const metadataName = '.codex-relay-release.json';
@@ -124,7 +125,7 @@ export function assertLegacyMcpStopped(destination) {
 
 export async function withWorkerStopped(runtime, run) {
   const locks = [];
-  const busy = '后台组件正在运行。请退出 Antigravity，等待 worker 停止后重新运行安装命令';
+  const busy = '后台组件正在运行。请先排空任务并停止此入口的 worker，再重新运行安装命令';
   try {
     if (runtime.socket) {
       mkdirSync(runtime.socket, { recursive:true, mode:0o700 });
@@ -156,6 +157,26 @@ function snapshotData(directories, backup) {
     databases.push({ source, file:name, sha256:fingerprint(snapshot) });
   }
   return databases;
+}
+
+// The file-page schema is private to the newer reader. Only expand under
+// the installer locks, after a verified database snapshot and before switching
+// to a generation without a reader. A failed switch leaves data readable
+// by the current generation, which supports both representations.
+function prepareEarlierReader(databases) {
+  for (const { source } of databases) {
+    const db = new DatabaseSync(source);
+    try {
+      db.exec('PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL');
+      if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='tasks' AND type='table'").get()) continue;
+      if (db.prepare("SELECT 1 FROM tasks WHERE json_type(body,'$.reconciliation')='object' LIMIT 1").get())
+        throw Error('仍有待核对的写入，请先在当前版本核对原轮次再回滚。');
+      const paged = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='task_file_pages' AND type='table'").get();
+      if (!paged && !db.prepare("SELECT 1 FROM tasks WHERE json_type(body,'$.filesKey') IS NOT NULL LIMIT 1").get()) continue;
+      const { files } = convertFilePages(db, true);
+      console.log('已为旧版还原变更清单 ' + files + ' 条。');
+    } finally { db.close(); }
+  }
 }
 
 export class InstallTransaction {
@@ -273,6 +294,7 @@ export class InstallTransaction {
       const databases = snapshotData(runtime.data, backup);
       if (originalConfig !== null) writeFileSync(join(backup, 'config.json'), originalConfig, { mode:0o600 });
       writeFileSync(join(backup, 'backup.json'), JSON.stringify({ ...build, databases }, null, 2), { mode:0o600 });
+      if (!stat(join(this.stage,'src/file-pages.mjs'))) prepareEarlierReader(databases);
     }
     if (previousGeneration) symlinkSync(relative(backup, previousGeneration), join(backup, 'plugin'));
     else if (hadPlugin) renameSync(this.destination, join(backup, 'plugin'));

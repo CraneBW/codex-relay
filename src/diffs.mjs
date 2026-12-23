@@ -75,6 +75,9 @@ export function storeDiff(task, turnId, diff, changedFiles, truncated = false) {
   task.diff = diff;
   task.diffTruncated = truncated;
   task.changedFiles = changedFiles;
+  delete task.filesKey;
+  delete task.changedFilesTotal;
+  delete task.fileTotals;
 }
 
 export function recordDiff(task, turnId, diff) {
@@ -99,9 +102,9 @@ function filePatch(change, kind, from, to) {
   return (/^(diff --git |--- )/.test(unified) ? '' : headers) + unified + (unified.endsWith('\n') ? '' : '\n');
 }
 
-export function recordFileChanges(task, turnId, changes, previousDiff = task.diff) {
+export function recordFileChanges(task, turnId, changes, previousDiff = task.diff, previousFiles = task.changedFiles) {
   const sameTurn = task.diffTurnId === turnId;
-  const files = new Map((sameTurn ? task.changedFiles ?? [] : []).map(file => [file.path, file]));
+  const files = new Map((sameTurn ? previousFiles ?? [] : []).map(file => [file.path, file]));
   let diff = sameTurn ? previousDiff ?? '' : '', truncated = sameTurn && task.diffTruncated;
   for (const change of changes) {
     if (typeof change.path !== 'string' || !change.path) continue;

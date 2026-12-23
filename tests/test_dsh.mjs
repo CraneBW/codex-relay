@@ -68,6 +68,14 @@ test('DSH dispatches in its session workspace and returns delivery and blockers 
     return agent;
   };
   const first = add('first-session'), second = add('second-session');
+  // This test exercises ctx.subprocess fallback. benchmark_service.py also uses
+  // the real user service manager in a separate disposable profile.
+  const oldMode = process.env.CODEX_RELAY_HOST_MODE;
+  process.env.CODEX_RELAY_HOST_MODE = 'inline';
+  t.after(() => {
+    if (oldMode == null) delete process.env.CODEX_RELAY_HOST_MODE;
+    else process.env.CODEX_RELAY_HOST_MODE = oldMode;
+  });
   apply(ctx, { stateDir:state });
   assert.equal(guide.name, 'tool:codex-relay');
   assert.match(guide.text, /relay_dispatch.*expectedNotice/s);

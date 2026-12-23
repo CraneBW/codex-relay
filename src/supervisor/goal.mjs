@@ -3,12 +3,13 @@ import { outcome } from '../codex.mjs';
 import { executionText } from '../prompt-scope.mjs';
 import { stoppedResult } from './task.mjs';
 import { clearWatchdogs } from './timeouts.mjs';
+import { holdWrite } from './recovery.mjs';
 
 const maxGoalObjective = 4000;
 const nativeGoalMarker = runKey => '[codex-relay:' + runKey + ']\n';
 
 export const nativeGoal = {
-  async executeGoal(t, run, ended, initialPrompt) {
+  async executeGoal(t, run, ended, initialPrompt, threadStatus) {
     const { rpc } = run;
     const args = { threadId:t.threadId };
     run.goalMarker = nativeGoalMarker(t.runKey);
@@ -19,8 +20,23 @@ export const nativeGoal = {
       run.goalActive = goal.status === 'active';
       run.goalStatus = run.goalActive ? 'active' : undefined;
       const { data } = await rpc.request('thread/turns/list', { ...args, limit:1, itemsView:'full', sortDirection:'desc' });
+      if (t.intent || run.fallbackStop) return;
       if (data[0]?.status === 'inProgress') this.recordTurn(t, run, data[0].id);
       else run.goalTurn = data[0];
+      if (goal.status === 'complete' && !run.goalTurn)
+        throw Error('原生 /goal 已结束，缺少可核对的交付轮次。请检查原会话。');
+      if (t.recovering && t.mode === 'write' && (goal.status === 'paused' ||
+          goal.status === 'active' && threadStatus === 'idle')) {
+        // A saved objective may already have executed commands. Resuming a
+        // paused objective must not silently replay the old request.
+        if (t.resumePlan?.kind === 'followup') {
+          t.turnPending = false;
+          t.savedOutcome = stoppedResult('旧目标已停止，准备处理追加步骤。');
+        } else holdWrite(t, data[0], threadStatus);
+        this.store.persist(t);
+        return;
+      }
+      delete t.reconciliation;
       if (!['active','paused'].includes(goal.status) || run.goalTurn?.status === 'failed') {
         this.finishGoal(t, run, goal.status);
         return;

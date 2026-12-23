@@ -68,7 +68,15 @@ export async function startNoticeSender(route, { directory, deliver = agentNotic
         const { target, message } = await firstFrame(socket, controller.signal);
         if (typeof target !== 'string' || !uuid.test(target) || typeof message !== 'string' || !message)
           throw Error('无效的通知请求。');
-        await deliver(target, message, controller.signal);
+        try { await deliver(target, message, controller.signal); }
+        catch (error) {
+          // Wait for the host to reconnect with its helper. A missing
+          // executable cannot have received (or acknowledged) a message.
+          if (deliver === agentNotice && error.code === 'ENOENT' && error.syscall?.startsWith('spawn '))
+            throw Object.assign(Error(replyRouteLabel(route) + '的 agentapi 未找到，等待该后台恢复。'),
+              { code:routeUnavailable });
+          throw error;
+        }
         if (!socket.destroyed) socket.end('{"ok":true}\n');
       } catch (error) {
         if (!socket.destroyed) {

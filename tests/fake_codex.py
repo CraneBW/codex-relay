@@ -66,6 +66,8 @@ def report_changes(large=False):
 
 def finish(kind, deliver=True):
     data={"outcome":kind,"summary":"验证交付" if kind=="done" else "缺输入","evidence":"测试证据","next":"由反重力补输入" if kind=="blocked" else ""}
+    if 'GEMINI_ARCHIVE' in turn['items'][0]['content'][0]['text']:
+        data.update(summary='证据🧭'*4200+'原文尾',evidence='核对完成')
     if '仅核对新增材料' in turn['items'][0]['content'][0]['text']:
         data['summary'] = '新增材料已核对'
     if discussion:
@@ -203,6 +205,10 @@ for raw in sys.stdin:
         command_stall = 'HOLD COMMAND_STALL' in text
         if not heartbeat and not command_stall:
             c.update(status="failed",exitCode=1); event("item/completed",dict(threadId=thread,turnId=turn["id"],item=c))
+        if 'GEMINI_ARCHIVE' in text:
+            changes=[dict(path='scope/数据%04d.txt'%i,kind={'type':'add'},diff='test\n') for i in range(537)]
+            event('item/completed',dict(threadId=thread,turnId=turn['id'],
+                  item=dict(id='wide-patch',type='fileChange',status='completed',changes=changes)))
         if 'TELEMETRY' in text:
             report_usage(records[-2] if len(records) > 1 else {})
             if 'KEEP_DIFF' not in text and not ('STREAM_RECOVERY' in text and recovered):

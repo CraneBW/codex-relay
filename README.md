@@ -4,6 +4,10 @@
 
 可从终端、Codex 桌面版或 Antigravity 发起任务。在 Antigravity 对话里描述目标、补充信息、询问进度或叫停任务。反重力自行选择执行模型、邀请 Astra 讨论、处理阻塞，并在原对话给出验收结果。Codex 在选定执行机的工作目录执行。Codex 交付或遇阻时，插件向原对话发送事件。平时可以继续聊天、切换项目或关闭任务面板。
 
+**0.5.0** 将执行后台和对话通知分开。系统托管生效时，退出反重力或 DSH 后，已派任务仍由用户服务执行。原会话恢复后再送回积压事件。若执行机或工作进程也中断，先核对原轮结果和已有变更，再决定剩余步骤。
+
+[后台和故障恢复](docs/resilience.md) · [安装与升级](docs/release.md) · [派单与验收示例](skills/codex-playbook/SKILL.md) · [Gemini 桌面配置](integrations/gemini/README.md) · [网页插件协议](docs/gemini-web.md) · [性能](docs/relay-efficiency.md) · [故障实测](docs/relay-incidents.md)
+
 ## Mac 实拍演示
 
 在 Antigravity 对话里把「购物车总价漏算商品数量」交给 Codex。它只改了 `pricing.py` 的一行，让总价按单价乘以数量累加。修复前有 1 项测试失败，修改后 3 项全部通过。侧栏可以查看实际命令、输出和退出码，执行结束后结果回到原对话验收。
@@ -19,7 +23,7 @@
 
 ## 安装
 
-适用 Linux 和 macOS。需要 Antigravity 桌面应用、已登录的 Codex CLI，以及 Node.js 22.13 或更高版本。使用 Astra 6.3 时，请确保执行机上的 Codex CLI 已支持 `gpt-6.3-astra`。在 macOS 上，插件也会从 `/opt/homebrew/bin` 和 `/usr/local/bin` 查找 Node.js 和 Codex CLI。发布包包含编译好的 MCP 服务与面板。解压后进入 `codex-relay` 目录，运行
+适用 Linux 和 macOS。反重力入口需要 Antigravity 桌面应用、已登录的 Codex CLI，以及 Node.js 22.13 或更高版本。使用 Astra 6.3 时，请确保执行机上的 Codex CLI 已支持 `gpt-6.3-astra`。在 macOS 上，插件也会从 `/opt/homebrew/bin` 和 `/usr/local/bin` 查找 Node.js 和 Codex CLI。发布包包含编译好的 MCP 服务与面板。解压后进入 `codex-relay` 目录，运行
 
 ```sh
 node scripts/install.mjs
@@ -27,7 +31,7 @@ node scripts/install.mjs
 
 安装器校验所有运行入口，在暂存目录验证完整构建，然后在后台停止时切换 `~/.gemini/config/plugins/codex-relay/` 并启用 `codex-relay/events`。修改配置前会备份 `config.json`，保留非插件管理的文件。发现被用户编辑的受管文件时会提示具体路径。安装回执包含版本、构建 ID，正式打包的干净提交还记录 Git 提交号。若显示等待激活，打开项目或重启后台后，使用 `relay_health` 对照磁盘回执。可用 `node scripts/install.mjs --rollback` 恢复上一份插件文件。
 
-打开反重力项目，直接说“修复登录测试，跑通后告诉我”。在侧面板的 **＋ → 插件 → Codex 任务** 打开面板，也可以在对话中说“打开 Codex 任务面板”。如果安装前应用已经打开且尚未发现新组件，重新打开桌面应用。Google 的桌面应用负责启动和停止该后台组件。[插件开发文档](https://antigravity.google/docs/build-plugins/) · [后台组件文档](https://antigravity.google/docs/sidecars)
+打开反重力项目，直接说“修复登录测试，跑通后告诉我”。在侧面板的 **＋ → 插件 → Codex 任务** 打开面板，也可以在对话中说“打开 Codex 任务面板”。如果安装前应用已经打开且尚未发现新组件，重新打开桌面应用。应用管理对话通知连接，独立执行端由 launchd 或 systemd 用户服务管理。自定义套接字、缺少可信通道或无法使用服务管理器时，检查实际运行模式。[插件开发文档](https://antigravity.google/docs/build-plugins/) · [后台组件文档](https://antigravity.google/docs/sidecars)
 
 ## DeepSeek Harness（DSH）
 
@@ -46,7 +50,7 @@ dsh web
 
 在可写 DSH 会话中，可明确授权可写任务使用 `permission: 'full'`。派单和续跑都支持，续跑时传 `permission: 'default'` 可恢复默认沙盒与审批。只读会话和只读任务仍使用只读权限。
 
-任务数据默认存放在 `$DSH_HOME/codex-relay`（通常是 `~/.dsh/codex-relay`）。多个 DSH 宿主进程分别使用任务库时，可在插件行的 `config.stateDir` 指定各自的绝对目录。退出 DSH 进程会保存运行进度。下次启动恢复同一任务库，待投递事件会在原对话重新打开后继续投递。
+任务数据默认存放在 `$DSH_HOME/codex-relay`（通常是 `~/.dsh/codex-relay`）。多个 DSH 宿主进程分别使用任务库时，可在插件行的 `config.stateDir` 指定各自的绝对目录。默认优先使用独立执行服务。托管成功后，退出 DSH 不打断本机任务。下一次使用同一任务库时，原对话继续接收待办。DSH 直接提供编码派单和验收，Astra 讨论请用支持讨论的入口。
 
 ## 终端和 Gemini
 
@@ -60,7 +64,11 @@ relay gemini --write --worktree "修复失败的测试并说明如何复现"
 relay gemini --position "可能是边界条件" "请分析另一种解释"
 ```
 
-`relay gemini` 默认等待 300 秒。执行端交付后它打开本轮审核，遇阻则接收阻塞，把目标、证据和下一步操作交给调用命令的 Gemini。由 Gemini 独立检查，再决定验收、退回或向用户提问。回复较长时，按 `readPages` 分段读取，保持全文键不变，沿 `nextOffset` 读到 `null`。仅 `done` 表示验收完成。命令超时或中断后任务继续，执行 `relay gemini --watch ID` 接回。`relay inbox` 列出当前目录待处理的事件。终端通过命令返回结果，关闭对话后不能主动唤醒它。
+`relay gemini` 默认等待 300 秒。执行端交付后它打开本轮审核，遇阻则接收阻塞，把目标、证据和下一步操作交给调用命令的 Gemini。由 Gemini 独立检查，再决定验收、退回或向用户提问。回复较长时，按 `readPages` 分段读取，保持全文键不变，沿 `nextOffset` 读到 `null`。仅 `done` 表示验收完成。命令超时或中断后任务继续，执行 `relay gemini --watch ID` 接回。`relay inbox` 列出当前目录待处理的事件。普通终端直接返回结果。要让 Gemini 自动回到原对话，使用下面的适配器。
+
+- **Arch Gemini**　在选中目录直接说“派单”。共享 MCP 中的 `relay_gemini` 配合原对话 `gw-` 标识，`arch_media` 直接访问用户授权的已挂载存储卡。
+- **Mac Gemini**　连接本地 Tasks，启用“Arch 派单与 SD 卡”技能，直接说“派单”。任务箱沿用 `rm-` 和本机已登记的 Arch 目标，默认只读，离线项目固定 Sol。助手在新的阻塞或待审事件出现时唤醒原对话。8 秒检查本身不发送消息。
+- **Gemini 网页**　提供 v1 适配接口与只读开发样例。扩展负责本机消息通道、项目选择和原对话绑定。它使用独立的 `rw-` 键，与桌面 MCP 并存。
 
 直接在终端使用时，常用流程如下。
 
@@ -73,6 +81,8 @@ relay accept ID --notice 事件ID "写明你实际检查的内容、结果和结
 ```
 
 `relay --help` 列出模板、依赖、讨论、恢复、取消和 JSON 输出等选项。用 `-` 从标准输入读取正文。传 `--key` 可在终端中断后安全重试同一派单。任务数据库位于 `~/.local/state/codex-relay-cli`。
+
+`relay read ID --key REPLY_KEY --offset 0` 读取正文或补丁。`relay files ID --key FILES_KEY --offset 0` 读取变更清单，`--all` 连续输出清单 JSONL。每页用返回的 `nextOffset` 直到 null。`reconciliation` 表示必须先检查原轮和真实写入。用 `relay recover ID --wait` 核对，有新证据时用当前事件回复具体剩余工作。
 
 ## Codex 桌面版
 
@@ -105,6 +115,8 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 
 使用应用菜单启动 Community，Relay 后台会通过仅当前用户可用的 Unix 套接字连接桌面的 App Server。交付和阻塞直接进入原对话模型。空闲时自动开始一轮，忙时进入正在运行的那一轮。当前轮依赖某张单的结果时，可用 `relay_wait(id)` 等事件，单次最多 18 秒。关闭应用期间通知保留，重开后沿原对话投递。CLI 的钩子信任入口为 `/hooks`，桌面端可在设置里的钩子页面审核。
 
+两个桌面安装器都随插件安装 `codex-playbook`。当前插件受管副本会在更新时同步。宿主已加载的旧工具定义和技能需要重载后生效。通过 `relay_health` 对照当前 MCP、执行端与安装的 buildId，查看 `skills/list` 确认实际加载的技能。
+
 ## 本机与 SSH 派单
 
 在本机反重力说「把当前项目的登录测试派给本机 Codex」。插件可从当前项目推断目录。本机 `host` 可省略，也可写 `local`。
@@ -123,6 +135,10 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 
 ## 长结果与补丁
 
+正文长度按 UTF-16 单元计算。执行目标最多 24000，普通控制备注 10000。讨论首轮问题、立场、材料分别最多 6000、7000、10000，讨论追问、交接和验收单笔 64000。批量验收每笔 3500，至多 10 笔。超限会明确拒绝，较长的单笔备注请单独提交。
+
+改动超过 128 项时，`changedFilesPreview` 提示当前清单是预览。用 `relay_inspect` 带原 id、`filesKey`、`filesOffset=0` 独立分页。检查 `changedFilesTotal`，沿 `nextOffset` 读完。面板可在改动清单中翻页。
+
 普通派单和 Astra 讨论都保留原始回复。正文超过 4,000 字符时会另存 Markdown，普通派单位于发起端 Relay 数据目录的 execution-replies 文件夹。常规回执超过 8,000 字符时只展示预览。读完 result.replyFile 或对原任务调用 relay_inspect，传入 replyKey=result.replyKey 和 replyOffset=0，按 nextOffset 继续读取直到返回 null。
 
 补丁全文留在 SQLite。大补丁及工作树复核增量会返回分页键 diffReplyKey 和 worktreeReviewDelta.diffReplyKey，分别作为 replyKey 读取。版本变化时旧键失效，需重新核对。旧版已经丢失的原文需回到执行机核对。面板可直接展开当前补丁。
@@ -131,7 +147,7 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 
 ## 任务如何流转
 
-- 明确要求 Codex 使用 `/goal` 时，派单传 `goalMode: true`，在 `goal` 写目标和通过条件。Relay 在实际执行机的 Codex 原生会话创建目标，跟踪自动续轮，最后把结果发回负责对话验收。续跑沿用原会话。目标与上游材料合计受 Codex 的 4000 字符限制。
+- 明确要求 Codex 使用 `/goal` 时，派单传 `goalMode: true`，在 `goal` 写目标和通过条件。Relay 在实际执行机的 Codex 原生会话创建目标，跟踪自动续轮，最后把结果发回负责对话验收。续跑沿用原会话。原生目标的 4000 单元预算包含标记和上游材料，超出时自动引用完整材料文件。
 
 - CLI 执行会话收到任务目标、约束、通过条件和必要证据。续跑复用同一会话，只传本轮新增要求。模板里的测试要求仍会传给执行端。
 - 普通只读派单已明确指定小型文本输入时，可传 `inputFiles: ['相对路径']`。最多 3 个文件，每个最多 4 KiB。目标机在首轮用只读沙盒获取快照，并作为任务数据交给 Codex。跳过符号链接和不符合条件的文件。预读不可用时，Codex 按原任务读取。需要最新内容时仍可重新读取。
@@ -151,9 +167,9 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 - 面板的任务列表、依赖图和详情头部都显示当前模型、思考等级和会话权限，续跑调整后随状态刷新。完全开放、免审批和严格审批均有文字标识。详情可查看目标、目录和当前步骤。「执行记录」可查看最近 5 条命令的状态、退出码和输出片段。详情字段 `commands` 按执行顺序返回，`command` 仍指向最新命令。
 - 有任务群时，面板按依赖层级绘制节点和箭头，可切换任务群并点击任意节点查看详情。图外占锁任务通过写锁等待连线接入。任务头部的群徽章可打开对应依赖图，详情中的前置任务和后续任务可直接跳转。
 - 一次命令失败会记入进度。当 Codex 明确报告无法推进、请求宿主介入，或执行轮次异常结束时，插件唤醒反重力。它可以给 Codex 一条新线索，也可以先接手工作目录解决问题，再把结论交还原会话。
-- 超时中断会转为 `blocked`，保留最近输出，释放写锁和并发槽位，并唤醒主对话。
+- 超时中断会转为 `blocked`，保留最近输出并通知主对话。写锁释放以目标端确认的状态为准。
 - Codex 报告交付后，反重力收到事件并核对文件和验证结果。只有新线索耗尽、需要用户决策或需要用户提供信息时，反重力才在原对话里提问。
-- 完全退出应用时保存进度并停止执行。重开后沿用原 Codex 会话，核对退出前已完成的步骤，再安排余下工作。运行到一半的系统进程需要检查现场后续跑。
+- 受管执行后台独立于对话。应用退出后任务继续，待发回执保留到原通道恢复。若执行后台、机器或 SSH 连接中断，先检查原会话和实际写入。出现 `reconciliation` 时先核对现场，再明确续跑剩余步骤。宿主内运行模式随宿主退出。
 
 ## 面板筛选
 
@@ -214,7 +230,7 @@ Linux 上的反重力桌面和 SSH 后台可以共用一份任务队列。派单
 
 后续结果发到新对话。执行中的任务继续在原主机、工作目录和 Codex 会话里运行，待验收或阻塞的结果沿用原事件 ID 转交。已结束的任务列为历史，仍可用 `relay_adopt(id)` 按用户明确指定的单笔任务接管。面板浏览和普通进度查询保持只读。
 
-已结束（`done` 或 `cancelled`）且超过保留期的任务连同其讨论发言和通知记录，会在后台组件启动时和此后每 6 小时清理一次。保留期默认 30 天，通过环境变量 `CODEX_RELAY_RETENTION_DAYS` 设置，`0` 表示不清理。仍被未结束下游依赖的上游任务会保留，以便调度和上游上下文继续引用。
+已结束（`done` 或 `cancelled`）且超过保留期的任务连同其讨论发言和通知记录，会在后台组件启动时和此后每 6 小时清理一次。保留期默认 30 天，通过环境变量 `CODEX_RELAY_RETENTION_DAYS` 设置，`0` 表示不清理。仍被未结束下游依赖的上游任务会保留，以便调度和上游上下文继续引用。目标锁或合并锁等待释放时保留任务。已合入但尚未成功归档的工作树及其任务也会保留，直到归档成功。正常归档和明确选择 skip 的副本仍按保留期清理。
 
 面板使用 Antigravity 的 MCP Apps 侧栏接口。工作区和原对话由宿主钩子注入，后台组件通过仅本机当前用户可访问的 Unix 套接字与 MCP 服务通信。[MCP Apps 面板](https://antigravity.google/docs/mcp-apps/) · [宿主钩子](https://antigravity.google/docs/hooks)
 
@@ -244,7 +260,9 @@ MCP 服务与面板在 `dist/`。后台组件和 Codex 协议处理在 `sidecars
 
 运行 `npm run doctor -- --fix` 修复可安全处理的问题：构建清单不符且源码目录装有开发依赖时重新构建 `dist/`；后台组件未运行时删除残留的套接字文件；后台组件未运行时清理超过保留期的已结束任务并压缩数据库。后台组件运行中时不改动数据，由它自行定期清理。
 
-运行 `npm test` 执行单元测试和全部模拟回归，覆盖面板、安装升级、派单续跑、依赖图、通知及恢复。单元测试另外直接覆盖调度器（写锁、并发上限、依赖图、状态机、讨论规则、恢复）、存储（持久化、排队原因、筛选、保留期清理）、模型与权限解析、诊断修复和发布打包。只运行单元测试可用 `npm run test:unit`。测试使用临时目录与可控的 Codex 进程。运行 `python3 -B tests/probe.py` 或 `python3 -B tests/discussion.py` 会分别调用真实编码模型或 Astra 6.3，使用本机 Codex 账户，并把测试通知送到临时接收器。
+运行 `npm test` 执行单元测试、模拟回归和 Gemini 适配测试，覆盖面板、安装升级、派单续跑、依赖图、通知及恢复。单元测试另外直接覆盖调度器（写锁、并发上限、依赖图、状态机、讨论规则、恢复）、存储（持久化、排队原因、筛选、保留期清理）、模型与权限解析、诊断修复和发布打包。只运行单元测试可用 `npm run test:unit`。测试使用临时目录与可控的 Codex 进程。运行 `python3 -B tests/probe.py` 或 `python3 -B tests/discussion.py` 会分别调用真实编码模型或 Astra 6.3，使用本机 Codex 账户，并把测试通知送到临时接收器。
+
+完整实测命令、故障注入范围和样本口径见 [可靠性说明](docs/resilience.md)。
 
 ## 持续集成与发布
 

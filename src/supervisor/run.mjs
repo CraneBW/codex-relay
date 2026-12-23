@@ -9,7 +9,7 @@ import { legacyWorktreePlan, planWorktree, worktreeCwd } from '../worktrees.mjs'
 import { executionText } from '../prompt-scope.mjs';
 import { inputSnapshots } from '../task-inputs.mjs';
 import { canonicalPath, stoppedResult, taskPermission } from './task.mjs';
-import { birth, findOriginalTurn, hasRunMarker } from './recovery.mjs';
+import { birth, findOriginalTurn, hasRunMarker, holdWrite, recoveryAction } from './recovery.mjs';
 import { clearWatchdogs, delay, watchdog } from './timeouts.mjs';
 import { worktreeBlocked } from './worktree.mjs';
 
@@ -80,6 +80,10 @@ export const execution = {
           // A dotted override preserves the target's writable roots and temporary-directory policy.
           ...(sandbox === 'workspace-write' ? { 'sandbox_workspace_write.network_access': true } : {}) },
         developerInstructions: discussion ? discussionInstructions : instructions };
+      if (!discussion && sandbox === 'read-only')
+        opts.developerInstructions += '\nRead-only permits reading authorized project files. Relay manages session naming. ' +
+          'For file checks, use the supplied input snapshot or read the requested file with a local tool. ' +
+          'Respect missing inputs and approval gates. Report an access failure only after a real denial.';
       if (t.goalMode && sandbox === 'read-only') {
         delete opts.sandbox;
         opts.permissions = 'relay-goal-read';
@@ -113,7 +117,7 @@ export const execution = {
       }
       if (t.intent || run.fallbackStop) return;
       if (t.goalMode) {
-        await this.executeGoal(t, run, ended, initialPrompt);
+        await this.executeGoal(t, run, ended, initialPrompt, data.thread.status?.type);
         return;
       }
       const marker = '[codex-relay:' + t.runKey + ']';
@@ -128,19 +132,24 @@ export const execution = {
           [...run.completions.values()].find(turn => hasRunMarker(turn, marker));
         delete run.completions;
         if (prior) this.recordTurn(t, run, prior.id);
-        const interrupted = ['interrupted', 'failed'].includes(prior?.status) && (t.resumePlan || t.turnIntent === 'followup');
-        // A replacement app-server can be idle with the disconnected turn still recorded as inProgress.
-        const idleFollowup = t.resumePlan?.kind === 'followup' && prior?.status === 'inProgress' && data.thread.status?.type === 'idle';
-        if (prior?.status === 'completed' || interrupted || idleFollowup) {
+        const action = recoveryAction(t, prior, data.thread.status?.type);
+        if (action === 'hold') {
+          holdWrite(t, prior, data.thread.status?.type);
+          this.store.persist(t);
+          return;
+        }
+        if (action === 'result') {
+          delete t.reconciliation;
           const text = prior.items?.filter(i => i.type === 'agentMessage').at(-1)?.text ?? run.final;
           t.savedOutcome = prior.status === 'completed' ? outcome(text, t.kind) || stoppedResult('已找到结束的执行轮次，需要发起方核对结果。', text)
             : stoppedResult('Codex 轮次' + (prior.status === 'failed' ? '失败' : '中断'), prior.error?.message || text);
           t.turnPending = false; t.recovering = false;
           this.store.persist(t); return;
         }
-        if (prior?.status === 'inProgress' && data.thread.status?.type === 'active') {
+        if (action === 'attach') {
+          delete t.reconciliation;
           live = prior;
-        } else if (t.resumePlan || (t.turnPending && t.turnIntent === 'followup') || (!prior && (t.turnPending || t.turnId))) {
+        } else if (action === 'unknown') {
           // An uncertain submission may have produced effects even if history is incomplete.
           t.turnPending = true;
           throw Error('原会话中尚未确认本轮结束。请核对原轮次后用 recover 重连。');
@@ -367,7 +376,9 @@ export const execution = {
         item.changes?.length && !run.fileChangeIds.has(item.id)) {
       run.fileChangeIds.add(item.id);
       const turn = p.turnId ?? t.turnId;
-      recordFileChanges(t, turn, item.changes, t.diffTurnId === turn ? this.store.readDiff(t) : '');
+      const sameTurn = t.diffTurnId === turn;
+      recordFileChanges(t, turn, item.changes, sameTurn ? this.store.readDiff(t) : '',
+        sameTurn && t.filesKey ? this.store.fileLists.full(t) : t.changedFiles);
       this.store.preview(t);
     }
     if (t.intent || run.fallbackStop) return;

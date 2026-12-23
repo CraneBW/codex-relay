@@ -5,6 +5,7 @@ import { routeUnavailable, sendNotice } from './notice-transport.mjs';
 import { hostGuide } from './prompt-scope.mjs';
 import { scheduledNotice } from './store-schema.mjs';
 import { astraSpeaker } from './discussion.mjs';
+import { controlNoteLimit } from './task-contract.mjs';
 
 const current = (task, notice) => task?.noticeId === notice.id && task.status === notice.status;
 const maxConcurrent = 4;
@@ -41,6 +42,9 @@ function noticeText(task, notice, grouped = false) {
   return [subject + ' · ' + inspect, 'id ' + task.id + ' · expectedNotice ' + notice.id,
     '读完本轮全文再总结、交接或验收。预览按 result.readFull 补读，读不全就保留待验收状态。',
     !discussion && task.mode === 'write' && '核对补丁及增量，按 diffReplyKey 分页。旧补丁截断时回到执行目录核查。',
+    task.filesKey && '按 readFiles 补读完整的改动文件清单。',
+    !grouped && '单笔追问和验收 note 最多 ' + controlNoteLimit(task.kind, 'accept') + ' 个 UTF-16 单元。',
+    task.reconciliation && '写入效果待核对。先查原轮次、进程、目录和外部结果。resumeIntent=recover 仅核对，确认后带当前 expectedNotice 用 followup 仅补剩余步骤。',
     task.handoffStartedAt && '接续已有核对进度。',
     !grouped && delegated && '核对后 resume 或 handover。',
     !grouped && review && !delegated && '核对后用 relay_control(accept) 记录依据，仅 done 算完成。补充要求用 resume 和非空 note，resumeIntent 选 followup。',
@@ -198,11 +202,33 @@ export class Notices {
     }
   }
 
+  // A reconnect only shortens backoff for this exact route, never for a
+  // delivery error, a busy recipient, an unanswered question or a quota hold.
+  routeReady(route) {
+    if (this.closed || !route) return 0;
+    for (const active of this.inFlight.values())
+      if (active.route === route) active.reconnected = true;
+    const now = Date.now();
+    let count = 0;
+    const lookup = this.store.db.prepare('SELECT * FROM notices WHERE id=?');
+    for (const task of this.store.tasks.values()) {
+      if (!task.noticeRouteWaiting || !actionableNotice(task) || noticeReplyRoute(task) !== route ||
+          processing(task) || task.handoffState === 'waiting_user' || Date.parse(task.handoffQuotaUntil) > now) continue;
+      const notice = lookup.get(task.noticeId);
+      if (!notice || !current(task, notice) || notice.retry_at <= now ||
+          (notice.delivered ? task.handoffState !== 'retry' : task.delivery !== 'retry')) continue;
+      this.commit(task, notice.delivered ? { handoffReminderAt:timeText(now) } : {}, { retryAt:now });
+      count++;
+    }
+    this.signal();
+    return count;
+  }
+
   async deliver(notices, target, signal, route) {
     const grouped = notices.length > 1;
     const messages = notices.map(notice => (notice.delivered !== 0 ? '待处理结果提醒\n' : '') +
       noticeText(this.store.tasks.get(notice.task_id), notice, grouped));
-    const guide = grouped ? '一次调用 relay_inspect(items) 打开下列结果。每项填 id、expectedNotice、action。逐项核对后分别操作。批量验收每笔依据最多3500字符，逐项检查错误与合并进度，仅 done 算完成。\n' : '';
+    const guide = grouped ? '一次调用 relay_inspect(items) 打开下列结果。每项填 id、expectedNotice、action。逐项核对后分别操作。批量验收每笔依据最多3500字符，长备注单独提交。逐项检查错误与合并进度，仅 done 算完成。\n' : '';
     const text = hostGuide('Codex 调度台 · 跳过过期或已处理事件。\n' + guide + '\n' + messages.join('\n\n'));
     let failure;
     try { await this.transport(route, target, text, signal, this.routeRequired); }
@@ -212,7 +238,9 @@ export class Notices {
       const task = this.taskFor(notice, target, route);
       if (!task || task.handoffState === 'waiting_user' || notice.delivered === 0 && task.delivery === 'sent') continue;
       if (failure?.code === routeUnavailable) {
-        this.waitForRoute(task, notice, failure.message);
+        // A new sender can bind while the previous connection is failing.
+        const reconnected = [...this.inFlight.values()].some(a => a.notices === notices && a.reconnected);
+        this.waitForRoute(task, notice, failure.message, reconnected);
         continue;
       }
       if (notice.delivered !== 0) {
@@ -221,9 +249,9 @@ export class Notices {
     }
   }
 
-  waitForRoute(task, notice, reason) {
-    const retryAt = Date.now() + routeRetryMs;
-    const fields = notice.delivered === 0 ? { delivery:'retry', deliveryError:reason } :
+  waitForRoute(task, notice, reason, reconnected = false) {
+    const retryAt = Math.max(Date.parse(task.handoffQuotaUntil) || 0, Date.now() + (reconnected ? 0 : routeRetryMs));
+    const fields = notice.delivered === 0 ? { delivery:'retry', deliveryError:reason, noticeRouteWaiting:true } :
       { handoffState:'retry', handoffError:reason, handoffReminderAt:timeText(retryAt), noticeRouteWaiting:true };
     // Waiting for the correct backend is distinct from a failed delivery attempt.
     this.commit(task, fields, { retryAt });
@@ -256,7 +284,7 @@ export class Notices {
       const interrupted = !!task.handoffStartedAt && task.handoffState === 'retry';
       const retryAt = started ? Date.parse(task.handoffDeadlineAt) :
         interrupted ? Date.parse(task.handoffReminderAt) : sentAt + this.delayReminder(0);
-      this.commit(task, { delivery:'sent', deliveryError:'', handoffSentAt:timeText(sentAt),
+      this.commit(task, { delivery:'sent', deliveryError:'', noticeRouteWaiting:false, handoffSentAt:timeText(sentAt),
         handoffState:started || interrupted ? task.handoffState : 'awaiting', handoffReminderAt:started ? null : timeText(retryAt) },
       { delivered:1, attempts:notice.attempts, retryAt });
     } else if (delegated && notice.attempts >= 1) {
@@ -272,7 +300,7 @@ export class Notices {
       } else {
         const retryAt = Math.max(Date.parse(task.handoffQuotaUntil) || 0,
           Date.now() + Math.min(60000, 1000 * 2 ** Math.min(notice.attempts, 6)));
-        this.commit(task, { delivery: 'retry', deliveryError }, { delivered: 0, attempts, retryAt });
+        this.commit(task, { delivery: 'retry', deliveryError, noticeRouteWaiting:false }, { delivered: 0, attempts, retryAt });
       }
     }
   }
@@ -281,7 +309,7 @@ export class Notices {
     const at = Date.now();
     const count = (task.handoffReminders ?? 0) + 1;
     const retryAt = at + this.delayReminder(count);
-    const fields = { handoffState:'retry', handoffReminders:count, handoffReminderAt:timeText(retryAt) };
+    const fields = { handoffState:'retry', handoffReminders:count, handoffReminderAt:timeText(retryAt), noticeRouteWaiting:false };
     if (failure) fields.handoffError = '补发通知失败：' + clip(failure.stderr || failure.code || failure.message, 300);
     else Object.assign(fields, { handoffSentAt:timeText(at), delivery:'sent', deliveryError:'',
       ...(task.noticeRouteWaiting ? { handoffError:'', noticeRouteWaiting:false } : {}) });
@@ -334,7 +362,7 @@ export class Notices {
   fail(task, attempts, deliveryError) {
     // The outbox uses 0 for pending, 1 for sent and 2 for permanent failure.
     const retryAt = Date.parse(task.handoffDeadlineAt || task.handoffReminderAt) || 0;
-    this.commit(task, { delivery: 'failed', deliveryError }, { delivered: 2, attempts, retryAt },
+    this.commit(task, { delivery: 'failed', deliveryError, noticeRouteWaiting:false }, { delivered: 2, attempts, retryAt },
       'delivery', `唤醒通知投递失败（已尝试 ${attempts} 次）：${deliveryError}`);
   }
 

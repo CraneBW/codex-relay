@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "codex-relay",
   "displayName": "Codex 调度台",
-  "version": "0.4.1",
-  "description": "按难度调度 Luna、Terra、Sol 和 Astra 6.3。派单和只读讨论可选 Astra 6.3 持续模式，讨论默认 max。完成或遇阻时唤醒派单对话，侧面板显示进度。",
+  "version": "0.5.0",
+  "description": "派单、只读讨论和独立验收。后台独立执行，回执送回原对话。支持本机、SSH、Git 工作树与 Astra 6.3 持续模式。",
   "suggestedPrompts": ["修复当前项目的失败测试，按难度选择模型和思考程度，验收后告诉我。", "和 Astra 6.3 用 max 档复核这份实验结果，写出双方判断、证据和最有区分力的对照。", "打开 Codex 任务面板。"]
 }

@@ -1680,6 +1680,11 @@ def check_worktree_recovery(m, worker):
     worker.wait(timeout=10)
     worker = start_worker()
     notice(task, timeout=12)
+    held = m.inspect(task)
+    assert held['status'] == 'blocked' and held['reconciliation'] and held['turns'] == 1
+    assert (wt / 'prior.txt').read_text() == 'before restart\n'
+    m.control(task,'resume','已核对工作树，继续检查 prior.txt',resumeIntent='followup',expectedNotice=held['noticeId'])
+    until(lambda: m.inspect(task)['status'] == 'review')
     recovered = m.inspect(task)
     assert (recovered['status'], recovered['threadId'], recovered['worktreePath']) == ('review', before['threadId'], str(wt))
     assert 'before restart' in recovered['diff']
@@ -2706,6 +2711,14 @@ def check():
                     merged, = db.execute("SELECT body FROM tasks WHERE id=?", (t,)).fetchone()
                 assert 'diff' not in json.loads(merged)
                 print("PASS SIGKILL and recovery preserve the streamed diff outside the task body")
+            held_view = m.inspect(t)
+            assert held_view['status'] == 'blocked' and held_view['reconciliation']['turnId'] == held_view['turnId']
+            assert held_view['threadId'] == thread and held_view['turns'] == 1
+            history = TEMP / (thread + '.history')
+            assert len(json.loads(history.read_text())) == 1
+            m.control(t, 'resume', '已确认停写，只检查剩余结果', resumeIntent='followup', expectedNotice=held_view['noticeId'])
+            until(lambda: m.inspect(t)['status']=='review')
+            assert len(json.loads(history.read_text())) == 2
             recovered, _ = check_profile(m, t, model, effort, "standard", "thread/resume")
             assert recovered==thread and m.scoped("relay_dispatch",args)["id"]==t
             assert check_access(m, t, access, "thread/resume") == thread

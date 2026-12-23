@@ -17,11 +17,11 @@ class AppServer:
         self.reader = asyncio.create_task(self.read())
 
     @classmethod
-    async def open(cls, program, cwd):
+    async def open(cls, program, cwd, *, env=None, load_plugin=False):
+        flags = [] if load_plugin else ["-c", "plugins.codex-relay-desktop@codex-relay-local.enabled=false"]
         proc = await asyncio.create_subprocess_exec(
-            program, "app-server", "--listen", "stdio://",
-            "-c", "plugins.codex-relay-desktop@codex-relay-local.enabled=false",
-            cwd=cwd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            program, "app-server", "--listen", "stdio://", *flags,
+            cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL, limit=8 << 20)
         server = cls(proc)
         try:

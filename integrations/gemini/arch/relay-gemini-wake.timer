@@ -1,0 +1,8 @@
+[Unit]
+Description=Check Relay replies for Gemini
+[Timer]
+OnStartupSec=10
+OnUnitInactiveSec=8
+AccuracySec=1
+[Install]
+WantedBy=timers.target

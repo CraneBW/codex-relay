@@ -1,14 +1,16 @@
 import { discussionReadGuide, patchGuide } from './prompt-scope.mjs';
+import { pendingStates } from './task-contract.mjs';
 
-const active = new Set(['queued', 'starting', 'running', 'stopping']);
+const active = new Set(pendingStates);
 const identity = ['id', 'status', 'noticeId', 'threadId'];
 const execution = ['title', 'host', 'executionCwd', 'sessionName', 'mode', 'model', 'effort',
-  'permission', 'sandbox', 'approvalPolicy', 'goalMode'];
+  'permission', 'sandbox', 'approvalPolicy', 'goalMode', 'reconciliation'];
 const queuedFields = [...identity, ...execution, 'current', 'waitInfo', 'schedulingError',
   'worktree', 'worktreePath', 'worktreeBranch', 'notifyGroup', 'delegateOrigin', 'awaitingDelegate'];
 const worktreeAcceptanceFields = [...identity, 'current', 'mergeStatus', 'mergeError', 'conflicts',
   'worktreeAcceptance', 'worktreeTarget', 'worktreePath', 'worktreeArchive', 'worktreeCleanupError'];
 const reviewFields = [...identity, ...execution, 'kind', 'result', 'command', 'changedFiles', 'goal', 'reviewPrompt',
+  'changedFilesPreview', 'filesKey', 'changedFilesTotal', 'fileTotals', 'readFiles',
   'discussionConclusion', 'handoff', 'handoffState', 'handoffStartedAt', 'handoffDeadlineAt', 'handoffReminderAt',
   'delegateOrigin', 'awaitingDelegate', 'originalOrigin', 'adoptedAt', 'delivery', 'turnId', 'notifyGroup',
   'graphId', 'graphTitle', 'nodeLabel', 'worktree', 'worktreePath', 'worktreeBranch', 'worktreeTarget', 'baseCommit',

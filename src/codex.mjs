@@ -32,8 +32,14 @@ export class Codex {
     // Linux clears the worker's pipes on exit. The parent-death signal also covers an active CLI
     // that has not yet returned to reading stdin when Antigravity or the worker is killed.
     const guard = process.platform === 'linux' && existsSync('/usr/bin/setpriv');
-    this.child = spawn(guard ? '/usr/bin/setpriv' : command.file,
-      guard ? ['--pdeathsig', 'TERM', '--', command.file, ...command.args] : command.args, {
+    const argv = guard ? ['/usr/bin/setpriv', '--pdeathsig', 'TERM', '--', command.file, ...command.args] :
+      [command.file, ...command.args];
+    // A scope execs in place. The recorded pid, process group and parent-death
+    // guard still refer to the actual job, including the SSH client for remote work.
+    if (process.platform === 'linux' && process.env.CODEX_RELAY_JOB_SCOPES === '1')
+      argv.unshift('/usr/bin/systemd-run', '--user', '--scope', '--quiet', '--collect',
+        '--property=OOMPolicy=kill', '--expand-environment=no', '--');
+    this.child = spawn(argv[0], argv.slice(1), {
       cwd: host ? undefined : cwd, stdio: ['pipe', 'pipe', 'pipe'], detached: true,
     });
     this.child.stderr.on('data', data => { this.stderr = tail(this.stderr + data); });

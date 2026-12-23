@@ -69,6 +69,38 @@ test('a guarded writer receives the initialize request on its stdin', async t =>
   assert.deepEqual(JSON.parse(reply), { id:1, result:{ userAgent:'fixture', platformOs:'linux' } });
 });
 
+test('a waiting guard can appear as (sh) but the gate opens only for its exact marker', async t => {
+  const {tmp, project} = fixture(t);
+  const preload = join(tmp,'identity.cjs');
+  const cli = join(tmp,'cli');
+  writeFileSync(cli,'#!/bin/sh\nprintf "started\\n"\n',{mode:0o700});
+  writeFileSync(preload,[
+    "const api = require('node:child_process');",
+    "const original = api.execFileSync, linux = process.platform === 'linux';",
+    "Object.defineProperty(process,'platform',{value:'darwin'});",
+    "let probes = 0;",
+    "api.execFileSync = (cmd,args,opts) => {",
+    "  if (cmd !== '/bin/ps' || !args.includes('command=')) return original(cmd,args,opts);",
+    "  if (process.env.IDENTITY === 'wrong') return 'Ss sh codex-relay-guard-00000000-0000-0000-0000-000000000000';",
+    "  if (process.env.IDENTITY === 'hidden' || ++probes <= 2) return 'RNs  (sh)\\n';",
+    "  if (!linux) return original(cmd,args,opts);",
+    "  return 'Ss ' + require('node:fs').readFileSync('/proc/'+args[2]+'/cmdline','utf8');",
+    "};",
+  ].join('\n'));
+  for (const condition of ['wrong','hidden','delayed']) {
+    const {file,args} = targetCommand(null, project, condition, 1, 'run');
+    const run = execute(file, ['--require',preload,...args], { timeout:5000,
+      env:{ ...process.env, IDENTITY:condition, CODEX_RELAY_CODEX:cli } });
+    run.child.stdin.end();
+    if (condition === 'delayed') {
+      const {stdout}=await run;
+      assert.match(stdout, /^CODEX_RELAY_TARGET .*"ready".*\nstarted\n$/);
+    } else {
+      await assert.rejects(run,error=>error.stdout==='' && /无法核实执行进程身份/.test(error.stderr));
+    }
+  }
+});
+
 test('a crashed target helper leaves an identifiable group that a reconnect can stop and release', async t => {
   const {tmp,project,ask} = fixture(t);
   const cli = join(tmp,'fixture-cli'), ready = join(tmp,'cli-started');

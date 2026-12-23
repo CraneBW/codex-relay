@@ -1,6 +1,6 @@
 {
   "name": "codex-relay",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -15,7 +15,8 @@
     "backup": "/bin/sh scripts/run-node.sh --disable-warning=ExperimentalWarning scripts/recovery.mjs backup",
     "restore": "/bin/sh scripts/run-node.sh --disable-warning=ExperimentalWarning scripts/recovery.mjs restore",
     "test:unit": "NODE_OPTIONS=\"${NODE_OPTIONS:+$NODE_OPTIONS }--disable-warning=ExperimentalWarning\" node --disable-warning=ExperimentalWarning --test tests/test_*.mjs",
-    "test": "npm run test:unit && python3 -B tests/regress.py"
+    "test:adapters": "python3 -B tests/benchmark_adapters.py && python3 -B tests/benchmark_gemini.py",
+    "test": "npm run test:unit && python3 -B tests/regress.py && npm run test:adapters"
   },
   "overrides": {
     "cross-spawn": "^7.1.0"

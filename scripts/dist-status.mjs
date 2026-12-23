@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, normalize } from 'node:path';
+import { payload as geminiSources } from './gemini-payload.mjs';
 
 const outputs = ['dist/server.cjs', 'dist/dsh.mjs', 'dist/dsh-client.js', 'dist/desktop-notice.cjs', 'dist/board.html', 'dist/THIRD-PARTY-NOTICES.txt'];
 const buildManifest = 'dist/build-manifest.json';
@@ -9,12 +10,18 @@ export const runtimeManifest = 'dist/runtime-manifest.json';
 export const provenanceName = 'release-provenance.json';
 const trees = ['rules', 'skills', 'sidecars', 'src', 'scripts', 'docs/demo'];
 const topFiles = ['plugin.json', 'cordis.patch.yml', 'mcp_config.json', 'hooks.json', 'package.json', 'package-lock.json', 'README.md', 'docs/release.md'];
-export const unbundledEntries = ['sidecars/events/worker.mjs', 'scripts/context.mjs', 'scripts/handoff.mjs',
+const extraFiles = new Set(['docs/board-performance.md', 'docs/relay-incidents.md', 'docs/relay-efficiency.md',
+  'docs/gemini-web.md', 'docs/resilience.md',
+  ...geminiSources.map(name => 'integrations/gemini/' + name)]);
+export const unbundledEntries = ['sidecars/events/host.mjs', 'sidecars/events/worker.mjs', 'scripts/context.mjs', 'scripts/handoff.mjs',
+  'scripts/file-lists.mjs', 'scripts/managed-worker.mjs', 'scripts/service-runtime.mjs',
   'scripts/doctor.mjs', 'scripts/recovery.mjs', 'scripts/install.mjs', 'scripts/check-dist.mjs', 'scripts/package.mjs'];
 const required = [...topFiles, ...outputs, ...unbundledEntries, buildManifest, 'rules/AGENTS.md',
   'skills/codex-playbook/SKILL.md', 'sidecars/events/sidecar.json', 'scripts/run-node.sh',
   'scripts/build.mjs', 'scripts/dist-status.mjs', 'scripts/install-transaction.mjs',
   'scripts/release-archive.py', 'src/discussion-review.md', 'src/target-runner.cjs'];
+const earlierRequired = required.filter(name => !['sidecars/events/host.mjs','scripts/managed-worker.mjs',
+  'scripts/file-lists.mjs','scripts/service-runtime.mjs'].includes(name));
 const json = (root, name) => JSON.parse(readFileSync(join(root, name), 'utf8'));
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 export const fingerprint = file => digest(readFileSync(file));
@@ -24,7 +31,7 @@ const sorted = paths => [...new Set(paths)].sort();
 function validPath(name) {
   return typeof name === 'string' && !name.includes('\\') && !name.includes('\0') &&
     name.split('/').every(part => part && part !== '.' && part !== '..' && !excluded(part)) &&
-    (topFiles.includes(name) || name === 'README.en.md' || outputs.includes(name) ||
+    (topFiles.includes(name) || extraFiles.has(name) || name === 'README.en.md' || outputs.includes(name) ||
       name === buildManifest || trees.some(tree => name.startsWith(tree + '/')));
 }
 
@@ -51,7 +58,7 @@ function walk(root, name) {
 }
 
 function sourceNames(root) {
-  return sorted([...required, ...trees.flatMap(name => walk(root, name)),
+  return sorted([...required, ...extraFiles, ...trees.flatMap(name => walk(root, name)),
     ...walk(root, 'README.en.md')]);
 }
 
@@ -126,8 +133,15 @@ export function writeDistManifest(root, inputs) {
   writeFileSync(join(root, runtimeManifest), serialize(runtimeRecord(version, files)));
 }
 
-function inspect(root) {
-  const missing = [...required, runtimeManifest].filter(name => !plainFile(root, name));
+function inspect(root, previousInstall = false) {
+  // A verified 0.4.x receipt predates managed workers and adapter distribution.
+  // Require all its own hashes and declared entry points, without imposing
+  // 0.5.x additions on the previous generation during rollback.
+  const installed = existsSync(join(root, '.codex-relay-installed.json'));
+  const earlier = previousInstall && installed && plainFile(root,'package.json') &&
+    /^0\.4\.\d+$/.test(json(root,'package.json').version);
+  const mandatory = earlier ? earlierRequired : [...required, ...extraFiles];
+  const missing = [...mandatory, runtimeManifest].filter(name => !plainFile(root, name));
   if (missing.length) return { missing, changed: [] };
   const recorded = json(root, runtimeManifest);
   const version = releaseVersion(root);
@@ -150,8 +164,7 @@ function inspect(root) {
   if (runtimeRecord(version, sealed).buildId !== recorded.buildId) throw Error(runtimeManifest + ' 的 buildId 不符');
   // Installed trees may also contain a user's untracked files. Only the receipt's
   // managed release should be verified, included in the build ID or rolled back.
-  const installed = existsSync(join(root, '.codex-relay-installed.json'));
-  const expected = installed ? sorted([...required, ...names]) : sorted([...sourceNames(root), ...names]);
+  const expected = installed ? sorted([...mandatory, ...names]) : sorted([...sourceNames(root), ...names]);
   for (const name of expected) if (!plainFile(root, name)) missing.push(name);
   if (missing.length) return { missing, changed: [] };
   const files = hashes(root, expected);
@@ -186,8 +199,8 @@ function checkoutCommit(root, names) {
   return head.status === 0 ? head.stdout.trim() : null;
 }
 
-export function verifiedPayload(root, { allowStale = false } = {}) {
-  const { missing, changed, files, buildFiles, version, provenance } = inspect(root);
+export function verifiedPayload(root, { allowStale = false, previousInstall = false } = {}) {
+  const { missing, changed, files, buildFiles, version, provenance } = inspect(root, previousInstall);
   if (missing.length) throw Error('安装包缺少 ' + missing.join('、') + '。请先运行 npm run build。');
   if (changed.length && (!allowStale || changed.some(name => !buildFiles.includes(name))))
     throw Error('构建清单与当前文件不符（' + changed.join('、') + '）。请先运行 npm run build。');

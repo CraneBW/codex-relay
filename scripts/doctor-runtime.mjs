@@ -12,7 +12,7 @@ function checkReceipt(root, installed, report) {
       (error.code === 'ENOENT' ? '尚无安装回执' : error.message));
   }
   try {
-    const files = new Set([installed.manifest, 'dist/server.cjs', 'sidecars/events/worker.mjs']);
+    const files = new Set([installed.manifest, 'dist/server.cjs', 'sidecars/events/worker.mjs', 'sidecars/events/host.mjs']);
     // The sidecar imports its store and supervisor from src at startup. A partial
     // installation can have a matching worker entry point and different modules.
     for (const name of Object.keys(receipt)) {
@@ -41,6 +41,11 @@ export async function checkRuntime(root, socket, mcpReport, report) {
     catch (error) { report('FAIL', '宿主 MCP 报告', error.message); }
   }
   const worker = await probeWorker(socket);
+  if (worker.runtime?.executionOwner) {
+    const { executionOwner, service, jobScopes } = worker.runtime;
+    report(executionOwner === 'inline' ? 'WARN' : 'OK', '执行进程归属',
+      [executionOwner, service, jobScopes && '独立任务资源组'].filter(Boolean).join(' · '));
+  }
   for (const [role, observation] of [['worker', worker], ['mcp', mcp]]) {
     const info = diagnoseRuntime(role, installed, observation);
     const level = info.status === 'current' ? 'OK' : ['stale', 'legacy', 'incompatible'].includes(info.status) ? 'FAIL' : 'WARN';

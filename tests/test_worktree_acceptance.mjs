@@ -172,6 +172,8 @@ test('restart reconciles a committed Git merge before SQLite finalization withou
   assert.equal(git(f.repo,'rev-list','--count','HEAD'),'2');
   assert.match(done.worktreeCleanupError,/保留/);
   assert.equal(readFileSync(join(done.worktreePath,'late.txt'),'utf8'),'created by user after merge\n');
+  assert.equal(reopened.prune(30,Date.now()+31*86400000),0);
+  assert.equal(readFileSync(join(done.worktreePath,'late.txt'),'utf8'),'created by user after merge\n');
 });
 
 test('an overlapping machine-side writer blocks the merge, then a new epoch completes the same notice', async t => {
@@ -206,6 +208,11 @@ test('automatic cleanup preserves ignored files and index-only versions in the o
   assert.equal(saved.status,'done'); assert.match(saved.worktreeCleanupError,/暂存区/);
   assert.equal(git(staged.worktreePath,'show',':two'),'index-only notes');
   assert.equal(readFileSync(join(f.repo,'two'),'utf8'),'first\n');
+  const later = Date.now() + 31*86400000;
+  assert.equal(f.store.prune(30,later),0);
+  assert.equal(readFileSync(join(ignored.worktreePath,'draft.local'),'utf8'),'private draft');
+  assert.equal(git(staged.worktreePath,'show',':two'),'index-only notes');
+  assert(f.store.tasks.has(staged.id) && f.store.tasks.has(ignored.id));
 });
 
 test('a late write via a held descriptor survives immediate cleanup in a registered archive', async t => {
@@ -254,4 +261,14 @@ test('restored acceptance never releases the live target lease or replays the or
       assert.equal(skipped.status,'done'); assert.equal(skipped.mergeStatus,'skipped');
     } finally { checked.close(); }
   } finally { await releaseTarget(f.repo,lockId,epoch); }
+});
+
+test('an expired merge awaiting its first archive is protected even without an error string', async t => {
+  const f = fixture(t), task = await f.deliver('late');
+  const item = f.store.tasks.get(task.id);
+  f.store.persist({...item, status:'done', mergeStatus:'merged', worktreeCleanedAt:null, worktreeCleanupError:null});
+  const later = Date.now() + 31*86400000;
+  assert(!f.store.pruneCandidates(30,later).some(row => row.id === task.id));
+  assert.equal(f.store.prune(30,later),0);
+  assert.equal(readFileSync(join(task.worktreePath,'late'),'utf8'),'first\n');
 });

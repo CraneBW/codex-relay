@@ -54,8 +54,8 @@ test('matching fingerprints surface protocol drift and missing capabilities inde
     capabilities: ['health', 'inspect.acknowledge', 'adopt.scope', 'dispatch.worktree'] };
   const wire = diagnoseRuntime('worker', installed, { runtime });
   assert.equal(wire.status, 'incompatible');
-  assert.match(wire.detail, /v1–v13/);
-  const host = { ...runtime, protocol: { ...runtime.protocol, max: 13 }, capabilities: ['relay_health'] };
+  assert.match(wire.detail, /v1–v14/);
+  const host = { ...runtime, protocol: { ...runtime.protocol, max: 14 }, capabilities: ['relay_health'] };
   const features = diagnoseRuntime('mcp', installed, hostObservation({ mcp: host }));
   assert.equal(features.status, 'incompatible');
   assert.match(features.detail, /缺少能力 .*inspect\.acknowledge/);
@@ -96,9 +96,11 @@ test('versioned parameters never fall back to an older application call', async 
       ['dispatch', { model:'gpt-6.3-astra' }],
       ['control', { action:'resume', effort:'persistent' }],
       ['inspect', { replyOffset:0 }],
+      ['routeReady', {}],
+      ['inspect', { filesOffset:0 }],
     ]) await assert.rejects(client.request(method, args), /旧版/);
     assert.deepEqual(requests, ['v6/control', 'v6/control', 'v6/board', 'v6/inspect', 'v7/dispatch', 'v10/dispatch', 'v11/control',
-      'v12/discuss', 'v12/discuss', 'v12/dispatch', 'v12/control', 'v13/inspect']);
+      'v12/discuss', 'v12/discuss', 'v12/dispatch', 'v12/control', 'v13/inspect', 'v14/routeReady', 'v14/inspect']);
   } finally {
     client.close();
     await new Promise(resolve => server.close(resolve));
@@ -189,7 +191,8 @@ test('live bundled MCP, sidecar and doctor distinguish upgrades, legacy host, of
   function installBuild(buildId) {
     json(join(root, manifest), { buildId });
     json(join(root, '.codex-relay-installed.json'), Object.fromEntries(
-      [manifest, serverEntry, workerEntry, 'src/supervisor.mjs'].map(name => [name, fingerprint(join(root, name))])));
+      [manifest, serverEntry, workerEntry, 'sidecars/events/host.mjs', 'src/supervisor.mjs']
+        .map(name => [name, fingerprint(join(root, name))])));
   }
   async function observations(mcpStatus, workerStatus) {
     const response = await mcp.callTool({ name: 'relay_health', arguments: {} });
@@ -226,7 +229,7 @@ test('live bundled MCP, sidecar and doctor distinguish upgrades, legacy host, of
     assert.ok(first.worker.capabilities.includes('health'));
     assert.ok(first.mcp.mcpProtocolVersions.includes('2025-11-25'));
     assert.deepEqual(first.mcp.protocol, first.worker.protocol);
-    assert.equal(first.worker.protocol.max, 13);
+    assert.equal(first.worker.protocol.max, 14);
     for (const [name, field, capability] of [
       ['relay_inspect', 'waitForUser', 'inspect.waitForUser'],
       ['relay_control', 'resumeIntent', 'control.resumeIntent'],

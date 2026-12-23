@@ -1,0 +1,7 @@
+[Unit]
+Description=Publish opt-in Relay delivery IDs to Gemini Desktop
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/relay-gemini-wake/notify.py
+UMask=0077
+NoNewPrivileges=true

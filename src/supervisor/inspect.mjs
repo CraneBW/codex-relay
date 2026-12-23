@@ -7,6 +7,14 @@ import { owner } from './task.mjs';
 export const inspection = {
   inspect(a) {
     const caller = owner(a);
+    if (a.filesOffset !== undefined || a.filesKey !== undefined) {
+      if (!a.id || !a.filesKey || !Number.isSafeInteger(a.filesOffset) || a.filesOffset < 0 ||
+          a.replyOffset !== undefined || a.replyKey !== undefined || a.review || a.acknowledge ||
+          a.waitForUser !== undefined || a.items || a.offset !== undefined)
+        throw Error('请单独提供 id、filesKey 和 filesOffset 读取变更文件，首次从 0 开始。');
+      const { task } = this.prepareInspection(a, caller);
+      return this.store.fileLists.read(task, a.filesKey, a.filesOffset);
+    }
     if (a.replyOffset !== undefined || a.replyKey !== undefined) {
       if (!a.id || !Number.isSafeInteger(a.replyOffset) || a.replyOffset < 0 ||
           a.review || a.acknowledge || a.waitForUser !== undefined || a.items)

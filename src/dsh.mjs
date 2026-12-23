@@ -14,6 +14,7 @@ import { routeUnavailable, startNoticeSender } from './notice-transport.mjs';
 import { installedBuild, probeWorker } from './runtime-health.mjs';
 import { relayTools, taskId } from './tool-specs.mjs';
 import { WorkerClient } from './worker-client.mjs';
+import { announceRoute, ensureService, hostMode } from './worker-service.mjs';
 
 export const name = 'codex-relay';
 export const inject = ['agents', 'tools', 'subprocess', 'sessionPersistence', 'systemPrompt', 'connection'];
@@ -75,6 +76,7 @@ async function receiveNotice(ctx, target, text, signal) {
 }
 
 function createRuntime(ctx, stateDir) {
+  const mode = hostMode(true);
   mkdirSync(stateDir, { recursive:true, mode:0o700 });
   const state = lstatSync(stateDir);
   if (!state.isDirectory() || state.uid !== process.getuid() || (state.mode & 0o077))
@@ -118,7 +120,8 @@ function createRuntime(ctx, stateDir) {
         directory, deliver:(target, text, signal) => receiveNotice(ctx, target, text, signal),
       });
       signal.throwIfAborted();
-      let observation = await probeWorker(socket, signal);
+      let observation = await ensureService({ root, profile:'dsh', data:stateDir, directory, signal,
+        mode, warn:message => ctx.logger.warn(message) }) ?? await probeWorker(socket, signal);
       signal.throwIfAborted();
       if (observation.status === 'offline') {
         child = ctx.subprocess.spawn({
@@ -138,6 +141,8 @@ function createRuntime(ctx, stateDir) {
       signal.throwIfAborted();
       if (observation.runtime?.buildId !== buildId)
         throw Error('DSH Relay 后台未就绪或构建不一致。请重新打开使用此任务目录的 DSH。');
+      if (observation.runtime.capabilities?.includes('notice.routeReady'))
+        await announceRoute(directory, route, signal);
     } catch (error) {
       await release();
       throw error;

@@ -101,13 +101,20 @@ function fileSize(path) {
   return [path, path + '-wal'].reduce((total, file) => total + (statSync(file, { throwIfNoEntry: false })?.size ?? 0), 0);
 }
 
-// Mirrors Store.pruneCandidates without loading the worker's in-memory state.
-const prunableSql = `SELECT count(*) AS total FROM tasks AS t
-  WHERE json_extract(t.body, '$.status') IN ('done', 'cancelled') AND json_extract(t.body, '$.updated') < ?
-    AND NOT EXISTS (SELECT 1 FROM tasks AS d, json_each(d.body, '$.dependsOn') AS j
-      WHERE j.value = t.id AND json_extract(d.body, '$.status') NOT IN ('done', 'cancelled'))`;
+// Read only the scheduling and retention fields. A full Store would write to this database.
+function* retentionRows(db) {
+  const statement = db.prepare(`SELECT id, json_extract(body, '$.status', '$.updated', '$.dependsOn',
+    '$.targetReleasePending', '$.worktreeAcceptance.releasePending', '$.worktree',
+    '$.worktreePath', '$.worktreeCleanedAt', '$.mergeStatus', '$.worktreeCleanupError') AS fields FROM tasks`);
+  for (const { id, fields } of statement.iterate()) {
+    const [status, updated, dependsOn, targetReleasePending, releasePending, worktree,
+      worktreePath, worktreeCleanedAt, mergeStatus, worktreeCleanupError] = JSON.parse(fields);
+    yield { id, status, updated, dependsOn, targetReleasePending, worktreeAcceptance:{ releasePending },
+      worktree, worktreePath, worktreeCleanedAt, mergeStatus, worktreeCleanupError };
+  }
+}
 
-function checkDatabase(DatabaseSync, path, days) {
+function checkDatabase(DatabaseSync, path, days, retentionCandidates) {
   if (!existsSync(path)) { report('WARN', 'SQLite', path + ' · 尚未创建'); return 0; }
   let db;
   try {
@@ -115,7 +122,7 @@ function checkDatabase(DatabaseSync, path, days) {
     db.exec('PRAGMA busy_timeout=1000; PRAGMA trusted_schema=OFF; BEGIN');
     const { userVersion, schema, counts } = inspectDatabase(db);
     const totals = Object.entries(counts).map(([name, total]) => name + '=' + total);
-    const prunable = days > 0 ? db.prepare(prunableSql).get(new Date(Date.now() - days * 86400000).toISOString()).total : 0;
+    const prunable = retentionCandidates(retentionRows(db), days).length;
     db.exec('COMMIT');
     report('OK', 'SQLite', `${path} · ${megabytes(fileSize(path))} · ${totals.length} 张表 · ${totals.join('，')} · schema=${schema} · user_version=${userVersion}`);
     return prunable;
@@ -180,7 +187,7 @@ report(socketLevel, '套接字', socketPath + ' · ' + socketDetail);
 await checkRuntime(resolve(options['plugin-root'] ?? root), socketPath, options['mcp-health'], report);
 if (nodeSupported) {
   const { DatabaseSync } = await import('node:sqlite');
-  const { retentionDays } = await import('../src/store.mjs');
+  const { retentionDays, retentionCandidates } = await import('../src/store.mjs');
   const lockState = checkLock(DatabaseSync, socketLevel);
   if (fix && socketLevel === 'WARN' && lockState !== 'busy' && lstatSync(socketPath, { throwIfNoEntry: false })?.isSocket()) {
     try { unlinkSync(socketPath); report('FIXED', '套接字', '已删除后台组件留下的套接字文件'); }
@@ -192,7 +199,7 @@ if (nodeSupported) {
   const explicit = process.env.CODEX_RELAY_DATA || process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
   const paths = explicit ? [fallback] : [...new Set([host, fallback])].filter(existsSync);
   for (const path of paths.length ? paths : [host, fallback]) {
-    const prunable = checkDatabase(DatabaseSync, path, days);
+    const prunable = checkDatabase(DatabaseSync, path, days, retentionCandidates);
     if (!prunable) continue;
     if (!fix) { report('WARN', '任务保留期', `${prunable} 项已结束任务超过 ${days} 天 · 运行 npm run doctor -- --fix 清理`); continue; }
     try { await pruneDatabase(DatabaseSync, path, days, lockState); }

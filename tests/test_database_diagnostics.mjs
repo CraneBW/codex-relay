@@ -29,8 +29,12 @@ test('current and five preceding SQLite layouts are recognized with their histor
   const inspect = () => inspectDatabase(db);
   assert.deepEqual(inspect(), { schema: 'adoption-choices', userVersion: 0, counts: {
     adoption_choices: 0,
-    conversation_adoptions: 0, discussion_messages: 1, notices: 1, task_diffs: 0, tasks: 1,
+    conversation_adoptions: 0, discussion_messages: 1, notices: 1, task_diffs: 0,
+    task_file_pages: 0, task_outputs: 0, tasks: 1,
   } });
+  db.exec('DROP TABLE task_file_pages; DROP TABLE task_outputs; DROP INDEX tasks_by_request');
+  assert.deepEqual(inspect().counts, {adoption_choices:0,conversation_adoptions:0,
+    discussion_messages:1,notices:1,task_diffs:0,tasks:1});
   db.exec('DROP TABLE adoption_choices; ALTER TABLE conversation_adoptions DROP COLUMN history_owners; ALTER TABLE conversation_adoptions DROP COLUMN workspace');
   assert.equal(inspect().schema, 'conversation-adoptions');
   db.exec('DROP TABLE conversation_adoptions; DROP INDEX reminder_notices');
@@ -141,7 +145,7 @@ test('doctor exits nonzero on wrong databases, missing columns and truncated bac
   const dir = temporary(t), root = join(dir, 'plugin'), data = join(dir, 'data');
   const repo = fileURLToPath(new URL('../', import.meta.url));
   for (const name of ['src', 'scripts', 'dist', 'rules', 'skills', 'sidecars', 'plugin.json', 'cordis.patch.yml', 'hooks.json',
-    'mcp_config.json', 'package.json', 'package-lock.json', 'README.md', 'docs'])
+    'mcp_config.json', 'package.json', 'package-lock.json', 'README.md', 'docs','integrations/gemini'])
     cpSync(join(repo, name), join(root, name), { recursive: true });
   writeDistManifest(root, buildInputHashes(root));
   mkdirSync(data);

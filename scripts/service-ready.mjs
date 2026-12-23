@@ -1,6 +1,43 @@
 import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { signPayload } from '../src/context-proof.mjs';
+import { WorkerClient } from '../src/worker-client.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { probeWorker } from '../src/runtime-health.mjs';
+
+// Older releases have health but no admission control. Check their persisted
+// state twice, including immediately before touching the service manager.
+export function checkPreviousWorker(data) {
+  const db = new DatabaseSync(join(data,'tasks.sqlite'),{readOnly:true});
+  try {
+    db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000');
+    if (db.prepare("SELECT 1 FROM tasks WHERE json_extract(body,'$.status') IN ('starting','running','stopping','queued') " +
+        "OR json_extract(body,'$.worktreeAcceptance.status')='running' LIMIT 1").get())
+      throw Error('旧版仍有活动任务、排队或合并，已保留原后台。请等待完成后重试。');
+  } finally { db.close(); }
+}
+
+export async function prepareUpgrade(directory,data,expectedService) {
+  const socket=join(directory,'events.sock');
+  const { status,runtime,detail } = await probeWorker(socket);
+  if (status === 'offline' && !expectedService) return;
+  if (!runtime) throw Error('无法确认原后台状态，已停止切换。' + (detail || status));
+  if ((runtime.service ?? null) !== (expectedService ?? null)) throw Error('此地址由其他服务占用。');
+  if (!runtime.capabilities?.includes('worker.prepareUpgrade')) {
+    if (expectedService) throw Error('原后台不支持托管切换。');
+    checkPreviousWorker(data);
+    return { check:()=>checkPreviousWorker(data), close(){} };
+  }
+  const client = new WorkerClient(socket);
+  try {
+    const { buildId } = runtime;
+    const hostProof = signPayload(join(directory,'context.key'), ['prepare-upgrade',buildId]);
+    const ready = await client.request('prepareUpgrade',{buildId,hostProof},AbortSignal.timeout(5000));
+    if (!ready?.paused || ready.buildId !== buildId) throw Error('无法确认后台已暂停接单。');
+    return { check(){}, close:()=>client.close() };
+  } catch (error) { client.close(); throw error; }
+}
 
 // During bootout launchd can still own the label for a short period. Retry
 // only the transient EIO response, then require the intended build to answer.

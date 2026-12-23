@@ -691,3 +691,6 @@ pre.diff-code { background: var(--bg-code); padding: 6px 8px; white-space: pre; 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; scroll-behavior: auto !important }
 }
+.file-pages { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:8px 0; }
+.file-pages input { width:7em; padding:5px; color:inherit; background:transparent; border:1px solid currentColor; border-radius:4px; }
+.file-pages button:disabled { opacity:.5; cursor:default; }

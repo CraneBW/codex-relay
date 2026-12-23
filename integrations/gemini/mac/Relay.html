@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Relay · 手工派单</title>
+<style>
+:root{font:16px/1.65 system-ui,sans-serif;color:#152834;background:#f4f6f5}
+*{box-sizing:border-box}
+body{margin:0}
+main{max-width:720px;margin:auto;padding:clamp(18px,6vw,54px) 20px}
+header,section,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{font-weight:650;color:#075747;letter-spacing:.03em;border-bottom:1px solid #c9d4cf;padding-bottom:14px}
+h1{font-size:clamp(1.75rem,7vw,2.3rem);margin:24px 0 3px;letter-spacing:-.03em}
+p{margin:0 0 22px}
+small,output,p{color:#415965}
+label,summary{font-weight:600}
+section{margin:12px 0}
+textarea,button,select{font:inherit;color:inherit;background:white;border:1px solid #99aca9;border-radius:8px;padding:10px 13px}
+textarea{resize:vertical;width:100%;margin-top:7px}
+button,summary{cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+#copy{background:#086352;color:white;border-color:#086352}
+#preview{font:14px/1.6 ui-monospace,monospace}
+#key{overflow-wrap:anywhere}
+input{accent-color:#086352;width:1.1rem;height:1.1rem;vertical-align:middle}
+:focus-visible{outline:3px solid #168976;outline-offset:2px}
+details{border-top:1px solid #c9d4cf;margin-top:24px;padding-top:18px}
+</style>
+<main>
+<header><span>Relay　/　Mac → Arch</span><span>Sol · 本地生成</span></header>
+<h1>手工编写派单</h1>
+<p>平时在 Gemini 任务里选中 Tasks，直接说“派单”即可。需要指定任务号时可用此页。这里仅生成文字，复制后仍须在原对话发出。</p>
+<section><label for="project">目标</label>
+<select id="project"><option value="__OFFLINE_ALIAS__">__OFFLINE_ALIAS__ · 离线项目</option><option value="demo">Demo · 只读测试</option></select></section>
+<section><code id="key"></code><button id="renew" type="button">新任务号</button></section>
+<label for="goal">任务和验收条件</label>
+<textarea id="goal" rows="7" placeholder="写清目标、操作范围、交付物和验证方式。"></textarea>
+<section><label><input id="allow" type="checkbox"> 允许按上述范围修改离线项目</label><small id="count"></small></section>
+<p id="mode">默认只读。物理设备写入需单独授权。</p>
+<footer><output id="note" role="status"></output><button id="copy" type="button" disabled>复制派单提示</button></footer>
+<details id="more"><summary>查看生成的提示</summary><textarea id="preview" readonly rows="11" aria-label="派单提示"></textarea></details>
+</main>
+<script>
+'use strict';
+const el=id=>document.getElementById(id);
+const quote=t=>"'"+t.replaceAll("'", "'\\''")+"'";
+let key;
+function renew(){
+  key='rm-'+Array.from(crypto.getRandomValues(new Uint8Array(12)),b=>b.toString(16).padStart(2,'0')).join('');
+  el('key').textContent=key;
+  el('allow').checked=false;
+  render();
+}
+function render(){
+  const demo=el('project').value==='demo',text=el('goal').value;
+  if(demo)el('allow').checked=false;
+  el('allow').disabled=demo;
+  const write=!demo&&el('allow').checked;
+  el('mode').textContent=write?'仅限任务约定的离线项目修改。禁止自行写入物理设备。':'只读执行。保留原有项目验收条件。';
+  const error=!text.trim()?'填写任务后可复制。':text.length>24000?'正文超过上限，请分拆任务。':text.includes('\0')?'请移除空字符。':'';
+  el('count').textContent=text.length+' / 24000 UTF-16';
+  el('copy').disabled=!!error;
+  el('note').textContent=error||'修改正文或目标后请重新核对权限。';
+  el('preview').value=error?'':[
+    'Relay 自动回执 '+key+'。请按本次授权只派一次。只在已连接的本地 Tasks 工作区操作，原会话临时 workspace 用于绑定。',
+    '先在当前对话自带的临时 workspace 根目录创建 relay-bind-'+key+'.txt，内容为 '+key+'。确认后以 Tasks 绝对路径执行下一行。不要将标记放入 Tasks。',
+    'python3 "Tasks/relay_auto.py" dispatch '+key+' --project '+el('project').value+(write?' --write':'')+' -- '+quote(text),
+    '收到 submitted 后只回复已派单和编号，等 Relay#。watch 核对当前 noticeId。按 readPages 的 read 或 files 和 nextOffset 取完各页。reconciliation 先检查已发生的操作。blocked 核实资料并 followup，仅补剩余步骤，需要我决定时 ask_user。review 核对交付物与门禁后 accept 写入依据，确认 done 再报告，否则 followup。命令见 Tasks/自动回执.md。'
+  ].join('\n');
+}
+el('goal').oninput=()=>{el('allow').checked=false;render()};
+el('project').onchange=renew;
+el('renew').onclick=renew;
+el('allow').onchange=render;
+el('copy').onclick=async()=>{
+  render();
+  if(el('copy').disabled)return;
+  try{await navigator.clipboard.writeText(el('preview').value);el('note').textContent='已复制。在原对话发送一次。'}
+  catch{el('more').open=true;el('preview').select();el('note').textContent='已选中提示，按 ⌘C 复制。'}
+};
+renew();
+</script>
+</html>

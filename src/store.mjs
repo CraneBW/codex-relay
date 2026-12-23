@@ -10,9 +10,11 @@ import { orderTasks } from './board-order.mjs';
 import { acceptedDiscussionConclusion, discussionActor, replyText } from './discussion.mjs';
 import { DiscussionArchive, textPage } from './discussion-archive.mjs';
 import { criticalBusyTimeout, initializeSchema, iterateRows } from './store-schema.mjs';
+import { FilePages, convertFilePages } from './file-pages.mjs';
+import { runningStates } from './task-contract.mjs';
 
 export const terminal = new Set(['done', 'cancelled']);
-export const active = new Set(['starting', 'running', 'stopping']);
+export const active = new Set(runningStates);
 const choiceHash = label => createHash('sha256').update(label).digest('hex');
 const defaultDiscussionLimit = 8;
 const maxDiscussionLimit = 100;
@@ -41,6 +43,27 @@ export function retentionDays(value = process.env.CODEX_RELAY_RETENTION_DAYS) {
   const days = Number(value);
   return Number.isFinite(days) && days >= 0 ? days : defaultRetentionDays;
 }
+// Doctor and the worker use one rule, even after an upgrade or a failed merge cleanup.
+export function retentionCandidates(rows, days, at = Date.now()) {
+  if (!(days > 0)) return [];
+  const cutoff = at - days * dayMs;
+  const referenced = new Set();
+  const expired = [];
+  for (const task of rows) {
+    if (!terminal.has(task.status)) {
+      for (const id of task.dependsOn || []) referenced.add(id);
+      continue;
+    }
+    if (task.targetReleasePending || task.worktreeAcceptance?.releasePending) continue;
+    // Age alone cannot authorize forcing an overdue archive. The checkout may still
+    // hold ignored files, a staged-only change, or writes after acceptance.
+    if (task.worktree && task.worktreePath && !task.worktreeCleanedAt &&
+        (task.mergeStatus === 'merged' || task.worktreeCleanupError)) continue;
+    if (Date.parse(task.updated) < cutoff) expired.push(task);
+  }
+  return expired.filter(task => !referenced.has(task.id));
+}
+
 const reference = task => ({ id: task.id, label: taskLabel(task), status: task.status });
 const holdsWriteLock = task => task.mode === 'write' && !task.worktree && !!task.lease;
 // The sender lease completes before its asynchronous target release is acknowledged.
@@ -206,6 +229,13 @@ export class Store {
     const concurrency = Number(process.env.CODEX_RELAY_MAX_CONCURRENT);
     this.maxConcurrent = Number.isSafeInteger(concurrency) && concurrency > 0 ? concurrency : 10;
     initializeSchema(this.db);
+    // A failed upgrade rolls back the marker table together with every page.
+    // Further opens avoid a second JSON pass over the entire history.
+    if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_file_pages'").get()) {
+      try { convertFilePages(this.db); }
+      catch (error) { this.db.close(); throw error; }
+    }
+    this.fileLists = new FilePages(this.db);
     this.#utf8Checkpoints = this.db.prepare('PRAGMA encoding').get().encoding === 'UTF-8';
     this.pruneAdoptionBindings();
     this.tasks = new Map();
@@ -229,6 +259,7 @@ export class Store {
       }
       if (terminal.has(task.status)) this.#compactHistory(task, row.command && JSON.parse(row.command));
       else normalizeCommands(task);
+      this.fileLists.remember(task);
       this.#rememberCommit(task);
       this.#indexChange(task, false);
       this.tasks.set(task.id, task);
@@ -245,13 +276,7 @@ export class Store {
   // Finished tasks that may be removed. A finished upstream of an unfinished task stays so that
   // the scheduler and the dependency context can still read its result.
   pruneCandidates(days = retentionDays(), at = Date.now()) {
-    if (!(days > 0)) return [];
-    const cutoff = at - days * dayMs;
-    const referenced = new Set();
-    for (const task of this.tasks.values())
-      if (!terminal.has(task.status)) for (const id of task.dependsOn || []) referenced.add(id);
-    return [...this.tasks.values()].filter(task => terminal.has(task.status) && !task.targetReleasePending && !referenced.has(task.id) &&
-      Date.parse(task.updated) < cutoff);
+    return retentionCandidates(this.tasks.values(), days, at);
   }
 
   prune(days = retentionDays(), at = Date.now()) {
@@ -268,7 +293,8 @@ export class Store {
       this.#sync('FULL');
       this.db.exec('BEGIN IMMEDIATE');
       inTransaction = true;
-      const statements = ['tasks WHERE id', 'task_diffs WHERE id', 'notices WHERE task_id', 'discussion_messages WHERE task_id', 'task_outputs WHERE task_id']
+      const statements = ['tasks WHERE id', 'task_diffs WHERE id', 'notices WHERE task_id', 'discussion_messages WHERE task_id',
+        'task_outputs WHERE task_id', 'task_file_pages WHERE task_id']
         .map(target => this.db.prepare('DELETE FROM ' + target + '=?'));
       for (const task of removed) for (const statement of statements) statement.run(task.id);
       this.pruneAdoptionBindings();
@@ -524,6 +550,7 @@ export class Store {
       this.#publishDiff(live, diffSource);
       if (previewOffset !== undefined) this.#previewOffsets.set(live, previewOffset);
       this.#compactHistory(live);
+      this.fileLists.remember(live);
       this.tasks.set(task.id, live);
       this.#indexChange(live, !!message);
       if (!streaming) this.#rememberCommit(live);
@@ -569,7 +596,8 @@ export class Store {
         .run(task.id, task.runKey + '/reply', body.includes('\0') || !body.isWellFormed() ? Buffer.from(body, 'utf16le') : body);
     }
     const diffSource = this.#writeDiff(task);
-    const previewOffset = this.#writeCheckpoint(task, live, streaming && diffSource === undefined);
+    const filesChanged = this.fileLists.prepare(task, live);
+    const previewOffset = this.#writeCheckpoint(task, live, streaming && diffSource === undefined && !filesChanged);
     if (!streaming) {
       (this.#deleteNotices ??= this.db.prepare('DELETE FROM notices WHERE task_id=? AND (id IS NOT ? OR status<>?)'))
         .run(task.id, task.noticeId ?? null, task.status);
@@ -629,7 +657,7 @@ export class Store {
     for (const task of this.#conversations.get(newOrigin) ?? []) {
       if (task.origin === newOrigin) usedKeys.add(task.requestKey);
     }
-    const snapshots = [], diffSources = new Map();
+    const snapshots = [], diffSources = new Map(), fileDrafts = new Map();
     let pendingNotices = false;
     let inTransaction = false;
     try {
@@ -696,6 +724,7 @@ export class Store {
         }
         const draft = this.#writeSnapshot(task);
         diffSources.set(task.id, this.#writeDiff(draft));
+        if (this.fileLists.prepare(draft, task)) fileDrafts.set(task, draft);
         this.#writeCheckpoint(draft, task);
       }
       this.db.exec('COMMIT');
@@ -712,6 +741,14 @@ export class Store {
     if (!tasks.length) return [];
     for (const task of tasks) {
       this.#cancelPreview(task.id);
+      const files = fileDrafts.get(task);
+      if (files) {
+        for (const key of ['changedFiles','filesKey','changedFilesTotal','fileTotals']) {
+          if (Object.hasOwn(files,key)) task[key] = files[key];
+          else delete task[key];
+        }
+        this.fileLists.remember(task);
+      }
       this.#publishDiff(task, diffSources.get(task.id));
       this.#compactHistory(task);
       this.#indexChange(task, false);
@@ -972,7 +1009,7 @@ export class Store {
       mergeStatus: task.mergeStatus ?? null, mergeError: task.mergeError ?? null, conflicts: task.conflicts ?? [],
       worktreeCleanedAt: task.worktreeCleanedAt ?? null, worktreeCleanupError: task.worktreeCleanupError ?? null,
       usage: task.usage ?? emptyUsage(), contextTokens: task.contextTokens ?? null, modelUsage: taskModels(task),
-      changedFilesCount: task.changedFiles?.length ?? 0 };
+      changedFilesCount: task.changedFilesTotal ?? task.changedFiles?.length ?? 0 };
   }
 
   #entry(task) {
@@ -1191,12 +1228,15 @@ export class Store {
       result: this.#deliveryResult(task, history ? history.result : this.readResult(task)), ...activity, noticeId: task.noticeId, ...transcript,
       ...(task.kind === 'discussion' ? { discussionConclusion:this.#discussionConclusion(task, history) } : {}),
       handoff: task.handoff || null,
+      ...(task.reconciliation ? { reconciliation:task.reconciliation } : {}),
       deliveryError: task.deliveryError || '', turnId: task.turnId, turns: task.turns ?? null,
       startedAt: task.startedAt ?? null, finishedAt: task.finishedAt ?? null, durationMs: task.durationMs ?? null,
       timeouts: task.timeouts ?? {},
       ...(primaryPatch ? patch ? { diff:this.readDiff(task) } : { diffAvailable:this.hasDiff(task) } : {}),
       ...(task.diffReplyKey ? { diffReplyKey:task.diffReplyKey, diffLength:task.diffLength } : {}),
-      diffTruncated: !!task.diffTruncated, changedFiles: task.changedFiles ?? [] };
+      diffTruncated: !!task.diffTruncated, changedFiles: task.changedFiles ?? [],
+      ...(task.filesKey ? { filesKey:task.filesKey, changedFilesPreview:true, changedFilesTotal:task.changedFilesTotal,
+        fileTotals:task.fileTotals, readFiles:'用 relay_inspect 传 id、filesKey 和 filesOffset=0，沿用键按 nextOffset 读取到 null。' } : {}) };
   }
 
   #boardState() {
@@ -1285,7 +1325,7 @@ export class Store {
 
   board({ selected, limit = 40, offset = 0, discussionLimit = defaultDiscussionLimit, discussionOffset = 0,
     filter = 'all', query = '', workspace, workspaceHost, includeGraphs = true, summaryOnly = false, autoSelect = false,
-    knownRevision, templatesVersion, knownDiffKey, includeDiff = true } = {}) {
+    knownRevision, templatesVersion, knownDiffKey, includeDiff = true, filesOffset, filesKey } = {}) {
     const total = this.tasks.size;
     const issue = this.#previewFailures.values().next().value;
     const storage = issue ? { storage:{ ...issue, affectedTasks:this.#previewFailures.size } } : {};
@@ -1328,10 +1368,17 @@ export class Store {
           view:Object.freeze({ ...view, diff:'' }) };
       }
       const hasDiff = this.hasDiff(task);
-      if (!incremental && !hasDiff) return cached.view;
+      if (!incremental && !hasDiff && !task.filesKey) return cached.view;
       const deferred = includeDiff === false && hasDiff && cached.view.changedFilesCount > 0;
       const view = { ...cached.view };
+      if (task.filesKey && (includeDiff || filesOffset !== undefined)) {
+        const offset = filesKey === task.filesKey ? filesOffset ?? 0 : 0;
+        const page = this.fileLists.read(task, task.filesKey, offset, true);
+        Object.assign(view, { changedFiles:page.changedFiles, filesOffset:offset,
+          filesPreviousOffset:page.previousOffset, filesNextOffset:page.nextOffset });
+      }
       if (incremental) view.detailVersion = `${this.revision}:${discussionLimit}:${discussionOffset}`;
+      if (incremental && view.filesKey) view.detailVersion += ':' + (view.filesOffset ?? 'preview');
       let diff;
       const key = incremental ? this.#diffKey(task, () => diff ??= this.readDiff(task)) : undefined;
       if (key) view.diffKey = key;

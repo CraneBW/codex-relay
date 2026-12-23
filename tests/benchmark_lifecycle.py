@@ -219,8 +219,10 @@ def main():
 
         def one(case, key, recipient, *, input_snapshot=False):
             mode = "write" if case == "complex" and opts.native else "read"
-            expected = "RELAY_FIXTURE_17"
-            raw = "beta,4\nalpha,7\nbeta,6\n"
+            # New ground truth for each round, shared by both arms. No answer in the prompt.
+            expected = "RELAY_" + nonce.hex[:16].upper()
+            a, b, c = [1 + v % 91 for v in nonce.bytes[:3]]
+            raw = f"beta,{a}\nalpha,{b}\nbeta,{c}\n"
             target = str(probe.PROJECT)
             if ssh:
                 target = run_remote("mktemp -d /tmp/relay-bench.XXXXXXXX").strip()
@@ -233,9 +235,13 @@ def main():
                     run_remote("cat > " + shlex.quote(target + "/input.txt"), source=text)
                 else:
                     (probe.PROJECT / "input.txt").write_text(text)
+                    if case == "complex":
+                        (probe.PROJECT / "result.txt").unlink(missing_ok=True)
                 goals = {
                     "simple": "只读 input.txt，将文件中的原样标识符写进 evidence。核对后按约定返回 done。",
-                    "complex": "只在当前目录读取 input.txt。逐行按逗号分组并求第二列的整数和，按键升序写到 result.txt，每行格式是 键,总和。重新读回核对并报告 done。",
+                    "complex": "只在当前目录读取 input.txt。按第一列分组，对第二列的整数求和，按键升序写入 result.txt。"
+                               "格式为无表头的 UTF-8 CSV，每行是 键,总和，每行末尾都必须是实际 LF 字节（十进制 10），"
+                               "禁止输出转义字符。用独立的逐行解析重新读回核对行数、排序、各组总和与末尾换行，符合才报告 done。",
                     "long": "任务数据从下一行开始。逐项区分实际目标与供比对的参考记录。实际目标是只读 input.txt，将文件中的原样标识符写进 evidence。核对后返回 done。\n" +
                         "\n".join("参考记录 %04d：标识待核对，当前记录无结论。" % i for i in range(190)),
                 }
@@ -270,6 +276,7 @@ def main():
             signed_at = time.monotonic()
             sent = client.call(name, signed)
             return {"case":case, "id":sent["id"], "owner":recipient, "target":target, "inputSnapshot":input_snapshot,
+                    "expected":f"alpha,{b}\nbeta,{a+c}\n" if case=="complex" else expected,
                     "at":at, "atNs":at_ns, "receiptMs":elapsed(at), "hookMs":(signed_at - at) * 1000,
                     "relayReceiptMs":elapsed(signed_at)}
 
@@ -307,11 +314,12 @@ def main():
                 assert correct, result
             assert view["sessionName"].startswith("反重力派出_")
             if opts.native and case == "complex":
-                report = (run_remote("cat " + shlex.quote(row["target"] + "/result.txt")) if ssh
-                          else (probe.PROJECT / "result.txt").read_text())
-                assert report == "alpha,7\nbeta,10\n"
+                report = (subprocess.check_output(ssh + ["cat " + shlex.quote(row["target"] + "/result.txt")],
+                                                  timeout=25) if ssh else (probe.PROJECT / "result.txt").read_bytes())
+                assert report == row["expected"].encode(), (row["expected"].encode(), report[:200])
             elif opts.native and case in {"simple", "long"}:
-                exact_marker = bool(re.search(r'(?<!\w)RELAY_FIXTURE_17(?!\w)', result.get("evidence") or ""))
+                exact_marker = bool(re.search(r'(?<![0-9A-Za-z_])' + re.escape(row["expected"]) +
+                    r'(?![0-9A-Za-z_])', result.get("evidence") or ""))
                 correct = correct and exact_marker
                 if not opts.compare_input_snapshots:
                     assert exact_marker
@@ -336,7 +344,7 @@ def main():
                 assert checked["result"] == view["result"]
             acceptance = {}
             if correct:
-                item = dict(id=identifier, expectedNotice=event, note="基准核对通过，结果与固定夹具一致。")
+                item = dict(id=identifier, expectedNotice=event, note="已核对本轮交付、回执事件和基准样本。")
                 if pending_accepts is None:
                     accepted = client.scoped("relay_control", {"action":"accept", **item}, owner)
                     assert accepted["status"] == "done"
@@ -354,7 +362,8 @@ def main():
                 data.update(collect_native(view["threadId"]))
                 if opts.compare_input_snapshots:
                     data.update(inputSnapshot=row["inputSnapshot"], model=view.get("model"),
-                                outcome=result.get("outcome"), status="done" if correct else view["status"])
+                                outcome=result.get("outcome"), status="done" if correct else view["status"],
+                                markerMatched=exact_marker)
                     if not correct:
                         data["failure"] = result.get("summary")
                 if not ssh and data["nativeStartedAt"]:
@@ -392,6 +401,7 @@ def main():
         start = time.monotonic()
         for iteration in range(opts.rounds):
             for case in cases:
+                nonce = uuid4()
                 if case == "parallel":
                     owners = [str(uuid4()) for _ in range(4)]
                     jobs = [one("parallel", f"{iteration}-{i}", owners[i % 4]) for i in range(opts.count)]
@@ -437,6 +447,10 @@ def main():
             "receiptMs", "hookMs", "relayReceiptMs", "noticeMs", "acceptedMs", "queueMs", "startupMs", "runMs")},
         "wire":wire, "tools":per_tool, "worker":json.loads(worker_report.read_text()), "tasks":cases_rows,
     }, ensure_ascii=False, indent=2))
+    expected_count = opts.rounds * sum(opts.count if case == "parallel" else
+        (2 if opts.compare_input_snapshots else 1) for case in cases)
+    if successes != expected_count or len(cases_rows) != expected_count:
+        raise SystemExit(f"Lifecycle incomplete: {successes} accepted out of {expected_count} expected")
 
 
 if __name__ == "__main__":

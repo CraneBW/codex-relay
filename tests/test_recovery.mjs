@@ -261,3 +261,34 @@ test('staged restore catches trigger changes to diff content even when counts an
     assert.equal(store.db.prepare('SELECT diff FROM task_diffs').get().diff, 'original');
   } finally { store.close(); }
 });
+
+test('restore verifies every file page and retained long output, including 0.4.1 uncounted outputs', async t => {
+  for (const legacy of [false,true]) {
+    const f=fixture(t), store=new Store(f.data);
+    const full=Array.from({length:900},(_,i)=>({path:'目标/'+i,kind:'update',additions:i,deletions:0}));
+    const evidence='完整交付'.repeat(4100);
+    const row=record('with-pages',f.repo,{runKey:'original',status:'done',changedFiles:full,
+      result:{summary:'done',outcome:'done',evidence,next:''}});
+    store.persist(row);
+    if (legacy) {
+      const { convertFilePages }=await import('../src/file-pages.mjs');
+      convertFilePages(store.db,true);
+    }
+    store.close();
+    const receipt=f.cli(0,'backup','--out',f.archive);
+    assert.equal(receipt.database.counts.task_outputs,1);
+    if (legacy) {
+      const file=join(f.archive,'backup.json');
+      const manifest=JSON.parse(readFileSync(file));
+      delete manifest.database.counts.task_outputs;
+      writeFileSync(file,JSON.stringify(manifest));
+    } else assert.equal(receipt.database.counts.task_file_pages,8);
+    assert.equal(f.cli(0,...f.restore).database.counts.task_outputs,1);
+    const restored=new Store(f.target);
+    try {
+      const task=restored.tasks.get(row.id);
+      assert.deepEqual(restored.fileLists.full(task),full);
+      assert(restored.db.prepare('SELECT body FROM task_outputs WHERE task_id=?').get(row.id).body.includes(evidence));
+    } finally { restored.close(); }
+  }
+});

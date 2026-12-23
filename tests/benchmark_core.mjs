@@ -117,7 +117,7 @@ try {
       handoff:{ note:repeated },
     }]));
     const dependent = { dependsOn:[...dependencyTasks.keys()] };
-    const pack = () => new Supervisor({ tasks:dependencyTasks }).dependencyContext(dependent);
+    const pack = () => new Supervisor({ tasks:dependencyTasks, readResult:task => task.result }).dependencyContext(dependent);
     const context = pack();
     const wireContext = JSON.parse(context.trim().split('\n').at(-1));
     const restored = Array.isArray(wireContext) ? wireContext : wireContext.rows.map(row =>

@@ -63,7 +63,7 @@ test('doctor reports prunable tasks and a stale socket without changing anything
   assert.equal(result.status, 1, 'missing dist is a failure');
   assert.match(result.stdout, /\[FAIL\] dist · 缺少/);
   assert.match(lines(result.stdout, '套接字')[0], /\[WARN\].*连接失败/);
-  assert.match(lines(result.stdout, 'SQLite')[0], /\[OK\].* MB · 6 张表 · adoption_choices=0，conversation_adoptions=0，.*task_diffs=0，tasks=5/);
+  assert.match(lines(result.stdout, 'SQLite')[0], /\[OK\].* MB · 8 张表 · adoption_choices=0，conversation_adoptions=0，.*task_diffs=0，task_file_pages=0，task_outputs=0，tasks=5/);
   assert.match(lines(result.stdout, '任务保留期')[0], /\[WARN\] 任务保留期 · 2 项已结束任务超过 30 天/);
   assert.ok(lstatSync(join(f.socketDir, 'events.sock')).isSocket());
 });
@@ -116,4 +116,33 @@ test('doctor --fix cannot prune a data directory locked by a worker on a differe
     lock.close();`], { encoding: 'utf8', env: f.env, timeout: 20000 });
   assert.match(holder.stdout, /\[OK\] 任务保留期 · 数据目录已占用/);
   assert.match(lines(f.run().stdout, 'SQLite')[0], /tasks=5/);
+});
+
+test('doctor and worker preserve pending releases and unarchived worktrees together', async t => {
+  const f = fixture(t);
+  await seed(f.data, f.env);
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(join(f.data, 'tasks.sqlite'));
+  try {
+    const insert = db.prepare('INSERT INTO tasks VALUES(?,?,?,?)');
+    const updated = new Date(Date.now() - 40 * day).toISOString();
+    const cases = [
+      { targetReleasePending:true },
+      { worktreeAcceptance:{ releasePending:true } },
+      { worktree:true, worktreePath:join(f.dir,'protected'), mergeStatus:'merged' },
+      { worktree:true, worktreePath:join(f.dir,'failed'), worktreeCleanupError:'failed' },
+    ];
+    for (const [index, fields] of cases.entries()) {
+      const id = 'guarded-' + index;
+      const row = { id, origin:'o', requestKey:id, goal:'g', cwd:f.dir, mode:'write', status:'done', updated,
+        events:[], commands:[], dependsOn:[], ...fields };
+      insert.run(id, row.origin, id, JSON.stringify(row));
+    }
+  } finally { db.close(); }
+  const dry = f.run();
+  assert.match(lines(dry.stdout, '任务保留期')[0], /· 2 项/);
+  assert.match(f.run('--fix').stdout, /已清理 2 项/);
+  const after = f.run();
+  assert.match(lines(after.stdout, 'SQLite')[0], /tasks=7/);
+  assert.equal(lines(after.stdout, '任务保留期').length, 0);
 });

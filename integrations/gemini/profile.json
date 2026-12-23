@@ -1,0 +1,13 @@
+{
+  "name": "offline",
+  "root": "projects/relay-offline",
+  "target": ".",
+  "demo": "RelayDemo",
+  "marker": "README.md",
+  "volume": "",
+  "tempPrefix": "relay-check-",
+  "readOnlyTools": [],
+  "assets": {},
+  "environment": {},
+  "instructions": "Keep all checks inside the approved offline project."
+}

@@ -19,6 +19,7 @@ export function initializeSchema(db) {
         id TEXT PRIMARY KEY, origin TEXT NOT NULL, request_key TEXT NOT NULL, body TEXT NOT NULL,
         UNIQUE(origin,request_key)
       );
+      CREATE INDEX IF NOT EXISTS tasks_by_request ON tasks(request_key);
       CREATE TABLE IF NOT EXISTS task_outputs (
         task_id TEXT NOT NULL, reply_key TEXT NOT NULL, body TEXT NOT NULL,
         PRIMARY KEY(task_id,reply_key)

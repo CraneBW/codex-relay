@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import { join } from 'node:path';
@@ -20,6 +20,14 @@ test('desktop installer binds discussion to the calling thread and keeps other h
   success(spawnSync(process.execPath,[join(repo,'scripts/install-codex-desktop.mjs'),'--plugin-only','--codex','/usr/bin/true'],
     { env, encoding:'utf8', timeout:6000 }));
   const plugin = join(env.CODEX_HOME,'codex-relay-marketplace','plugins','codex-relay-desktop');
+  const descriptor = json(join(plugin,'.codex-plugin/plugin.json'));
+  assert.equal(descriptor.skills,'./skills/');
+  const playbook = join('skills','codex-playbook','SKILL.md');
+  assert.deepEqual(readFileSync(join(plugin,playbook)),readFileSync(join(repo,playbook)));
+  writeFileSync(join(plugin,playbook),'outdated guide');
+  success(spawnSync(process.execPath,[join(repo,'scripts/install-codex-desktop.mjs'),'--plugin-only','--codex','/usr/bin/true'],
+    { env, encoding:'utf8', timeout:6000 }));
+  assert.deepEqual(readFileSync(join(plugin,playbook)),readFileSync(join(repo,playbook)));
   const { hooks } = json(join(plugin,'hooks/hooks.json'));
   const pattern = new RegExp(hooks.PreToolUse[0].matcher);
   assert.ok(pattern.test('mcp__plugin_codex-relay-desktop_codex-relay-desktop__relay_discuss'));

@@ -4,6 +4,7 @@ import { promisify } from 'node:util';
 import { active, terminal } from '../store.mjs';
 import { delay } from './timeouts.mjs';
 import { worktreeBlocked } from './worktree.mjs';
+import { stoppedResult } from './task.mjs';
 
 const runFile = promisify(execFile);
 export async function birth(pid) {
@@ -90,9 +91,35 @@ export async function findOriginalTurn(rpc, task, marker) {
 
 // Older local workers only recorded turnPending after receiving a completion (false).
 export function needsReconciliation(task, result = task.result) {
-  if (task.turnPending || task.resumePlan || task.targetStopPending && task.threadId) return true;
+  if (task.reconciliation || task.turnPending || task.resumePlan || task.targetStopPending && task.threadId) return true;
   return !task.turnIntent && !!task.threadId &&
     ['Codex 执行中断。', 'Codex 需要反重力处理。', 'Codex 需要发起方处理。', '执行意外停止。'].includes(result?.summary);
+}
+
+// A marker identifies an attempt, never a license to repeat its effects.
+// turnPending is committed before turn/start, even before its acknowledgement.
+export function recoveryAction(task, prior, threadStatus) {
+  if (prior?.status === 'completed') return 'result';
+  if (prior?.status === 'inProgress' && threadStatus === 'active') return 'attach';
+  const ended = ['interrupted','failed'].includes(prior?.status);
+  const idle = prior?.status === 'inProgress' && threadStatus === 'idle';
+  if (task.resumePlan?.kind === 'followup' && (ended || idle)) return 'result';
+  if (task.mode === 'write' && (prior || task.turnPending || task.turnId || task.reconciliation)) return 'hold';
+  if (ended && (task.resumePlan || task.turnIntent === 'followup')) return 'result';
+  if (task.resumePlan || task.turnPending && task.turnIntent === 'followup' ||
+      !prior && (task.turnPending || task.turnId) || prior && !ended && !idle) return 'unknown';
+  return 'start';
+}
+
+export function holdWrite(task, prior, status) {
+  task.reconciliation = { reason:prior?.status || 'missing', threadStatus:status ?? 'unknown', turnId:prior?.id ?? task.turnId ?? null };
+  const evidence = ['原轮次状态 ' + task.reconciliation.reason, '会话状态 ' + task.reconciliation.threadStatus,
+    prior?.error?.message, task.command?.text && '最近命令 ' + task.command.text].filter(Boolean).join('\n');
+  task.savedOutcome = stoppedResult('写入结果待核对，已保留原任务和目录锁。', evidence,
+    '先查原轮次、目录、进程与外部结果。recover 只取回原结果。核实停写后，用当前事件和 followup 只交付剩余步骤，禁止盲目重做。');
+  task.turnPending = !['interrupted','failed'].includes(prior?.status);
+  task.recovering = false;
+  task.lease = true;
 }
 
 export const recovery = {
@@ -113,7 +140,10 @@ export const recovery = {
           const retry = this.newAcceptanceAttempt(this.store.tasks.get(t.id), t.worktreeAcceptance.note);
           void this.queueAcceptance(retry).catch(error => console.error('恢复工作树验收：', error.message));
         } else if (t.mergeStatus === 'merged' && t.status === 'done') {
-          await this.cleanupAcceptedWorktree(this.store.tasks.get(t.id));
+          // Old failed cleanups often scan large ignored trees. They must not
+          // delay socket readiness or recovery of unfinished work.
+          if (t.worktreeCleanupError && !t.worktreeCleanedAt) (this.deferredCleanup ??= []).push(t.id);
+          else await this.cleanupAcceptedWorktree(this.store.tasks.get(t.id));
         } else if (t.status === 'cancelled') this.cleanupFinishedWorktree(t);
         else if (t.worktreePath && ['review', 'host', 'waiting_user'].includes(t.status) && !existsSync(t.worktreePath)) {
           t.savedOutcome = worktreeBlocked(Error('任务 Worktree 已丢失。 ' + t.worktreePath));
@@ -129,8 +159,28 @@ export const recovery = {
     this.schedule();
   },
 
+  startMaintenance() {
+    if (this.closing || !this.deferredCleanup?.length || this.cleanupTimer || this.cleanupJob) return;
+    this.cleanupTimer = setTimeout(() => {
+      this.cleanupTimer = null;
+      if (this.closing) return;
+      const id = this.deferredCleanup.shift(), task = this.store.tasks.get(id);
+      if (!task || task.status !== 'done' || task.mergeStatus !== 'merged' ||
+          !task.worktreeCleanupError || this.acceptances.has(id)) return this.startMaintenance();
+      this.cleanupId = id;
+      this.cleanupJob = this.cleanupAcceptedWorktree(task).catch(error => {
+        console.error('[codex-relay] 重试工作树归档失败', error.message);
+      }).finally(() => {
+        this.cleanupJob = this.cleanupId = null;
+        this.startMaintenance();
+      });
+    }, 1200).unref();
+  },
+
   async stop() {
     this.closing = true; clearTimeout(this.targetWake);
+    clearTimeout(this.cleanupTimer);
+    if (this.cleanupJob) await this.cleanupJob;
     await Promise.allSettled(this.acceptances.values());
     for (const retry of this.startRetries.values()) clearTimeout(retry.timer);
     this.startRetries.clear();

@@ -94,7 +94,7 @@ function rollbackIssue(base, files, previous, metadata) {
   }
   try {
     if (metadata?.buildId || stat(join(base, manifest))) {
-      const verified = verifiedPayload(base, { allowStale:true });
+      const verified = verifiedPayload(base, { allowStale:true, previousInstall:true });
       if (verified.buildId !== metadata?.buildId || verified.version !== metadata.version) return '旧版构建标识不符';
       if (verified.commit !== null && verified.commit !== metadata.commit) return '旧版提交标识不符';
       for (const [name, hash] of Object.entries(verified.files)) {

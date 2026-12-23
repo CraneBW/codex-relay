@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
 import { conversationReceipt } from './receipts.mjs';
-import { astra } from './models.mjs';
+import { encodeMethod, replayableRead } from './protocol.mjs';
 
 const disconnected = () => Error('任务进程连接已断开。');
 const frame = packet => JSON.stringify(packet) + '\n';
@@ -50,32 +50,8 @@ export class WorkerClient {
   #path() { return typeof this.path === 'function' ? this.path() : this.path; }
 
   request(method, args, signal, { compact = false } = {}) {
-    const requiresV13 = method === 'inspect' && (args.replyOffset !== undefined || args.replyKey !== undefined) ||
-      method === 'control' && args.note?.length > 10000;
-    // Older workers silently force all new discussions onto 6.2/max.
-    const requiresV12 = method === 'discuss' || (method === 'dispatch' || method === 'control' && args.action === 'resume') &&
-      (args.model === astra || args.effort === 'persistent');
-    const requiresV11 = method === 'control' && args.items !== undefined;
-    const requiresV10 = method === 'dispatch' && args.inputFiles !== undefined;
-    const requiresV9 = method === 'inspect' && args.items !== undefined;
-    const requiresV8 = method === 'dispatch' && args.goalMode === true;
-    const requiresV7 = args.replyRoute !== undefined;
-    const requiresV6 = (method === 'control' && (args.waitForMerge !== undefined || args.resumeIntent !== undefined)) ||
-      (method === 'board' && args.workspaceHost !== undefined) || (method === 'inspect' && args.waitForUser !== undefined);
-    const requiresV5 = method === 'adopt' && args.scope !== undefined;
-    const requiresV4 = method === 'inspect' && args.acknowledge;
-    // Guard new return options and ownership/acceptance checks against older workers.
-    const requiresV3 = args.notifyGroup !== undefined && ['dispatch', 'discuss', 'control'].includes(method) ||
-      method === 'adopt' && (args.id !== undefined || args.fromOrigin !== undefined) ||
-      method === 'control' && args.action === 'accept' ||
-      method === 'inspect' && args.review && args.expectedNotice;
-    const requiresUpdatedWorker = (['dispatch', 'discuss'].includes(method) && args.host && args.host !== 'local') ||
-      (method === 'control' && args.action === 'resume') || (method === 'inspect' && args.review) || method === 'adopt';
-    const wireMethod = requiresV13 ? 'v13/' + method : requiresV12 ? 'v12/' + method : requiresV11 ? 'v11/' + method : requiresV10 ? 'v10/' + method :
-      requiresV9 ? 'v9/' + method : requiresV8 ? 'v8/' + method : requiresV7 ? 'v7/' + method : requiresV6 ? 'v6/' + method : requiresV5 ? 'v5/' + method : requiresV4 ? 'v4/' + method :
-      requiresV3 ? 'v3/' + method : requiresUpdatedWorker ? 'v2/' + method : method;
-    const replayable = method === 'templates' || method === 'board' ||
-      (method === 'inspect' && !requiresV9 && !args.review && !args.acknowledge) || (method === 'adopt' && !requiresV5 && !args.fromOrigin && !args.id);
+    const wireMethod = encodeMethod(method, args);
+    const replayable = replayableRead(method, args);
     return new Promise((resolve, reject) => {
       if (this.#closed) { reject(disconnected()); return; }
       if (signal?.aborted) { reject(Error('视图或请求已关闭。')); return; }

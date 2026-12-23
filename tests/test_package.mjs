@@ -13,7 +13,8 @@ function fixture(t, { version = '9.8.7', pluginVersion = version } = {}) {
   const source = join(dir, 'source'), out = join(dir, 'out');
   copyRelease(source);
   setVersion(source, version);
-  for (const name of ['src/example.mjs', 'tests/regress.py', 'src/__pycache__/junk.pyc', 'node_modules/x/index.js'])
+  for (const name of ['src/example.mjs', 'tests/regress.py', 'src/__pycache__/junk.pyc', 'node_modules/x/index.js',
+    'integrations/gemini/personal.json','integrations/gemini/web/events.sqlite','integrations/gemini/mac/Tasks/inbox/job.json'])
     put(source, name, name);
   seal(source);
   if (pluginVersion !== version)
@@ -33,9 +34,11 @@ test('package writes a versioned archive with the install payload and a matching
   assert.equal(hash, fingerprint(archive));
   const listing = spawnSync('tar', ['-tzf', archive], { encoding: 'utf8' }).stdout.split('\n').filter(n => n && !n.endsWith('/'));
   for (const expected of ['plugin.json', 'README.en.md', 'docs/demo/01-cover.png', 'dist/build-manifest.json',
-    'scripts/install.mjs', 'scripts/run-node.sh', 'src/example.mjs'])
+    'scripts/install.mjs', 'scripts/run-node.sh', 'src/example.mjs','integrations/gemini/stage.mjs',
+    'integrations/gemini/arch/relay_mcp.py','integrations/gemini/web/client.mjs','docs/relay-incidents.md'])
     assert.ok(listing.includes('codex-relay/' + expected), expected);
   assert.ok(listing.every(n => n.startsWith('codex-relay/')));
+  assert.ok(!listing.some(n => /personal\.json|events\.sqlite|inbox\/job\.json/.test(n)));
   assert.ok(!listing.some(n => /tests\/|node_modules\/|__pycache__/.test(n)), listing.join('\n'));
 });
 
@@ -46,6 +49,23 @@ test('package refuses mismatched tags, versions and stale dist', t => {
   assert.match(f.run().stderr, /构建清单与当前文件不符（src\/example.mjs）/);
   const mismatch = fixture(t, { pluginVersion: '1.0.0' });
   assert.match(mismatch.run().stderr, /plugin.json 的版本 1.0.0 必须与 package.json 的版本 9.8.7 一致/);
+});
+
+test('service installers retain a verified release independently of the checkout and ignore local queues', t => {
+  const f=fixture(t);
+  const stage=()=>spawnSync(process.execPath,[join(f.source,'scripts/service-runtime.mjs')],
+    {encoding:'utf8',timeout:12000,env:environment(f.dir)});
+  const first=stage();
+  assert.equal(first.status,0,first.stderr);
+  const {root,buildId}=JSON.parse(first.stdout);
+  assert.ok(root.includes(buildId));
+  assert.equal(json(join(root,'dist/runtime-manifest.json')).buildId,buildId);
+  assert.equal(JSON.parse(stage().stdout).root,root);
+  assert.throws(()=>readFileSync(join(root,'integrations/gemini/personal.json')), {code:'ENOENT'});
+  appendFileSync(join(root,'scripts/relay.mjs'),'\n// modified on disk');
+  assert.notEqual(stage().status,0);
+  rmSync(f.source,{recursive:true});
+  assert.equal(json(join(root,'dist/runtime-manifest.json')).buildId,buildId);
 });
 
 test('a clean build catches missing direct and lazy dependencies of an unbundled host entry', t => {

@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { reviewPacket } from '../src/terminal-guide.mjs';
+import { executionNoteLimit, pendingStates, terminalLimits } from '../src/task-contract.mjs';
 import { deliveryReceipt } from '../src/receipts.mjs';
 import { replyText } from '../src/discussion.mjs';
 import { WorkerClient } from '../src/worker-client.mjs';
@@ -20,6 +21,7 @@ const help = [
   '  relay gemini --watch ID                         接回未完任务，勿重复派单',
   '  relay gemini --follow-up ID --notice 事件ID "补充要求"  继续原会话并接收下一轮',
   '  relay inbox | templates | read ID --key 全文键 --offset 0',
+  '  relay files ID --key 清单键 --offset 0            逐页读取改动文件，--all 连续输出 JSONL',
   '  relay discuss --position "初步判断" "问题"         只读讨论，默认 Astra 6.3 max',
   '  relay dispatch [--write] [--wait] "任务内容"     默认只读，返回任务 ID',
   '  relay wait ID [--timeout 秒]                     等本轮完整回复，默认 120 秒',
@@ -33,8 +35,11 @@ const help = [
   '  --cwd 目录 或 -C 目录，--json 供程序读取。正文可用 - 从标准输入读。',
   '  派单可指定 --mode read|write、--title、--key 重试键、--model、--effort。',
   '  --effort persistent 使用 Astra 6.3 持续模式。等待超时后任务继续，稍后用 wait 或 reply。',
+  '  正文按 UTF-16 单元计。执行派单 ' + terminalLimits.dispatch + '，普通控制 ' + executionNoteLimit +
+    '，讨论单笔追问或验收 ' + terminalLimits.accept + '。',
+  '  按 readPages 逐页读到 nextOffset=null。遇 reconciliation 先核对原轮次和已有写入，再补剩余步骤。',
 ].join('\n');
-const active = new Set(['queued','starting','running','stopping']);
+const active = new Set(pendingStates);
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const str = { type:'string' }, flag = { type:'boolean' };
 function natural(value, max) {
@@ -61,6 +66,7 @@ function print(task, json) {
   if (task.waitInfo) console.log(JSON.stringify(task.waitInfo));
   if (task.worktreePath) console.log('工作树',task.worktreePath,task.mergeStatus || '',task.mergeError || '');
   if (task.noticeId) console.log('事件', task.noticeId);
+  if (task.filesKey) console.log('改动文件',task.changedFilesTotal,'项。用 relay files',task.id,'--key',task.filesKey,'--all 读取。');
   if (task.waitTimedOut) console.log('等待时间已到，任务继续执行。用 relay wait ' + task.id + ' 获取回复。');
   console.log(replyText(task.result) || task.current || '');
   if (task.diff) console.log(task.diff);
@@ -71,7 +77,7 @@ async function main() {
     cwd:{ ...str, short:'C' }, json:flag, help:{ ...flag, short:'h' }, write:flag, mode:str,
     watch:str, 'follow-up':str, 'depends-on':{...str,multiple:true}, 'skip-merge':flag,
     template:str, worktree:flag, difficulty:str, position:str, materials:str, goal:flag, graph:str,
-    wait:flag, timeout:str, key:str, title:str, model:str, effort:str, notice:str, diff:flag, offset:str,
+    wait:flag, timeout:str, key:str, title:str, model:str, effort:str, notice:str, diff:flag, offset:str, all:flag,
   }});
   if (!verb || verb === 'help' || v.help) return console.log(help);
   const gemini = verb === 'gemini';
@@ -85,6 +91,7 @@ async function main() {
   const shared = ['title','key','model','effort','wait','timeout','depends-on','graph'];
   const supported = { dispatch:[...shared,'write','mode','difficulty','template','goal','worktree'],
     discuss:[...shared,'position','materials'], list:['offset'], inbox:[], templates:[], read:['key','offset'],
+    files:['key','offset','all'],
     steer:[], 'ask-user':['notice'], recover:['notice','wait','timeout'], takeover:[],
     status:[], wait:['timeout','diff'], reply:['wait','timeout','diff','notice'], review:['diff','notice'], accept:['notice','skip-merge'], cancel:[], health:[] };
   if (!Object.hasOwn(supported,cmd)) throw Error(help);
@@ -100,7 +107,7 @@ async function main() {
   if ((cmd === 'dispatch' && !v.template || ['discuss','accept','steer','ask-user'].includes(cmd) || cmd === 'reply' && (args.length || gemini)) && !body)
     throw Error('请填写任务内容、回复或验收依据。');
   if (['实际核对的证据和结论','具体问题和新证据','必须由用户决定的事项'].includes(body)) throw Error('请将示例文字换成实际依据。');
-  if (body.length > (cmd === 'dispatch' ? 24000 : cmd === 'discuss' ? 6000 : ['reply','accept'].includes(cmd) ? 64000 : 10000)) throw Error('正文超出长度限制，请用本地文件提供材料。');
+  if (body.length > (terminalLimits[cmd] ?? 10000)) throw Error('正文超出长度限制，请用本地文件提供材料。');
   if (v.notice !== undefined && !uuid.test(v.notice) || (cmd === 'accept' || gemini && cmd === 'reply') && !v.notice)
     throw Error('请用 --notice 指定 review 返回的本轮事件 ID。');
   const timeout = natural(v.timeout ?? (gemini ? '300' : '120'), 86400);
@@ -114,6 +121,19 @@ async function main() {
   const read = (target,fields={}) => call('inspect',{ id:target, include:['full'], ...fields });
   try {
     if (cmd === 'health') return print(await client.request('health',{}),v.json);
+    if (cmd === 'files') {
+      if (!uuid.test(v.key || '')) throw Error('请用 --key 指定当前 filesKey。');
+      let filesOffset = natural(v.offset ?? '0',Number.MAX_SAFE_INTEGER);
+      do {
+        const page = await call('inspect',{id,filesKey:v.key,filesOffset});
+        if (!v.all) return console.log(JSON.stringify(page));
+        for (const file of page.changedFiles) {
+          if (!process.stdout.write(JSON.stringify(file) + '\n')) await new Promise(resolve => process.stdout.once('drain',resolve));
+        }
+        filesOffset = page.nextOffset;
+      } while (filesOffset !== null);
+      return;
+    }
     if (cmd === 'templates') return console.log(JSON.stringify(await call('templates',{})));
     if (cmd === 'read') return console.log(JSON.stringify(await call('inspect',{id,replyKey:v.key,replyOffset:natural(v.offset ?? '0',Number.MAX_SAFE_INTEGER)})));
     if (cmd === 'inbox') {
@@ -179,11 +199,12 @@ async function main() {
       const { result, diff } = preview;
       if (result?.previewOnly) delete result.readFull;
       return console.log(JSON.stringify({id:task.id,status:task.status,noticeId:task.noticeId,threadId:task.threadId,cwd,executionCwd:task.executionCwd,
-        mode:task.mode,model:task.model,effort:task.effort, ...packet,current:task.current,result,diff:packet.diffReplyKey ? undefined : diff}));
+        mode:task.mode,model:task.model,effort:task.effort,goalMode:task.goalMode, ...packet,current:task.current,result,diff:packet.diffReplyKey ? undefined : diff}));
     }
     const { id:taskId, status, title, mode, model, effort, current, noticeId, threadId, result, waitTimedOut, executionCwd, requestKey } = task;
     print({ id:taskId, status, title, cwd,waitInfo:task.waitInfo, worktreePath:task.worktreePath, mergeStatus:task.mergeStatus,
       mergeError:task.mergeError, conflicts:task.conflicts, executionCwd, mode, model, effort, current, noticeId, threadId, requestKey,
+      filesKey:task.filesKey, changedFilesTotal:task.changedFilesTotal, reconciliation:task.reconciliation, goalMode:task.goalMode,
       result, waitTimedOut, ...(v.diff ? {diff:task.diff, diffTruncated:task.diffTruncated} : {}) }, v.json);
   } finally { client.close(); }
 }

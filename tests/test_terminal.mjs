@@ -6,7 +6,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { waitForWorker } from '../scripts/service-ready.mjs';
+import { checkPreviousWorker,prepareUpgrade,waitForWorker } from '../scripts/service-ready.mjs';
+import { WorkerClient } from '../src/worker-client.mjs';
 import { environment, repo, success } from './release-fixture.mjs';
 
 test('terminal dispatch and follow-up are local, scoped and bound to the reviewed event', async t => {
@@ -29,6 +30,17 @@ test('terminal dispatch and follow-up are local, scoped and bound to the reviewe
   for(let i=0;i<40 && run('health').status!==0;i++) await delay(40);
   const health = call('health');
   assert.ok(health.capabilities.includes('terminal.local'));
+  const client = new WorkerClient(join(socket,'events.sock'));
+  try {
+    await assert.rejects(client.request('prepareUpgrade',{buildId:health.buildId}),/校验/);
+  } finally { client.close(); }
+  const lease=await prepareUpgrade(socket,data);
+  try {
+    assert.equal(call('health').buildId,health.buildId);
+    assert.match(run('dispatch','--key','forbidden','QUICK').stderr,/切换后台/);
+    await assert.rejects(prepareUpgrade(socket,data),/另一安装进程/);
+    assert.equal(call('list').total,0);
+  } finally { lease.close(); }
   await waitForWorker(join(socket,'events.sock'),health.buildId,300);
   await assert.rejects(waitForWorker(join(socket,'events.sock'),'old-build',100),/目标版本/);
   const input = ['dispatch','--key','one','--effort','persistent','QUICK read'];
@@ -76,5 +88,7 @@ test('terminal dispatch and follow-up are local, scoped and bound to the reviewe
   assert.equal(call('accept',review.id,'--notice',review.noticeId,'compared evidence').status,'done');
   const held = call('dispatch','--timeout','0','HOLD');
   assert.equal(held.waitTimedOut,true);
+  await assert.rejects(prepareUpgrade(socket,data),/活动任务/);
+  assert.throws(()=>checkPreviousWorker(data),/活动任务/);
   assert.equal(call('cancel',held.id).status,'cancelled');
 });

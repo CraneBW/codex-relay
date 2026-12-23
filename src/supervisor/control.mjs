@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { maxDiscussionNote } from '../discussion.mjs';
+import { controlNoteLimit } from '../task-contract.mjs';
 import { codingProfile, discussionProfile, sessionPermission } from '../models.mjs';
 import { clip, now, taskLabel, terminal } from '../store.mjs';
 import { requireDirectChild } from '../lineage.mjs';
@@ -48,6 +48,7 @@ export const control = {
       t.runKey = plan.runKey; t.prompt = plan.prompt; t.turnId = null; t.turnIntent = 'followup';
       t.recovering = false; t.status = 'queued'; t.current = '等待执行追加指令';
       delete t.resumePlan;
+      delete t.reconciliation;
     } else if (intent?.kind === 'native' || intent?.kind === 'stall' || t.savedOutcome) {
       t.result = ['native', 'stall'].includes(intent?.kind) ? intent.details : t.savedOutcome;
       if (intent?.kind === 'stall') {
@@ -126,6 +127,10 @@ export const control = {
   },
 
   async controlTask(a, caller) {
+    if (a.id && a.id === this.cleanupId && this.cleanupJob) {
+      await this.cleanupJob;
+      if (this.closing) throw Error('后台正在关闭，请稍后重试。');
+    }
     let t = this.store.tasks.get(a.id);
     if (!t) throw Error('当前会话没有这项派单。');
     const main = t.origin === caller;
@@ -139,7 +144,7 @@ export const control = {
       throw Error('delegate: subagent 仅用于主对话重新委托讨论续跑。');
     if (main && t.reviewRequired && t.status === 'review' && ['accept', 'resume'].includes(a.action) && t.reviewedRunKey !== t.runKey)
       throw Error('请先用 relay_inspect(id, review: true) 开始本轮主对话审核。');
-    const noteLimit = discussion && ['resume','handover','accept'].includes(a.action) ? maxDiscussionNote : 10000;
+    const noteLimit = controlNoteLimit(t.kind, a.action);
     if (a.note?.length > noteLimit) throw Error('本次操作的 note 最多 ' + noteLimit + ' 字符。');
     if (a.note !== undefined) a = { ...a, note: executionText(a.note) };
     if (a.resumeIntent !== undefined && (a.action !== 'resume' || !['recover', 'followup'].includes(a.resumeIntent)))
@@ -244,6 +249,9 @@ export const control = {
       this.schedule();
     } else if (a.action === 'resume') {
       const reopening = t.status === 'done';
+      if (t.reconciliation && a.resumeIntent === 'followup' && t.noticeId && a.expectedNotice !== t.noticeId)
+        throw Error('写入效果待核对。用 recover 核对原轮次，或带当前 expectedNotice、followup 和已核实的剩余步骤继续。');
+      if (t.reconciliation && !a.resumeIntent) a = { ...a, resumeIntent:'recover' };
       if (a.resumeIntent === 'recover' && !a.note?.trim()) a = { ...a, note:'仅核对中断的原轮次。' };
       if (!(['host', 'blocked', 'waiting_user', 'review'].includes(t.status) || reopening && t.threadId) || !a.note?.trim())
         throw Error('继续任务需要原任务和具体的新线索或用户答复。');

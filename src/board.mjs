@@ -4,6 +4,7 @@ import './board/board.css';
 import { $, graphName, setText, showStorageIssue } from './board/ui.mjs';
 import { createNavigation, orderTasks } from './board/navigation.mjs';
 import { createDetail } from './board/detail.mjs';
+import { needsFileData } from './board/diff.mjs';
 import { createGraph } from './board/graph.mjs';
 import { createTemplatesDialog } from './board/templates.mjs';
 import { createStatsDialog } from './board/stats.mjs';
@@ -17,6 +18,7 @@ let selected, offset = 0, connected = false, generation = 0, poll, diffRequested
 let board, listingKey, taskIndex = new Map(), groups = new Map(), frame, queued;
 const details = new Map();
 const discussionWindows = new Map();
+const fileWindows = new Map();
 let criteria = { query:'', filter:'all', workspace:'' };
 
 const nav = createNavigation({ onSelect:selectTask, onCriteriaChange:filterTasks });
@@ -24,6 +26,11 @@ const graph = createGraph({ onSelect:selectTask, showDetail:nav.showDetail, onEx
 const detail = createDetail({
   onSelect:selectTask, onOpenGraph:id => selectTask(id, true), onDiscussionWindow:changeDiscussionWindow,
   onNeedDiff:requestDiff,
+  onFileWindow(task, filesOffset) {
+    if (task.id !== selected || !task.filesKey) return;
+    fileWindows.set(selected, { filesKey:task.filesKey, filesOffset });
+    restart();
+  },
 });
 const renderTemplates = createTemplatesDialog();
 const renderStats = createStatsDialog();
@@ -113,10 +120,12 @@ function receive(data, answeredSelection, key) {
   if (data.selected?.id === selected && data.selected) {
     details.delete(selected);
     details.set(selected, data.selected);
+    if (fileWindows.get(selected)?.filesKey !== data.selected.filesKey) fileWindows.delete(selected);
     if (details.size > 16) {
       const evicted = details.keys().next().value;
       details.delete(evicted);
       discussionWindows.delete(evicted);
+      fileWindows.delete(evicted);
     }
   } else if (selected && answeredSelection === selected) details.delete(selected);
   showError('');
@@ -127,7 +136,7 @@ function receive(data, answeredSelection, key) {
     graph.render(data.graphs || [], data.hasGraphs ?? !!data.graphs?.length, selected);
   }
   showSelected(answeredSelection !== selected);
-  if (data.selected?.diffDeferred && detail.needsDiff(data.selected.id)) requestDiff(data.selected.id);
+  if (needsFileData(data.selected) && detail.needsDiff(data.selected.id)) requestDiff(data.selected.id);
 }
 
 function queueBoard(data, token, requestedId, key) {
@@ -166,7 +175,8 @@ async function follow(token) {
       const base = pending?.data ?? board;
       const knownDetail = requestedId && pending?.data.selected?.id === requestedId
         ? pending.data.selected : details.get(requestedId);
-      if (requestedId) Object.assign(args, { selected:requestedId }, discussionWindows.get(requestedId));
+      if (requestedId) Object.assign(args, { selected:requestedId }, discussionWindows.get(requestedId),
+        args.includeDiff ? fileWindows.get(requestedId) : undefined);
       else args.autoSelect = true;
       if (useHints) {
         if (key === (pending?.key ?? listingKey)) args.knownRevision = base.revision;

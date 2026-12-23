@@ -4,7 +4,7 @@ import {
 } from './ui.mjs';
 import { diagnosticEntries, goalEntry, overviewEntries, recordEntries } from './content.mjs';
 import { discussionEntries } from './discussion.mjs';
-import { diffEntries, hasDiff, resumeDiff } from './diff.mjs';
+import { diffEntries, hasDiff, needsFileData, resumeDiff } from './diff.mjs';
 import { executionLocation } from '../execution-location.mjs';
 
 const tabsFor = {
@@ -92,7 +92,7 @@ function preserveScroll(scroll, previous, anchor) {
   } else scroll.scrollTop = previous;
 }
 
-export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow, onNeedDiff }) {
+export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow, onNeedDiff, onFileWindow }) {
   const scroll = $('detail-scroll');
   const panel = $('detail-content');
   const tabs = $('tabs');
@@ -121,7 +121,8 @@ export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow, onNeed
     if (id === tab) return;
     lastTabs.set(current.id, id);
     paint();
-    if (current.task?.diffDeferred && needsDiff()) onNeedDiff?.(current.id);
+    if (needsFileData(current.task) && needsDiff())
+      onNeedDiff?.(current.id);
     if (focus) $('tab-' + tab)?.focus({ preventScroll:true });
   }
 
@@ -161,7 +162,7 @@ export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow, onNeed
   };
 
   function viewEntries(task) {
-    const context = { onSelect, showTab, state, onDiscussionWindow };
+    const context = { onSelect, showTab, state, onDiscussionWindow, onFileWindow };
     if (tab === 'overview') return overviewEntries(task, context);
     if (tab === 'goal' || tab === 'issue') {
       return goalEntry(task.goal, { ...context, tab, discussion:tab === 'issue' });
@@ -248,7 +249,7 @@ export function createDetail({ onSelect, onOpenGraph, onDiscussionWindow, onNeed
       const round = anchor?.node.closest('.round');
       if (round?.open) state.rounds.set(round.dataset.roundKey, true);
     }
-    const entries = tab === 'diff' && task.diffDeferred
+    const entries = tab === 'diff' && needsFileData(task)
       ? [['diff-loading', true, () => el('p', '正在读取变更 Diff…', 'empty-note')]]
       : viewEntries(task);
     patch(state.body, entries.length ? entries : [['empty', tab, () => el('p', '暂无记录。', 'empty-note')]]);

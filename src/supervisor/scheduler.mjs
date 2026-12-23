@@ -111,7 +111,7 @@ export const scheduler = {
   },
 
   schedule() {
-    if (this.closing || this.runs.size >= this.store.maxConcurrent) return;
+    if (this.closing || this.upgrading || this.runs.size >= this.store.maxConcurrent) return;
     const candidates = this.store.schedulingTasks();
     const owners = this.store.writeOwners(candidates);
     for (const t of candidates) {

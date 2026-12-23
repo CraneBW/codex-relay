@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { cpus } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -151,7 +151,8 @@ async function boardMetrics(dbDir) {
   } finally { store.close(); }
 }
 
-const firefoxPath = process.env.BENCH_FIREFOX || 'firefox';
+const webkit = process.env.BENCH_WEBKIT;
+const browserPath = webkit || process.env.BENCH_FIREFOX || 'firefox';
 
 async function browserMetrics(task, stats, scratch) {
   // Expose two private functions in the benchmark bundle for both old and new checkouts.
@@ -181,7 +182,10 @@ async function browserMetrics(task, stats, scratch) {
       const task = ${JSON.stringify(task)};
       const stats = ${JSON.stringify(stats)};
       const context = { onSelect(){}, showTab(){}, state:{} };
-      const card = createDetail({ onSelect(){}, onOpenGraph(){}, onDiscussionWindow(){} });
+      const requests = [];
+      const card = createDetail({ onSelect(){}, onOpenGraph(){}, onDiscussionWindow(){},
+        onNeedDiff(id){ requests.push([id,0]); },
+        onFileWindow(item,offset){ requests.push([item.id,offset]); } });
       const snapshots = Array.from({ length:24 }, () => structuredClone(task));
       const render = (_index, sample = 0) => card.render({ id:task.id, task:snapshots[sample] });
       const overview = document.createElement('div');
@@ -220,6 +224,47 @@ async function browserMetrics(task, stats, scratch) {
           second.querySelector('a').target !== '_blank' || second.querySelector('a').rel !== 'noopener noreferrer') {
         throw Error('Markdown copy or link behavior changed');
       }
+      if (${existsSync(join(root,'src/file-pages.mjs'))}) {
+        // A file-only result has a manifest, but no patch to trigger lazy loading.
+        const id='paged', total=152023;
+        const renderPage=offset=>{
+          const start=offset ?? 0;
+          const count=offset==null ? 16 : Math.min(128-start%128,total-start);
+          const changedFiles=Array.from({length:count},(_,i)=>({path:'data/文件'+(start+i)+'.txt',kind:'add',additions:1,deletions:0}));
+          const page={ ...task,id,kind:'execution',diff:'',diffDeferred:false,diffKey:null,
+            filesKey:'generation-one',changedFiles,changedFilesTotal:total,fileTotals:{count:total,added:total,deleted:0},
+            filesOffset:offset,filesPreviousOffset:start?Math.floor((start-1)/128)*128:undefined,
+            filesNextOffset:start+count<total?start+count:null,detailVersion:'r1:'+offset };
+          card.render({id,task:page});
+        };
+        const selector=s=>document.querySelector('#detail-content '+s);
+        const navButton=name=>Array.from(selector('.file-pages').querySelectorAll('button')).find(b=>b.textContent===name);
+        const check=(ok,label)=>{if(!ok)throw Error('File paging: '+label);};
+        renderPage();
+        document.getElementById('tab-diff').click();
+        check(requests.length===1 && requests[0][0]===id && requests[0][1]===0,'first read');
+        renderPage(0);
+        check(navButton('上一页').disabled && selector('.diff-index').children.length===128,'first page');
+        navButton('下一页').click();
+        check(requests.at(-1)[1]===128,'advance');
+        renderPage(128);
+        check(selector('.diff-index').firstChild.textContent.includes('文件128.txt'),'next page');
+        navButton('上一页').click();
+        check(requests.at(-1)[1]===0,'previous');
+        const target=selector('.file-pages input');
+        target.value=String(total+1);
+        navButton('跳转').click();
+        check(requests.length===3,'invalid jump');
+        target.value=String(total);
+        target.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));
+        check(requests.at(-1)[1]===total-1,'last index');
+        renderPage(total-1);
+        check(navButton('下一页').disabled && selector('.diff-index').children.length===1 &&
+          selector('.diff-index').textContent.includes('文件152022.txt'),'last page');
+        selector('.diff-jump').click();
+        check(selector('#diff-file-0').open,'open file');
+        results.filePaging={total,requests:requests.map(r=>r[1]),lastFile:true};
+      }
       await fetch('/result', { method:'POST', body:JSON.stringify(results) });
     }
 
@@ -248,22 +293,22 @@ async function browserMetrics(task, stats, scratch) {
     }
   }).listen(0, '127.0.0.1');
   await once(server, 'listening');
-  const profile = mkdtempSync(join(scratch, 'firefox-'));
+  const profile = mkdtempSync(join(scratch, 'browser-'));
   writeFileSync(join(profile, 'user.js'), 'user_pref("privacy.reduceTimerPrecision", false);\n');
-  const firefox = spawn(firefoxPath,
-    ['--headless', '--no-remote', '--profile', profile, 'http://127.0.0.1:' + server.address().port],
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const child = spawn(browserPath, webkit ? [url] : ['--headless', '--no-remote', '--profile', profile, url],
     { env:{ ...process.env, TMPDIR:scratch, TMP:scratch, TEMP:scratch, XDG_CACHE_HOME:join(scratch, 'cache') },
       stdio:['ignore', 'ignore', 'pipe'] });
   let stderr = '';
-  firefox.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4000); });
-  const closed = new Promise(resolve => firefox.once('close', resolve));
-  firefox.once('error', error => fail(Error('Firefox 启动失败，请安装 Firefox 或设置 BENCH_FIREFOX。', { cause:error })));
-  firefox.once('exit', code => fail(Error('Firefox 提前退出 (' + code + ')\n' + stderr)));
-  const timer = setTimeout(() => fail(Error('Firefox Benchmark 超时\n' + stderr)), 45000);
+  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4000); });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  child.once('error', error => fail(Error('浏览器启动失败，请设置 BENCH_FIREFOX 或 BENCH_WEBKIT。', { cause:error })));
+  child.once('exit', code => fail(Error('浏览器提前退出 (' + code + ')\n' + stderr)));
+  const timer = setTimeout(() => fail(Error('浏览器 Benchmark 超时\n' + stderr)), 45000);
   try { return await result; }
   finally {
     clearTimeout(timer);
-    firefox.kill();
+    child.kill();
     await closed;
     server.close();
   }
@@ -275,9 +320,9 @@ try {
   process.env.CODEX_RELAY_MAX_CONCURRENT = '4';
   const { browser, stats, ...backend } = await boardMetrics(scratch);
   const frontend = await browserMetrics(browser, stats, scratch);
-  const firefox = execFileSync(firefoxPath, ['--version'], { encoding:'utf8', stdio:['ignore','pipe','ignore'] }).trim();
+  const browserVersion = webkit ? 'macOS ' + execFileSync('/usr/bin/sw_vers', ['-productVersion'], { encoding:'utf8' }).trim() : execFileSync(browserPath, ['--version'], { encoding:'utf8', stdio:['ignore','pipe','ignore'] }).trim();
   console.log(JSON.stringify({
-    environment:{ node:process.version, platform:process.platform, architecture:process.arch, cpu:cpus()[0]?.model, firefox,
+    environment:{ node:process.version, platform:process.platform, architecture:process.arch, cpu:cpus()[0]?.model, [webkit ? 'webkit' : 'firefox']:browserVersion,
       sqliteFilesystem:'0x' + statfsSync(scratch).type.toString(16) },
     fixture:{ tasks, diffBytes:Buffer.byteLength(diff), messages, activeDays },
     buildBytes:Object.fromEntries(['board.html', 'server.cjs'].map(path => [path, statSync(join(root, 'dist', path)).size])),

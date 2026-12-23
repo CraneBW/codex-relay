@@ -1,8 +1,13 @@
 import net from 'node:net';
+import { checkRouteReady, checkUpgrade } from '../../src/context.mjs';
+import { runningStates } from '../../src/task-contract.mjs';
+import { decodeMethod } from '../../src/protocol.mjs';
 import { listTemplates } from '../../src/templates.mjs';
 import { conversationReceipt, deliveryReceipt } from '../../src/receipts.mjs';
 
 export function createRpcServer({ supervisor, store, notices, runtime, sockets, desktopRoute, terminal }) {
+  let mutations = 0;
+  const mutating = new Set(['dispatch','discuss','control','adopt']);
   return net.createServer(socket => {
     sockets.add(socket); socket.setEncoding('utf8');
     const active = new Map();
@@ -11,16 +16,38 @@ export function createRpcServer({ supervisor, store, notices, runtime, sockets, 
     socket.on('close', () => {
       sockets.delete(socket);
       for (const controller of active.values()) controller?.abort();
+      if (supervisor.upgrading === socket) {
+        supervisor.upgrading = null;
+        if (!supervisor.closing) supervisor.schedule();
+      }
     });
     async function respond({ id, method: wireMethod, args = {}, compact }, legacy) {
-      const method = typeof wireMethod === 'string' ? wireMethod.replace(/^v(?:[2-9]|1[0-3])\//, '') : wireMethod;
+      const method = decodeMethod(wireMethod);
       const controller = (method === 'board' && args?.revision || method === 'desktopWait') ? new AbortController() : null;
       active.set(id, controller);
       let response;
+      const mutation = mutating.has(method);
+      if (mutation) mutations++;
       try {
         let result;
         if (supervisor.closing) throw Error('反重力正在关闭，进度已保存。');
+        if (supervisor.upgrading && mutation) throw Error('Relay 正在切换后台，请稍后用原请求重试。');
         if (method === 'health') result = runtime;
+        else if (method === 'prepareUpgrade') {
+          // A dedicated installer connection pauses admission, never a running
+          // task. Losing the connection automatically releases the pause.
+          if (legacy || !checkUpgrade(args,runtime.buildId)) throw Error('后台切换请求未通过校验。');
+          if (supervisor.upgrading) throw Error('另一安装进程正在切换后台。');
+          if (mutations || supervisor.runs.size || supervisor.acceptances.size ||
+              store.schedulingTasks().some(t => runningStates.includes(t.status)))
+            throw Error('仍有活动任务或合并，已保留原后台。请等待完成后重试。');
+          supervisor.upgrading = socket;
+          result = { paused:true, buildId:runtime.buildId };
+        }
+        else if (method === 'routeReady' && !desktopRoute && !terminal) {
+          if (!checkRouteReady(args)) throw Error('回传地址未通过校验。');
+          result = { rescheduled:notices.routeReady(args.replyRoute) };
+        }
         else if (method === 'releaseInfo') result = { buildId: runtime.buildId, version: runtime.version };
         else if (method === 'dispatch') result = await supervisor.dispatch(args);
         else if (method === 'discuss') result = await supervisor.dispatch(args, true);
@@ -48,7 +75,7 @@ export function createRpcServer({ supervisor, store, notices, runtime, sockets, 
         const receipt = compact === true ? conversationReceipt(method, args, result) : result;
         response = receipt === result ? { result } : { result:receipt, compact:true };
       } catch (e) { response = { error: e.message, errorDetails: e.details }; }
-      finally { active.delete(id); }
+      finally { active.delete(id); if (mutation) mutations--; }
       if (socket.destroyed || socket.writableEnded) return;
       if (legacy) socket.end(JSON.stringify(response) + '\n');
       else socket.write(JSON.stringify({ id, ...response }) + '\n');

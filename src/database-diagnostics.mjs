@@ -1,4 +1,5 @@
 import { iterateRows } from './store-schema.mjs';
+import { FilePages } from './file-pages.mjs';
 
 // All released stores use SQLite user_version 0. These features distinguish their on-disk layouts.
 const tableColumns = {
@@ -6,14 +7,17 @@ const tableColumns = {
   notices: ['id', 'task_id', 'origin', 'status', 'delivered', 'attempts', 'retry_at'],
   discussion_messages: ['task_id', 'message_key', 'speaker', 'body', 'at'],
   task_diffs: ['id', 'diff', 'updated'],
+  task_outputs: ['task_id', 'reply_key', 'body'],
+  task_file_pages: ['task_id','page_index','files_key','body','digest'],
   conversation_adoptions: ['target', 'source', 'title', 'task_ids', 'history_ids'],
   adoption_choices: ['target', 'workspace', 'title_hash', 'source'],
 };
 const primaryKeys = {
   tasks: ['id'], notices: ['id'], discussion_messages: ['task_id', 'message_key'],
+  task_outputs:['task_id','reply_key'], task_file_pages:['task_id','page_index'],
   task_diffs: ['id'], conversation_adoptions: ['target'], adoption_choices: ['target', 'workspace', 'title_hash'],
 };
-const integerColumns = new Set(['delivered', 'attempts', 'retry_at', 'updated']);
+const integerColumns = new Set(['delivered', 'attempts', 'retry_at', 'updated','page_index']);
 const defaults = { delivered: '0', attempts: '0', retry_at: '0', actor: "'main'" };
 const noticeIndexes = [
   ['notices_by_task', 'task_id', ''],
@@ -41,7 +45,7 @@ function checkTable(db, name, expected) {
   if (columns.filter(column => column.pk).length !== primary.length)
     throw Error('主键列数量不符 ' + name);
   // Store inserts these two records positionally.
-  if (['tasks', 'task_diffs'].includes(name) && columns.map(c => c.name).join() !== expected.join())
+  if (['tasks', 'task_diffs','task_outputs'].includes(name) && columns.map(c => c.name).join() !== expected.join())
     throw Error('列顺序或数量不符 ' + name);
 }
 
@@ -65,11 +69,18 @@ function checkIndexes(db, requiredNoticeCount) {
 
 function checkRecords(db, tables) {
   const findNotice = db.prepare('SELECT task_id, status FROM notices WHERE id=?');
+  const pages = tables.includes('task_file_pages') && new FilePages(db);
+  const paged = new Set();
   for (const { id, origin, request_key, body } of iterateRows(db, 'SELECT id, origin, request_key, body FROM tasks')) {
     let task;
     try { task = JSON.parse(body); } catch { throw Error(`tasks.body JSON 损坏 · id=${id}`); }
     if (typeof id !== 'string' || task?.id !== id || task.origin !== origin || task.requestKey !== request_key)
       throw Error(`tasks.body 与 id、origin 或 request_key 不符 · id=${id}`);
+    if (task.filesKey || task.changedFilesTotal != null) {
+      if (!pages || !task.filesKey) throw Error('文件清单缺少索引或数据表 · id=' + id);
+      pages.full(task,true);
+      paged.add(id);
+    }
     if (!Array.isArray(task.events) || task.events.some(event => !event || typeof event !== 'object' || Array.isArray(event)))
       throw Error(`tasks.body.events 格式错误 · id=${id}`);
     if ((task.commands != null && !Array.isArray(task.commands)) || (task.dependsOn != null && !Array.isArray(task.dependsOn)))
@@ -83,7 +94,9 @@ function checkRecords(db, tables) {
         throw Error(`tasks.body.noticeId 与当前待处理通知不符 · id=${id}`);
     }
   }
-  for (const [name, key] of [['discussion_messages', 'task_id'], ['notices', 'task_id'], ['task_diffs', 'id']]) {
+  if (pages) for (const row of iterateRows(db,'SELECT DISTINCT task_id FROM task_file_pages'))
+    if (!paged.has(row.task_id)) throw Error('文件清单缺少关联任务 · id=' + row.task_id);
+  for (const [name, key] of [['discussion_messages', 'task_id'], ['notices', 'task_id'], ['task_diffs', 'id'], ['task_outputs','task_id']]) {
     if (!tables.includes(name)) continue;
     const orphan = db.prepare(`SELECT child.${key} AS id FROM ${name} child
       WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.id=child.${key}) LIMIT 1`).get();
@@ -145,6 +158,7 @@ export function inspectDatabase(db) {
     actors ? 'discussion-actors' : 'legacy';
   const tables = ['tasks', 'notices', 'discussion_messages'];
   if (diffs) tables.push('task_diffs');
+  for (const name of ['task_outputs','task_file_pages']) if (hasTable(name)) tables.push(name);
   if (adoptions) tables.push('conversation_adoptions');
   if (choices) tables.push('adoption_choices');
   for (const name of tables) {

@@ -21,5 +21,9 @@ export const checkContext = args => (args.replyRoute === undefined || validReply
     ? signPayload(contextKey, [args.origin, args.roots, 'desktop-reply', args.replyRoute, args.desktopReadOnly === true])
     : sign(args.origin, args.roots, args.replyRoute));
 export const checkAdoption = args => checkProof(args.adoptionProof, () => signAdoption(args.origin, args.roots, args.id));
+export const checkRouteReady = args => validReplyRoute(args.replyRoute) &&
+  checkProof(args.hostProof, () => signPayload(contextKey, ['route-ready', args.replyRoute]));
+export const checkUpgrade = (args,buildId) => !!buildId && args.buildId === buildId &&
+  checkProof(args.hostProof, () => signPayload(contextKey, ['prepare-upgrade', buildId]));
 export const checkConversationAdoption = args => checkProof(args.adoptionProof,
   () => signConversationAdoption(args.origin, args.roots, args.sourceTitle));

@@ -4,7 +4,11 @@ import { captureWorktreeDiff, createWorktree, mergeWorktree, removeWorktree, wor
 const inputKeys = ['id', 'title', 'cwd', 'worktree', 'repoRoot', 'worktreePath', 'worktreeBranch', 'baseCommit',
   'recoveryWorktree', 'noticeId', 'turnId', 'worktreeTarget', 'deliveryTree', 'worktreeAcceptance', 'mergeStatus', 'worktreeCleanedAt'];
 const resultKeys = ['worktreeTarget', 'deliveryTree', 'diff', 'diffTurnId', 'diffTruncated', 'changedFiles', 'worktreeReviewDelta'];
-const fields = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(object, key)).map(key => [key, object[key]]));
+function fields(object, keys) {
+  const result = Object.fromEntries(keys.filter(key => Object.hasOwn(object, key)).map(key => [key, object[key]]));
+  if (result.changedFiles) Object.assign(result, { filesKey:undefined, changedFilesTotal:undefined, fileTotals:undefined });
+  return result;
+}
 
 if (!isMainThread && workerData?.relayGitJob) {
   const { job, task } = workerData;

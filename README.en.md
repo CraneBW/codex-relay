@@ -4,6 +4,10 @@
 
 Codex Relay is an Antigravity plugin that lets the Antigravity agent delegate coding work to the Codex CLI and discuss plans with Astra, while you keep talking only to Antigravity. Describe a goal, add information, ask for progress or stop a task in the Antigravity conversation. Antigravity picks the model, invites Astra when a second opinion helps, handles blockers and reports the verified result back in the same conversation. Codex runs in the selected workspace on the execution host. When Codex delivers or gets stuck, the plugin wakes the conversation that dispatched the task, so you can keep chatting, switch projects or close the task panel in the meantime.
 
+**0.5.0** separates execution from conversation delivery. With a managed worker, closing Antigravity or DSH leaves the job running. Pending events wait for the original route. After an execution failure, reconcile the previous turn and its effects before requesting any remaining work.
+
+[Service lifecycle](docs/resilience.md) · [Upgrade](docs/release.md) · [Playbook](skills/codex-playbook/SKILL.md) · [Gemini desktop](integrations/gemini/README.md) · [Web extension v1](docs/gemini-web.md) · [Benchmarks](docs/relay-efficiency.md) · [Incident tests](docs/relay-incidents.md)
+
 ## Demo on macOS
 
 In an Antigravity conversation, the bug "the cart total ignores item quantity" is handed to Codex. Codex changes one line of `pricing.py` so the total adds price × quantity. Before the fix one test fails; afterwards all three pass. The side panel shows the commands Codex ran, their output and exit codes, and the result returns to the original conversation for acceptance.
@@ -27,7 +31,7 @@ node scripts/install.mjs
 
 The installer verifies every runtime entry point, stages the complete build and switches the plugin at `~/.gemini/config/plugins/codex-relay/` while the sidecar is stopped. It enables `codex-relay/events`, backs up `config.json` before editing it and preserves unmanaged files. A local edit to a managed file stops the upgrade. The receipt identifies the version, build ID and, for a clean packaged build, the source commit. If activation is pending, open the project or restart its sidecar and compare `relay_health` with the installed receipt. Use `node scripts/install.mjs --rollback` to restore the previous plugin payload.
 
-Open an Antigravity project and say something like "fix the login tests and tell me when they pass". Open the panel from **+ → Plugins → Codex tasks** in the side pane, or ask "open the Codex task panel". If the app was already running before installation and has not discovered the new sidecar, restart the desktop app; it starts and stops the sidecar. [Plugin docs](https://antigravity.google/docs/build-plugins/) · [Sidecar docs](https://antigravity.google/docs/sidecars)
+Open an Antigravity project and say something like "fix the login tests and tell me when they pass". Open the panel from **+ → Plugins → Codex tasks** in the side pane, or ask "open the Codex task panel". If the app was already running before installation and has not discovered the new sidecar, reopen the desktop app. Its sidecar manages conversation delivery. A managed worker uses launchd or user systemd. [Plugin docs](https://antigravity.google/docs/build-plugins/) · [Sidecar docs](https://antigravity.google/docs/sidecars)
 
 In a write-capable DSH conversation, explicitly authorized write tasks can use `permission: 'full'` on dispatch or resume. Use `permission: 'default'` on resume to restore the default sandbox and approvals. Read-only conversations and tasks retain their read-only scope.
 
@@ -37,11 +41,17 @@ Run `node scripts/install-cli.mjs` in the permanent release directory. It instal
 
 From a Gemini conversation with local terminal access, run `relay gemini "check the build"` in the selected project. Read-only is the default. Use `--write` for authorized changes. The command waits up to 300 seconds, opens the current review or acknowledges a blocker, and returns evidence and event-bound actions. Gemini checks the work and decides whether to accept, send a follow-up or ask the user. Follow every `readPages` key through a null `nextOffset`. Only `done` confirms acceptance. Results return through the calling terminal. After disconnection or timeout use `relay inbox` and `relay gemini --watch ID`. A closed chat cannot be woken through the terminal.
 
+For automatic delivery in Gemini Desktop on Arch, select the project and request dispatch. The shared MCP tools use a `gw-` key for Relay and `arch_media` for direct removable-media access. On macOS, connect the local Tasks folder and use the installed Gemini skill. Its `rm-` file queue forwards requests to registered Arch projects. The offline profile uses Sol and defaults to read-only. The 8-second checks only wake a conversation on a new blocked or review event. The web integration ships a v1 adapter and a read-only development example. A separate browser extension supplies transport and conversation binding, using `rw-` keys.
+
+Use `relay read ID --key REPLY_KEY --offset 0` for full replies and patches. Use `relay files ID --key FILES_KEY --offset 0` for file lists or `--all` to stream file pages as JSONL. Follow `nextOffset` until null. If `reconciliation` is present, check previous effects and the original turn via `relay recover ID --wait` before requesting only the remaining steps.
+
 For interactive use, start with `relay dispatch --wait "goal"`, then `relay reply ID`, `relay reply ID --wait "follow-up"`, `relay review ID --diff` and `relay accept ID --notice EVENT "verification evidence"`. See `relay --help` for templates, dependencies, discussions and control commands.
 
 ## Codex desktop
 
 Pass an absolute `cwd` for an additional mounted folder or an existing Git checkout registered under `$CODEX_HOME/worktrees/<id>/<project>` with a repository inside the mounted project. Subdirectory mounts keep their relative scope. Omit `worktree` for existing checkouts. Setting it to true creates a new copy.
+
+Both desktop installers also update the bundled `codex-playbook` skill. Reload a host that has cached older tools. Compare running and installed build IDs with `relay_health` and check the active skill via `skills/list`.
 
 
 Local project chats in both desktop clients support dispatch, read-only Astra discussions, waiting, review, follow-up, acceptance and the task panel. Review the Codex Relay hooks in Settings or run `/hooks` after installing or upgrading. Use `model: 'gpt-6.3-astra'` for Astra dispatch. New discussions prefer Astra 6.3 with `effort: 'max'`. Use the same task ID to follow up, optionally changing the effort. Plan mode permits only local read-only tasks.
@@ -87,11 +97,11 @@ dsh plugin --profile web add link:/absolute/path/to/codex-relay
 dsh web
 ```
 
-Click **Codex 任务** at the bottom of the sidebar or in a project conversation header to open the same read-only dashboard used in Antigravity. It shows task progress, deliverables, diffs, dependency graphs, and statistics. The plugin injects its usage guidance into DSH automatically. Dispatch, resume, and review from the originating conversation. DSH needs a logged-in Codex CLI. Tasks default to the conversation working directory. For SSH, provide a configured alias and an absolute target path. If you previously loaded Relay by absolute module path, remove the old `codex-relay` insertion from the Web profile's `cordis.patch.yml` after installing the package.
+Click **Codex 任务** at the bottom of the sidebar or in a project conversation header to open the same read-only dashboard used in Antigravity. It shows task progress, deliverables, diffs, dependency graphs, and statistics. The plugin injects its usage guidance into DSH automatically. Dispatch, resume, and review from the originating conversation. DSH needs a logged-in Codex CLI. Tasks default to the conversation working directory. For SSH, provide a configured alias and an absolute target path. If you previously loaded Relay by absolute module path, remove the old `codex-relay` insertion from the Web profile's `cordis.patch.yml` after installing the package. With the managed worker active, DSH can exit while execution continues. The original conversation receives pending notices after reconnection.
 
 To continue in another conversation, ask it to show previously dispatched tasks. If Relay finds multiple sources, select the named source. You can also explicitly take over specific tasks. Pending results and future notices follow the new owning conversation.
 
-The DSH queue lives under `$DSH_HOME/codex-relay` by default. Set the plugin's `config.stateDir` to distinct absolute directories for DSH processes that need independent queues. Exiting the DSH process saves progress. The next startup recovers the queue and resumes delivery when the original conversation is loaded.
+The DSH queue lives under `$DSH_HOME/codex-relay` by default. Set the plugin's `config.stateDir` to distinct absolute directories for DSH processes that need independent queues. DSH supports coding dispatch and review. Use a discussion-capable host to start an Astra discussion.
 
 ## Astra 6.3 persistent mode
 
@@ -103,13 +113,17 @@ Ask for “Astra 6.3 persistent mode” in a task or a read-only discussion. In 
 
 ## Reading full results
 
+Limits are in UTF-16 code units. Dispatch accepts 24,000 and ordinary control notes 10,000. The first discussion question, position and materials allow 6,000, 7,000 and 10,000 respectively. A single discussion follow-up, handover or acceptance note allows 64,000. Batch acceptance allows up to 10 items of 3,500 each.
+
+For more than 128 changes, `changedFilesPreview` marks a partial list. Use separate `relay_inspect` calls with the original id, `filesKey` and `filesOffset=0`. Keep that key and follow `nextOffset` until null. Check `changedFilesTotal` or navigate the list in the dashboard.
+
 Execution and discussion replies are retained in full. Read result.replyFile or use relay_inspect with the task ID, result.replyKey and replyOffset=0. Continue with nextOffset until null. Use diffReplyKey or worktreeReviewDelta.diffReplyKey for patches. Reopen the task if the patch changes. Legacy truncated patches require checking the original workspace.
 
 Long dependencies and native goals that exceed their inline budget are staged in private temporary files on the execution host. Read the entire file before proceeding. Report a blocker if it is unavailable.
 
 ## How tasks flow
 
-- Pass `goalMode: true` when the user requests Codex `/goal`. Put the objective and verification criteria in `goal`. Relay creates the native goal on the execution host, follows automatic turns, and returns the result to the owning conversation for acceptance. Follow-ups reuse the native session. Codex limits the objective, including upstream material, to 4,000 characters.
+- Pass `goalMode: true` when the user requests Codex `/goal`. Put the objective and verification criteria in `goal`. Relay creates the native goal on the execution host, follows automatic turns, and returns the result to the owning conversation for acceptance. Follow-ups reuse the native session. When the objective, marker and dependencies exceed the native 4,000-unit budget, Relay provides the full material in a private execution-host file.
 
 - CLI workers receive the task goal, constraints, verification criteria and relevant evidence. A follow-up reuses the session and sends the new request. Verification criteria supplied by task templates still reach the worker.
 - The owning conversation reviews results and handles blockers. Notices contain the task, current event, review entry point and remote location. Details are available on demand. Relay loads the discussion review guide when the owning conversation begins review, strips marked host instructions from forwarded task text and disables the Relay Desktop host plugin in local and SSH worker processes.
@@ -128,7 +142,7 @@ Long dependencies and native goals that exceed their inline budget are staged in
 - The task list, dependency graph and detail header show the current model, effort and session permission. Details include the goal, directory, current step and the last 5 commands with status, exit code and output.
 - A failed command is recorded as progress. Antigravity is woken when Codex reports that it cannot proceed, asks for help, or the turn ends abnormally. It can send Codex a new lead or take over the workspace, fix the problem and hand the task back to the same Codex session.
 - A timeout marks the task `blocked`, keeps recent output, releases its lock and slot, and notifies Antigravity.
-- Quitting the app saves progress and stops execution. On restart the original Codex session is resumed, the steps completed before the exit are checked, and the remaining work is scheduled.
+- Managed execution continues after the app exits. Pending notices wait for the original route. In inline mode the worker shares the host lifetime. If the worker, machine or SSH connection fails, inspect the original session and its effects before any follow-up. Respect `reconciliation` and pending write leases.
 
 ## Panel filters
 
@@ -176,7 +190,7 @@ An open result has a 15-minute processing deadline, configurable with `CODEX_REL
 
 After switching Antigravity accounts, open a new conversation in the project connected to the same Relay and say “Show the tasks I dispatched before”. If Relay identifies a unique source conversation, it transfers all of its unfinished tasks. If Relay asks you to choose a source, reply `Take over "Title"` using the displayed task title. Running tasks continue in their existing Codex sessions, and pending results go to the new conversation using their original event IDs. Finished tasks appear in the history. You can also explicitly select one task for transfer with `relay_adopt(id)`. Board browsing and ordinary status checks are read-only.
 
-Finished tasks (`done` or `cancelled`) older than the retention period are removed together with their discussion messages and notifications when the sidecar starts and every 6 hours afterwards. The default is 30 days; set `CODEX_RELAY_RETENTION_DAYS`, or `0` to keep everything. Finished upstreams that unfinished downstreams still depend on are kept.
+Finished tasks (`done` or `cancelled`) older than the retention period are removed together with their discussion messages and notifications when the sidecar starts and every 6 hours afterwards. The default is 30 days; set `CODEX_RELAY_RETENTION_DAYS`, or `0` to keep everything. Finished upstreams that unfinished downstreams still depend on are kept. Tasks awaiting a write or merge lease release are kept. Merged checkouts and their records are protected until archival succeeds. Archived and explicitly skipped checkouts still follow the retention policy.
 
 The panel uses Antigravity's MCP Apps side pane. The workspace and conversation are injected by a host hook, and the sidecar talks to the MCP server over a Unix socket accessible only to the current user.
 
@@ -202,7 +216,7 @@ The MCP server and panel are built into `dist/`. The sidecar and Codex protocol 
 
 `npm run doctor` checks Node.js, the Codex CLI, `agentapi`, the build manifest, the sidecar socket and lock, and SQLite readability, size, table row counts and prunable finished tasks. `npm run doctor -- --fix` safely repairs what it can: it rebuilds `dist/` when the manifest is stale and development dependencies are installed, and, while the sidecar is not running, removes a leftover socket file and prunes expired finished tasks before compacting the database. It never touches data while the sidecar holds its lock.
 
-`npm test` runs the unit tests and all simulated regressions with temporary directories and a fake Codex process. The unit tests cover the scheduler (write locks, concurrency, dependency graphs, state machine, discussion rules, recovery), the store (persistence, wait reasons, filters, retention), model and permission resolution, doctor repairs, installation and packaging. `python3 -B tests/probe.py` and `python3 -B tests/discussion.py` call the real coding model or Astra with your local Codex account.
+`npm test` runs unit tests, simulated regressions and Gemini adapter tests with temporary directories and a fake Codex process. The unit tests cover the scheduler (write locks, concurrency, dependency graphs, state machine, discussion rules, recovery), the store (persistence, wait reasons, filters, retention), model and permission resolution, doctor repairs, installation and packaging. `python3 -B tests/probe.py` and `python3 -B tests/discussion.py` call the real coding model or Astra with your local Codex account.
 
 ## Continuous integration and releases
 

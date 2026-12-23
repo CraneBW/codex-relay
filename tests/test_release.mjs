@@ -311,6 +311,40 @@ test('the previous release installs with its original receipt, upgrades, and rol
     check();
   });
 
+for (const prior of new Set([previousArchive,process.env.CODEX_RELAY_UPGRADE_ARCHIVE].filter(Boolean))) {
+  test('rollback expands live file lists for the previous reader ' + fingerprint(prior).slice(0,12), async t => {
+    const f = fixture(t);
+    const old = extract(prior, join(f.dir,'previous-reader'));
+    success(f.install(old));
+    const before = json(join(f.installed,receipt));
+    const verify = seedHistory(f);
+    const path = join(f.env.CODEX_RELAY_DATA,'tasks.sqlite');
+    const files = Array.from({ length:537 },(_,i)=>({path:'scope/文件-'+i,kind:'update',additions:i,deletions:0}));
+    const db = new DatabaseSync(path);
+    try {
+      db.prepare("UPDATE tasks SET body=json_set(body,'$.changedFiles',json(?))").run(JSON.stringify(files));
+    } finally { db.close(); }
+    const read = () => {
+      const d = new DatabaseSync(path,{readOnly:true});
+      try { return JSON.parse(d.prepare("SELECT body FROM tasks WHERE request_key='history'").get().body); }
+      finally { d.close(); }
+    };
+    for (let pass=0;pass<2;pass++) {
+      success(f.install());
+      checkReceipt(f.installed,f.source);
+      await withWorker(f.installed,f.env,()=>assert.equal(read().changedFilesTotal,files.length));
+      verify();
+      if (pass) break;
+      success(f.install(f.source,['--rollback']));
+      assert.deepEqual(json(join(f.installed,receipt)),before);
+      assert.deepEqual(read().changedFiles,files);
+      assert.equal(read().filesKey,undefined);
+      await withWorker(f.installed,f.env,()=>assert.deepEqual(read().changedFiles,files));
+      verify();
+    }
+  });
+}
+
 test('running MCP sessions from the previous release keep their own board during upgrade',
   { skip: !previousArchive }, async t => {
     const target = fixture(t), other = fixture(t);

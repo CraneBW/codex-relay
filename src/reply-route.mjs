@@ -70,6 +70,11 @@ export function currentReplyRoute() {
   const override = process.env.CODEX_RELAY_REPLY_ROUTE;
   if (validReplyRoute(override)) return override;
   // On Linux an SSH host and the desktop can manage separate language servers for the same Unix user.
+  if (process.platform === 'darwin' && (process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ||
+      process.env.ANTIGRAVITY_AGENTAPI_EXE || process.env.ANTIGRAVITY_LS_ADDRESS ||
+      process.env.ANTIGRAVITY_APP_DATA_DIR || !process.env.CODEX_RELAY_SOCKET_DIR &&
+      process.env.CODEX_RELAY_CONVERSATION_RECEIPTS === '1'))
+    return replyRouteFromServer('', ['--app_data_dir', process.env.ANTIGRAVITY_APP_DATA_DIR || 'antigravity']);
   if (process.platform !== 'linux') return undefined;
   let pid = process.ppid;
   for (let depth = 0; pid > 1 && depth < 16; depth++) {

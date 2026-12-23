@@ -248,7 +248,13 @@ export async function restoreRelay({ from, to, dryRun = false, socketDir = defau
     let schema, tasks, fields;
     try {
       ({ schema, tasks } = inspectSnapshot(db));
-      if (!isDeepStrictEqual(schema, manifest.database) ||
+      // v0.4.1 backed up task_outputs in the SQLite payload but omitted it
+      // from the count inventory. Accept that exact legacy representation.
+      const recorded = manifest.database;
+      const comparable = structuredClone(schema);
+      if (recorded?.counts && !Object.hasOwn(recorded.counts,'task_outputs') &&
+          !Object.hasOwn(schema.counts,'task_file_pages')) delete comparable.counts.task_outputs;
+      if (!isDeepStrictEqual(comparable, recorded) ||
           !isDeepStrictEqual(inventory(tasks), manifest.tasks) ||
           !isDeepStrictEqual(tasks.filter(t => active.has(t.status)).map(t => t.id), manifest.activeTaskIds))
         throw Error('Backup manifest differs from the database snapshot');

@@ -1,5 +1,13 @@
 # 面板首屏性能 Benchmark
 
+## 0.5.0 大清单与选中任务
+
+首屏和单项详情按用途分开。变更清单超过 128 项时，任务主记录只带 16 项预览、总数、键和统计。面板用 `filesKey` 和 `filesOffset` 取页，使用响应内的前后偏移翻页。文件页和补丁正文使用独立键。刷新中清单发生变化时重新定位，不能拼接两个版本。
+
+真实重历史样本中，最大任务含 152023 项。选中任务的返回从 20992254 B 降到 44417 B，读取完整清单的成本另计。首轮迁移、重新打开、单项查询和翻完所有页必须分开比较。运行 `python3 -B tests/bench_suite.py --output /tmp/relay-board --extended --browser --only board-residency,file-pages,browser`。macOS 的 WebKit 驱动与完整环境见 [复现步骤](resilience.md)。[回放数据与开销](relay-efficiency.md) 记录了转换成本。
+
+## 早期版本首屏基线
+
 看板首屏从两次查询降为一次，两版都另有一次 `relay_board` 入口计数。首屏流程的查询加 JSON 序列化中位耗时从 1.10478 ms 降至 0.46524 ms，累计返回从 234,717 B 降至 184,100 B。所选任务 Diff 未变的流式刷新从 183,934 B 降至 48,920 B。
 
 ## 查询、传输和构建

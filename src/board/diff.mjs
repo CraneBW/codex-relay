@@ -76,6 +76,7 @@ function splitDiff(value, roots) {
 }
 
 export const hasDiff = task => !!(task?.changedFiles?.length || task?.diff || task?.diffTruncated || task?.diffDeferred);
+export const needsFileData = task => !!(task?.diffDeferred || task?.filesKey && task.filesOffset === undefined);
 
 const parsedDiffs = new Map();
 const diffCacheLimit = 16;
@@ -84,14 +85,14 @@ export function diffFiles(task) {
   const key = task.id ?? task;
   const previous = parsedDiffs.get(key);
   if (previous) parsedDiffs.delete(key);
-  const { diff, cwd, worktreePath, changedFiles } = task;
-  if (previous && previous.diff === diff && previous.cwd === cwd && previous.worktreePath === worktreePath &&
+  const { diff, cwd, worktreePath, changedFiles, filesKey } = task;
+  if (previous && previous.filesKey === filesKey && previous.diff === diff && previous.cwd === cwd && previous.worktreePath === worktreePath &&
       sameView(previous.changedFiles, changedFiles)) {
     parsedDiffs.set(key, previous);
     return previous.files;
   }
   const files = parseFiles(task);
-  parsedDiffs.set(key, { diff, cwd, worktreePath, changedFiles, files });
+  parsedDiffs.set(key, { diff, cwd, worktreePath, changedFiles, filesKey, files });
   if (parsedDiffs.size > diffCacheLimit) parsedDiffs.delete(parsedDiffs.keys().next().value);
   return files;
 }
@@ -102,7 +103,7 @@ function parseFiles(task) {
   const files = new Map([...reported].map(([path, file]) => [path, { ...file, diff:'' }]));
   const blocks = splitDiff(task.diff || '', roots);
   for (const [index, block] of blocks.entries()) {
-    const solePath = blocks.length === 1 && reported.size === 1 && reported.keys().next().value;
+    const solePath = !task.filesKey && blocks.length === 1 && reported.size === 1 && reported.keys().next().value;
     const key = block.path || solePath || index;
     const existing = files.get(key);
     if (existing) {
@@ -111,12 +112,13 @@ function parseFiles(task) {
         existing.additions += block.additions;
         existing.deletions += block.deletions;
       }
-    } else files.set(key, block);
+    } else if (!task.filesKey) files.set(key, block);
   }
   return [...files.values()];
 }
 
 export function changeSummary(task) {
+  if (task.filesKey && task.fileTotals) return task.fileTotals;
   const files = task.changedFiles?.length ? task.changedFiles : diffFiles(task);
   return {
     count: files.filter(file => file.path).length,
@@ -239,10 +241,39 @@ function renderFile(file, id, key, state) {
   return block;
 }
 
-export function diffEntries(task, { state }) {
+export function diffEntries(task, { state, onFileWindow }) {
   const files = diffFiles(task);
   const truncated = !!task.diffTruncated;
   return [
+    ...(task.filesKey ? [['file-pages', [task.filesKey, task.filesOffset, task.filesNextOffset, task.diffKey, truncated], () => {
+      const nav = el('nav', null, 'file-pages');
+      nav.setAttribute('aria-label','改动文件分页');
+      const offset = task.filesOffset ?? 0;
+      const total = task.changedFilesTotal;
+      const buttonFor = (name, position) => {
+        const control = button(name);
+        control.disabled = position == null;
+        control.onclick = () => onFileWindow?.(task, position);
+        return control;
+      };
+      const target = el('input');
+      target.type = 'number'; target.min = '1'; target.max = String(total);
+      target.placeholder = '序号'; target.setAttribute('aria-label', '跳转到第几个文件');
+      const jump = button('跳转');
+      jump.onclick = () => {
+        const n = Number(target.value);
+        if (Number.isSafeInteger(n) && n > 0 && n <= total) onFileWindow?.(task, n - 1);
+      };
+      target.onkeydown = e => { if (e.key === 'Enter') jump.onclick(); };
+      nav.append(el('span', (offset+1) + '–' + (offset+files.length) + ' / ' + total),
+        buttonFor('上一页',task.filesPreviousOffset), buttonFor('下一页',task.filesNextOffset), target, jump);
+      if (task.diff) {
+        const reader = button(truncated ? '查看已保留的补丁' : '查看完整补丁');
+        reader.onclick = () => openReader('补丁',task.diff,true,paintReader);
+        nav.append(reader);
+      }
+      return nav;
+    }]] : []),
     ['diff-index', { files:files.map(({ diff, ...file }) => file), truncated }, data => {
       const root = el('section', null, 'content-block');
       root.append(el('h3', '改动文件'));

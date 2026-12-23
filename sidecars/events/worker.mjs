@@ -12,6 +12,7 @@ import { currentReplyRoute, installedLegacyReplyRoutes, isDesktopReplyRoute, isD
 import { startNoticeSender } from '../../src/notice-transport.mjs';
 import { lockDirectory, prepareSocketDirectory } from '../../src/ipc.mjs';
 import { createRpcServer } from './rpc.mjs';
+import { serviceName } from '../../src/worker-service.mjs';
 
 const pluginRoot = fileURLToPath(new URL('../../', import.meta.url));
 const runtime = runningRuntime(pluginRoot, 'worker');
@@ -19,9 +20,14 @@ process.umask(0o077);
 if (socketDir !== workerSocketDir) throw Error('套接字目录已由旧 worker 占用：' + socketDir + '。退出旧 worker 后重启会使用 ' + workerSocketDir);
 prepareSocketDirectory(socketDir);
 const terminal = process.env.CODEX_RELAY_TERMINAL === '1';
-const replyRoute = terminal ? undefined : currentReplyRoute();
+const managed = process.env.CODEX_RELAY_SERVICE;
+const replyRoute = terminal || managed ? undefined : currentReplyRoute();
 const desktopRoute = isDesktopReplyRoute(replyRoute);
 const antigravityRoute = replyRoute && !desktopRoute && !isDshReplyRoute(replyRoute);
+runtime.executionOwner = managed ? process.platform === 'darwin' ? 'launchd' : 'systemd' :
+  terminal ? 'terminal' : desktopRoute ? 'desktop' : 'inline';
+runtime.jobScopes = process.platform === 'linux' && process.env.CODEX_RELAY_JOB_SCOPES === '1';
+if (managed) runtime.service = serviceName(managed, dataDir, socketDir);
 const startup = new AbortController();
 const stopStartup = () => startup.abort();
 process.on('SIGTERM', stopStartup);
@@ -62,7 +68,7 @@ try {
 writeFileSync(contextKey, randomBytes(32), { mode: 0o600 });
 try { unlinkSync(socketPath); } catch (e) { if (e.code !== 'ENOENT') throw e; }
 const store = new Store(dataDir);
-if (antigravityRoute) {
+if (antigravityRoute || managed === 'ag') {
   const repaired = store.repairReplyRoutes(installedLegacyReplyRoutes(pluginRoot));
   if (repaired) console.error(`[codex-relay] 已修复 ${repaired} 项历史任务的回传地址`);
 }
@@ -74,7 +80,7 @@ const supervisor = new Supervisor(store);
 const desktopTransport = desktopRoute
   ? (await import(new URL('../../dist/desktop-notice.cjs', import.meta.url).href)).default.createDesktopNoticeSender(process.env.CODEX_RELAY_DESKTOP_SOCKET)
   : undefined;
-const notices = new Notices(store, { transport:desktopTransport, routeRequired:!!replyRoute ||
+const notices = new Notices(store, { transport:desktopTransport, routeRequired:!!replyRoute || !!managed ||
   process.platform === 'linux' && !!process.env.ANTIGRAVITY_LS_ADDRESS });
 // The terminal is a pull-only inbox. Never send its tasks to a chat host.
 if (terminal) notices.close();
@@ -119,4 +125,8 @@ process.off('SIGINT', stopStartup);
 await supervisor.recover();
 if (!terminal) notices.recover();
 prune();
-if (!quitting) server.listen(socketPath, () => { chmodSync(socketPath, 0o600); if (!terminal) notices.signal(); });
+if (!quitting) server.listen(socketPath, () => {
+  chmodSync(socketPath, 0o600);
+  if (!terminal) notices.signal();
+  supervisor.startMaintenance();
+});
