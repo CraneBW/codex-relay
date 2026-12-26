@@ -153,7 +153,8 @@ while :; do
   kill -0 "$cli" 2>/dev/null || break
 done
 exit "$status"`;
-    child = spawn('/bin/sh',['-c',guard,'codex-relay-guard-' + nonce,codex,...codexArgs],
+    const [profile,...args] = codexArgs;
+    child = spawn('/bin/sh',['-c',guard,'codex-relay-guard-' + nonce,'/bin/sh','-c',profile,'relay-profile',codex,...args],
       {cwd,detached:true,stdio:['pipe','pipe','pipe','pipe']});
     child.stdio[3].on('error',()=>{});
     if (!registeringChild(child.pid, nonce)) { child.stdio[3].end(); throw Error('目标机无法核实执行进程身份。'); }

@@ -67,6 +67,9 @@ def main():
     if opt.extended:
         add('parallel-60',python('lifecycle','--case','parallel','--rounds','60'))
         add('parallel-activity-12',python('lifecycle','--case','parallel','--rounds','12','--parallel-activity'))
+    add('shared-capacity',js('capacity'))
+    add('entry-transports', [*node,'--test','tests/test_entry.mjs'])
+    add('clean-context',python('clean_context',checkout=False))
     add('incidents',python('incidents',checkout=False))
     add('native-start',python('native_start','--threads','8','--rounds','5',checkout=False))
     add('prompt-wire',python('prompt_wire','--builtin-provider',*tok))
@@ -102,6 +105,7 @@ def main():
             add('native-'+case,python('lifecycle','--native','--case',case),True)
         add('native-paired',python('lifecycle','--native','--case','simple','--rounds','3','--compare-input-snapshots'),True)
         add('native-dependencies',python('native_dependencies',checkout=False),True)
+        add('native-peers',python('peers',checkout=False),True)
         add('native-goal',python('native_goal',checkout=False),True)
         if opt.user_service:
             add('native-host-loss',python('service','--user-service','--native','--modes','write',

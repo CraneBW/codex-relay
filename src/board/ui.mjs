@@ -135,6 +135,7 @@ export function plainPreview(value, limit = 125) {
 export function queueText(task) {
   if (!task.waitInfo) return '';
   const { kind, blockers = [] } = task.waitInfo;
+  if (task.waitInfo.scope === 'global') return '等待本机共享并发名额 · 上限 ' + task.waitInfo.limit;
   return [queueLabels[kind] || '等待启动', blockers.map(ref => ref.label).join('、')].filter(Boolean).join(' · ');
 }
 

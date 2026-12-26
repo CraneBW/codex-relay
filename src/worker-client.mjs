@@ -4,12 +4,12 @@ import { join } from 'node:path';
 import { conversationReceipt } from './receipts.mjs';
 import { encodeMethod, replayableRead } from './protocol.mjs';
 
-const disconnected = () => Error('任务进程连接已断开。');
+const disconnected = () => Object.assign(Error('任务进程连接已断开。'), {code:'ECONNRESET'});
 const frame = packet => JSON.stringify(packet) + '\n';
 
 function socketError(error) {
   return ['ENOENT', 'ECONNREFUSED'].includes(error.code)
-    ? Error('任务进程未连接。请启用 codex-relay/events 后台组件，并检查反重力能找到 node 和 codex。')
+    ? Object.assign(Error('任务进程未连接。请检查本机 Relay 后台和 node、codex 命令。'), {code:error.code})
     : error;
 }
 
@@ -37,8 +37,9 @@ export class WorkerClient {
   #index = 0;
   #closed = false;
 
-  constructor(path, pluginRoot) {
+  constructor(path, pluginRoot, { scoped = false } = {}) {
     this.path = path;
+    this.scoped = scoped;
     if (!pluginRoot) return;
     try {
       const metadata = JSON.parse(readFileSync(join(pluginRoot, '.codex-relay-release.json'), 'utf8'));
@@ -75,12 +76,12 @@ export class WorkerClient {
         finish(error);
       };
       const abort = () => cancel(Error('视图或请求已关闭。'));
-      const timer = setTimeout(() => cancel(Error('任务进程未及时响应。')), 40000);
+      const timer = setTimeout(() => cancel(Object.assign(Error('任务进程未及时响应。'), {code:'ETIMEDOUT'})), 40000);
       entry.finish = finish;
       entry.receive = response => {
         if (wireMethod !== method && response.error === '未知方法。')
-          finish(Error('后台组件仍在使用旧版。请重新连接或打开本次派单的反重力应用，再重试原任务。'));
-        else if (response.error) finish(Object.assign(Error(response.error), { details: response.errorDetails }));
+          finish(Error('后台组件仍在使用旧版。请先更新对应的 Relay 后台，再从原入口重试。'));
+        else if (response.error) finish(Object.assign(Error(response.error), { details:response.errorDetails, code:response.errorCode }));
         else {
           finish();
           resolve(compact && response.compact !== true ? conversationReceipt(method, args, response.result) : response.result);
@@ -114,7 +115,9 @@ export class WorkerClient {
     const connection = { socket, ready: false, pending: new Map() };
     // Managed clients must match the running generation before sending any calls.
     // Standalone and legacy clients keep their existing protocol negotiation.
-    const hello = this.buildId ? { method: 'releaseInfo' } : { method: 'board', args: { summaryOnly: true } };
+    // A project-bound entry must not fetch the entire worker's board just
+    // to negotiate the frame protocol.
+    const hello = this.buildId || this.scoped ? { method: 'releaseInfo' } : { method: 'board', args: { summaryOnly: true } };
     socket.once('connect', () => socket.write(frame({ id: 0, ...hello })));
     readFrames(socket, response => {
       if (connection.ready) {

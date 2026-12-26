@@ -312,7 +312,7 @@ test('the previous release installs with its original receipt, upgrades, and rol
   });
 
 for (const prior of new Set([previousArchive,process.env.CODEX_RELAY_UPGRADE_ARCHIVE].filter(Boolean))) {
-  test('rollback expands live file lists for the previous reader ' + fingerprint(prior).slice(0,12), async t => {
+  test('rollback preserves the full live file list for the previous reader ' + fingerprint(prior).slice(0,12), async t => {
     const f = fixture(t);
     const old = extract(prior, join(f.dir,'previous-reader'));
     success(f.install(old));
@@ -337,9 +337,23 @@ for (const prior of new Set([previousArchive,process.env.CODEX_RELAY_UPGRADE_ARC
       if (pass) break;
       success(f.install(f.source,['--rollback']));
       assert.deepEqual(json(join(f.installed,receipt)),before);
-      assert.deepEqual(read().changedFiles,files);
-      assert.equal(read().filesKey,undefined);
-      await withWorker(f.installed,f.env,()=>assert.deepEqual(read().changedFiles,files));
+      const pageReader = join(old,'src/file-pages.mjs');
+      const Pages = existsSync(pageReader) && (await import(pageReader)).FilePages;
+      const checkAllFiles = () => {
+        const task = read();
+        if (Pages) {
+          const d = new DatabaseSync(path,{readOnly:true});
+          try {
+            assert.equal(task.changedFilesTotal,files.length);
+            assert.deepEqual(new Pages(d).full(task),files);
+          } finally { d.close(); }
+        } else {
+          assert.deepEqual(task.changedFiles,files);
+          assert.equal(task.filesKey,undefined);
+        }
+      };
+      checkAllFiles();
+      await withWorker(f.installed,f.env,checkAllFiles);
       verify();
     }
   });

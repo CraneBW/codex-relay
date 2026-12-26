@@ -15,6 +15,7 @@ export function createRelayClient(exchange) {
   return Object.freeze({
     hello:()=>call('hello'),
     dispatch:(key,task)=>call('dispatch',{...task,key}),
+    messages:(key,after=0)=>call('messages',{key,after}),
     watch:key=>call('watch',{key}),
     pending:(cursor=0)=>call('pending',{cursor}),
     ack:(key,notice)=>call('ack',{key,notice}),

@@ -11,6 +11,8 @@
 
 桌面共用命令契约、正文限制和分页格式。Arch 在共享 MCP 配置中注册 Gemini 专用工具，反重力仍走原生插件。Mac 的 Gemini 沙箱只需访问文件，不必连接本机套接字。网页适配器不会启动监听器。开发样例和插件边界见 [网页接入说明](../../docs/gemini-web.md)。
 
+新建任务从独立空白线程开始，派单时写明约束和验收条件。本机终端和桌面后台共用 64 个执行名额。`relay ps` 看总览，`relay worktrees --check` 查副本。Arch 的 `relay_gemini` 在获准本机写入时可指定 `worktree:true`。网页 Terminal 的频道和工作树能力以 `hello` 为准。Mac 任务箱的网关与项目授权保持原范围。新宿主见[通用接入指南](../../docs/entrypoints.md)。
+
 ## 生成、检查和安装
 
 使用干净的源码或解压后的发行包，在根目录运行 `node scripts/check-dist.mjs`。使用源码时先执行 `npm ci` 和 `npm run build`。指定尚不存在的目标目录和本机私有配置文件。省略配置时使用 `profile.json` 中的示例项目。私有 profile 限定项目别名、相对路径、工具、资源和离线说明，保存在发行包外。

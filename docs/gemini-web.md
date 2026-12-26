@@ -70,8 +70,8 @@ const first = await relay.dispatch(key, task);
 
 | 客户端方法 | 宿主 action 与参数 | 语义 |
 | --- | --- | --- |
-| `hello()` | `hello`，空对象 | 返回 version、write、models、efforts、limits、actions、batch 等，界面按当次能力显示 |
-| `dispatch(key,task)` | `dispatch`，key、text、mode，可选 model、effort | 默认 read。write 另需本地授权。persistent 选 Astra 6.3，ultra 要核对 ultraModels |
+| `hello()` | `hello`，空对象 | 返回 version、write、models、efforts、limits、actions、batch、channels、worktrees 等，界面按当次能力显示 |
+| `dispatch(key,task)` | `dispatch`，key、text、mode，可选 model、effort、channel、worktree | 默认 read。write 另需本地授权。persistent 选 Astra 6.3，ultra 要核对 ultraModels |
 | `pending(cursor=0)` | `pending`，cursor | 返回 items 与 nextCursor，每批扫描最多 16 个未关闭绑定。每轮从 0 开始，空页仍按 nextCursor 读到 null |
 | `watch(key)` | `watch`，key | 打开任务当前回执。控制前必须先看该轮 |
 | `ack(key,notice)` | `ack`，key、notice | 只表示原对话已经收到该事件，停止其重复投递，不会验收 |
@@ -81,6 +81,8 @@ const first = await relay.dispatch(key, task);
 | `askUser(key,notice,text)` | `ask_user` | 等用户本人决定的具体问题 |
 | `followup(key,notice,text)` | `followup` | 同一任务补充证据、答复或剩余工作 |
 | `accept(key,notice,text)` | `accept` | 仅在 review 中提交实际验收依据，检查返回的 done |
+
+`Terminal` 的 `hello().channels` 为真时，同一对话的任务可传相同 `channel`（1–80 个 UTF-16 单元）。宿主按可信对话绑定隔离频道。用 `messages(key, after=0)` 读收发记录，按 `nextAfter` 读到 `hasMore=false`。消息只作证据。`hello().worktrees` 为真且 `mode:"write"` 才可传 `worktree:true`。`Bridge` 不提供这两项。新任务不会自动加载主对话、项目指令或个人记忆，派单时写明必要条件。
 
 正文按 UTF-16 单元计，JS 用 `text.length`。执行派单 24000，补充、提问和验收各 10000。禁止静默截断。`invalid_or_stale` 时核对绑定、字段和当前事件，`unavailable` 时保留原任务并退避。发送结果不明先 `watch`，重放派单须同 key、同项目、相同字段和值。控制超时先查状态，避免重复写入。
 

@@ -21,7 +21,7 @@ CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "gemini-des
 def queue(db):
     rows = db.execute("""SELECT request_key, id, json_extract(body,'$.noticeId'), json_extract(body,'$.status'),
        count(*) over(partition by request_key),json_extract(body,'$.handoffState')
-       FROM tasks WHERE request_key GLOB 'gw-*'""")
+       FROM tasks WHERE request_key GLOB 'gw-*' AND json_extract(body,'$.entry') IS NULL""")
     events = []
     for key, task, event, state, count, handoff in rows:
         if (

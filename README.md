@@ -4,6 +4,8 @@
 
 可从终端、Codex 桌面版或 Antigravity 发起任务。在 Antigravity 对话里描述目标、补充信息、询问进度或叫停任务。反重力自行选择执行模型、邀请 Astra 讨论、处理阻塞，并在原对话给出验收结果。Codex 在选定执行机的工作目录执行。Codex 交付或遇阻时，插件向原对话发送事件。平时可以继续聊天、切换项目或关闭任务面板。
 
+**0.6.0** 集中管理同一用户在本机的 64 个执行名额和新工作树。执行任务与讨论使用空白新线程，按需用 `channel` 交换证据。终端可直接派单和读取全文。新应用可通过 MCP、Node.js 或命令行接入，详见[入口接入指南](docs/entrypoints.md)。
+
 **0.5.0** 将执行后台和对话通知分开。系统托管生效时，退出反重力或 DSH 后，已派任务仍由用户服务执行。原会话恢复后再送回积压事件。若执行机或工作进程也中断，先核对原轮结果和已有变更，再决定剩余步骤。
 
 [后台和故障恢复](docs/resilience.md) · [安装与升级](docs/release.md) · [派单与验收示例](skills/codex-playbook/SKILL.md) · [Gemini 桌面配置](integrations/gemini/README.md) · [网页插件协议](docs/gemini-web.md) · [性能](docs/relay-efficiency.md) · [故障实测](docs/relay-incidents.md)
@@ -70,7 +72,7 @@ relay gemini --position "可能是边界条件" "请分析另一种解释"
 - **Mac Gemini**　连接本地 Tasks，启用 `arch-relay-sd`（Arch 派单与 SD 卡）技能，直接说“派单”。任务箱沿用 `rm-` 和本机已登记的 Arch 目标，默认只读，离线项目固定 Sol。助手在新的阻塞或待审事件出现时唤醒原对话。8 秒检查本身不发送消息。
 - **Gemini 网页**　提供 v1 适配接口与只读开发样例。扩展负责本机消息通道、项目选择和原对话绑定。它使用独立的 `rw-` 键，与桌面 MCP 并存。
 
-直接在终端使用时，常用流程如下。
+直接在终端用 `relay run --raw "任务"` 等回传，用 `relay watch ID` 跟进，用 `relay events --follow --json` 接收本目录待处理事件。`relay ps` 看全局并发与任务，`relay worktrees --check` 查副本和归档。以下为一笔派单的常用流程。
 
 ```sh
 relay dispatch --key inspect-1 --wait "读完说明并总结运行条件"
@@ -157,7 +159,8 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 - `relay_dispatch` 支持独立指定 `model` 和 `effort`，除持续模式自动选用 Astra 6.3 外，省略的参数按难度取默认值。例如只指定 `effort: low` 时，默认仍用 Sol。编码任务 `resume` 时也可以独立指定两项。给出 `difficulty` 时，省略的参数按新难度取默认值。省略 `difficulty` 时，省略的参数沿用上一轮。派单或续跑选 Astra 6.3 时传 `model: 'gpt-6.3-astra'`。可用档位为 `low`、`medium`、`high`、`xhigh`、`max`、`ultra`、`persistent`。Relay 也保留 `gpt-6.2-astra`。Terra 最高 `ultra`，Luna、Sol 和 Astra 6.2 最高 `max`。
 - 同目录只读任务可以并发，包括 Astra 讨论。工作目录互不包含的写任务也可并发。默认同一目录或上下级目录的共享写任务排队，面板展示排队原因及占锁任务。
 - Git 仓库内的 `relay_dispatch(mode: 'write', worktree: true)` 使用启动时 HEAD 建立独立工作树，同目录写任务可并发。待验收详情展示相对起始提交的 Diff。默认 `accept` 将任务结果以一个提交合入派单分支，并将任务副本移入保留目录。如果副本中有被 Git 忽略的文件、仅存在于暂存区的版本等独有数据，Relay 会保留原路径。可在任务详情中查看位置。冲突或会被覆盖的本地改动会阻止合并，并返回涉及文件和工作树路径供反重力处理。使用 `accept(mergeStrategy: 'skip')` 可只验收，副本保留至过期清理。交付会记录被审阅的 Git 树和派单分支。验收前切换分支，或修改任务副本，都需要处理面板提示后再验收。对耗时合并可传 `waitForMerge: false`，随后查询同一任务。自动合并需要 Git 2.38 或更新版本。
-- 后台组件默认同时运行最多 10 个 Codex 进程。通过环境变量 `CODEX_RELAY_MAX_CONCURRENT` 设置正整数上限。可运行的任务超出上限时，`waitInfo.kind` 为 `concurrency`，`blockers` 列出占用槽位的任务。进程退出后自动调度排队任务。
+- 同一用户在本机共用 64 个名额。`CODEX_RELAY_MAX_CONCURRENT` 可为单个后台设置更低的正整数上限。等待名额时 `waitInfo.kind` 为 `concurrency`。释放后自动调度。各后台仍保留自己的任务、回执和控制权。
+- 新派单与讨论不自动载入主对话、AGENTS.md、个人技能和记忆，必要约束要写入任务。续答保留原任务历史。给同一对话的任务指定相同 `channel` 才开启 `relay_peer`。用 `relay_inspect` 单传 `id` 和 `messagesAfter:0` 或 `relay messages ID --all` 查看收发记录。
 - `relay_dispatch` 和 `relay_discuss` 可以用同一对话内的 `graphId` 组成任务依赖图。`graphTitle` 设置任务群标题，`nodeLabel` 设置节点短名。先派独立节点，再以任务 UUID 或 `requestKey` 填写下游的 `dependsOn`。上游进入 `review` 后由反重力逐项验收，全部 `accept` 后下游自动参与调度。首次启动时会收到已验收上游的结论、证据与验收备注，讨论上游还会传递分歧与限制和已有的子代理交接纪要。单条结论、证据和验收备注分别最多传递 1200、1600 和 1000 字符，上游上下文合计最多 12000 字符。
 - `relay_control(action: 'cancel')` 默认只取消指定任务。传 `cascade: true` 会一并取消同一对话内仍处于 `queued` 的直接和间接下游，并记录取消原因。已结束的任务也可作为级联起点。
 - 用 `relay_discuss` 提供具体问题、初步判断和可核对的材料。新讨论默认 **Astra 6.3 / `max`**，优先使用 `max`。首轮可传 `effort` 换档。追问用 `relay_control(action: 'resume', effort: 'high', ...)`，省略模型和档位时沿用上一轮。旧讨论默认保留 Astra 6.2，显式传 `model: 'gpt-6.3-astra'` 可在原会话升级。讨论始终只读，交回后由原主对话审核。
@@ -181,7 +184,7 @@ node scripts/install-codex-desktop.mjs --codex /opt/codex-desktop/resources/code
 
 - **用量统计**。任务头部显示已有的执行耗时和总 token。「详细信息」及讨论的「详情与过程」显示输入、缓存命中和写入、输出、推理 token，以及各模型的用量和耗时。上下文窗口占比按累计 token 除以最近上报的窗口容量计算，表示累计用量相对于容量的比例。顶部「统计」读取 `board.stats.global` 和 `board.stats.filtered`，可按模型对照耗时和用量、按难度查看任务分布，统计覆盖分页前的全部匹配任务。依赖图头部显示所选任务群的统计。
 - **变更 Diff**。待验收和已完成任务的「概览」显示改动文件数及增删行数，点「查看变更 Diff」进入文件清单和着色补丁。每个文件可展开、折叠、复制或独立阅读。面板会提示 `diffTruncated`，Diff 正文最多保留 131,072 字符。
-- **独立 Worktree**。列表、任务头部和依赖图的徽章表示该任务使用 `worktree: true`。「详细信息」显示分支、路径、起始提交和合并状态。合并受阻时，「概览」显示错误及涉及文件，便于反重力处理后重新验收。工作树保存在 `CODEX_RELAY_DATA` 指定的数据目录的 `worktrees/` 下。
+- **独立 Worktree**。列表、任务头部和依赖图的徽章表示该任务使用 `worktree: true`。「详细信息」显示分支、路径、起始提交和合并状态。合并受阻时，「概览」显示错误及涉及文件，便于反重力处理后重新验收。新工作树统一保存在 `~/.local/state/codex-relay-hub/worktrees/`，旧工作树留在原位。
 - **超时诊断**。阻塞任务的「概览」显示无活动超时、命令无输出卡死或总耗时超时，以及阈值和已保留输出。派单和 `resume` 支持毫秒参数 `idleTimeoutMs`、`commandTimeoutMs` 和 `timeoutMs`。前两项默认取 `CODEX_RELAY_TURN_IDLE_MS`（30 分钟）和 `CODEX_RELAY_COMMAND_IDLE_MS`（10 分钟），设为 `0` 关闭对应检测。`timeoutMs` 为正整数，省略时沿用任务曾设的单轮上限，新任务默认无上限。
 - **任务模板**。点顶部「模板」复制短句到对话，例如「用 code-review 模板审查 src/」。内置 `fix-tests`、`add-tests`、`code-review` 和 `bugfix`。用 `relay_templates` 查询预设，用 `relay_dispatch(template, target)` 指定预设及可选任务范围。自定义或覆盖预设可写入 `~/.gemini/config/codex-relay-templates.json`。非空环境变量 `CODEX_RELAY_TEMPLATES` 优先读取，值为带 `id` 的 JSON 对象数组或以模板 ID 为键的对象。用相同 ID 覆盖内置字段。新模板提供 `name` 和 `goal`，也可设置 `title`、`description`、`promptHint`、默认派单参数，以及字符串数组 `aliases` 和 `acceptanceCriteria`。
 

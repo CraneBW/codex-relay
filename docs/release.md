@@ -3,8 +3,8 @@
 发布包内含可直接运行的插件。先核对下载文件的 SHA-256，再从解压目录运行安装器。以下命令同样适用于 macOS 和 Linux。
 
 ```sh
-shasum -a 256 -c codex-relay-v0.5.0.tar.gz.sha256
-tar -xzf codex-relay-v0.5.0.tar.gz
+shasum -a 256 -c codex-relay-v0.6.0.tar.gz.sha256
+tar -xzf codex-relay-v0.6.0.tar.gz
 cd codex-relay
 node scripts/install.mjs
 ```
@@ -26,19 +26,19 @@ node scripts/install.mjs
 | Gemini | 按 [适配说明](../integrations/gemini/README.md) 从同一构建准备，先目标端再发起端。保留目录、任务、授权、绑定和签收记录。核对共享配置、安装说明、应用内技能及辅助功能 |
 | 网页 | 按 [v1](gemini-web.md) 交付四个 SDK 文件和开发样例，先 `hello`，再使用隔离目录实测。与已有 MCP 并行 |
 
-[后台操作说明](resilience.md) 中的 `CODEX_RELAY_DATA` 和 `CODEX_RELAY_SOCKET_DIR` 只用于对应实例。使用 `status`、`stop`、`start` 时始终传同一对绝对路径。0.5.0 的运行协议为 14。CLI 与桌面安装器先暂存经过校验的固定运行目录，切换时暂停接单并等待新健康标识。运行目录在 macOS 的 `~/Library/Application Support/Codex Relay/releases` 或 Linux 的 `~/.local/share/codex-relay-runtime`。保留正在使用的路径。避免让用户服务长期依赖临时解压目录。
+[后台操作说明](resilience.md) 中的 `CODEX_RELAY_DATA` 和 `CODEX_RELAY_SOCKET_DIR` 只用于对应实例。使用 `status`、`stop`、`start` 时始终传同一对绝对路径。0.6.0 的运行协议为 15。各后台完成升级后，核对 `relay ps --json` 的在线来源和 `globalLimit=64`，再用 `relay worktrees --check` 查新旧工作树。旧后台不会占用共享名额，切换期间需控制新提交。CLI 与桌面安装器先暂存经过校验的固定运行目录，切换时暂停接单并等待新健康标识。运行目录在 macOS 的 `~/Library/Application Support/Codex Relay/releases` 或 Linux 的 `~/.local/share/codex-relay-runtime`。保留正在使用的路径。避免让用户服务长期依赖临时解压目录。
 
-随包检查 `rules/AGENTS.md`、`skills/codex-playbook/SKILL.md`、`src/discussion-review.md`、中英文说明和 `integrations/gemini`。已设置 `CODEX_RELAY_REVIEW_PROMPT` 或 `~/.gemini/config/codex-relay-review.md` 时同步其内容。应用内录入的技能、用户定制文件和当前宿主已缓存的提示需单独核对。
+随包检查[通用接入指南](entrypoints.md)、`rules/AGENTS.md`、`skills/codex-playbook/SKILL.md`、`src/discussion-review.md`、中英文说明和 `integrations/gemini`。已设置 `CODEX_RELAY_REVIEW_PROMPT` 或 `~/.gemini/config/codex-relay-review.md` 时同步其内容。应用内录入的技能、用户定制文件和当前宿主已缓存的提示需单独核对。
 
 ## 回退文件和任务数据
 
-先核对写入、停止对应的托管后台并退出 Antigravity，在 0.5.0 的解压目录运行以下命令。自定义实例应传入安装时的同一配置目录及环境变量。
+先核对写入、停止对应的托管后台并退出 Antigravity，在 0.6.0 的解压目录运行以下命令。自定义实例应传入安装时的同一配置目录及环境变量。
 
 ```sh
 node scripts/install.mjs --rollback
 ```
 
-遇到 `reconciliation` 要先核实写入，再回退到不识别该记录的版本。安装器在快照和锁保护下为旧读取器还原分页清单。其他入口要退回旧读取器时，先停该入口并备份，再在 0.5.0 运行 `node scripts/file-lists.mjs --data DIR --expand`。复核所有任务、回执和写锁后才启动旧端。
+遇到 `reconciliation` 要先核实写入，再回退到不识别该记录的版本。安装器在快照和锁保护下为旧读取器还原分页清单。其他入口要退回旧读取器时，先停该入口并备份，再在 0.6.0 运行 `node scripts/file-lists.mjs --data DIR --expand`。复核所有任务、回执和写锁后才启动旧端。
 
 回退会核对并恢复上一次切换前的插件，同时保留后续任务。安装器输出升级前的备份目录。目录中的 `backup.json` 记录旧载荷和任务数据库快照，`databases` 列出每份快照的文件名和原始路径。每份快照已经过 SQLite 完整性检查，备份清单也记录其 SHA-256。插件入口和 `plugins/.codex-relay-install` 下的版本目录、备份应一并保留。若旧安装原本就缺少受管文件，安装器会保存现场并在备份中标记，自动回退只接受完整的旧载荷。
 
@@ -54,7 +54,7 @@ node scripts/install.mjs --rollback
 npm ci
 npm run build
 npm run check:dist
-npm run package -- --tag v0.5.0
+npm run package -- --tag v0.6.0
 ```
 
 CI 在标签指向的提交上生成一次归档。Ubuntu 和 macOS 各用 Node.js 22.13.0 和 24 核对同一归档的 SHA-256，测试全新安装、从上一公开版本升级与回退，并检查重建产物。四项检查通过后，发布作业复核标签提交及摘要，再使用这份归档。

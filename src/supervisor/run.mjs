@@ -1,3 +1,4 @@
+import { dispatcherLabel } from '../reply-route.mjs';
 import { checkDesktopLink } from './dispatch.mjs';
 import { randomUUID } from 'node:crypto';
 import { Codex, discussionInstructions, discussionSchema, instructions, outcome, resultSchema } from '../codex.mjs';
@@ -7,6 +8,8 @@ import { recordDiff, recordFileChanges } from '../diffs.mjs';
 import { runWorktreeJob } from '../worktree-job.mjs';
 import { legacyWorktreePlan, planWorktree, worktreeCwd } from '../worktrees.mjs';
 import { executionText } from '../prompt-scope.mjs';
+import { cleanContext } from '../execution.mjs';
+import { configurePeer, peerCall } from '../peers.mjs';
 import { inputSnapshots } from '../task-inputs.mjs';
 import { canonicalPath, stoppedResult, taskPermission } from './task.mjs';
 import { birth, findOriginalTurn, hasRunMarker, holdWrite, recoveryAction } from './recovery.mjs';
@@ -21,7 +24,7 @@ export const execution = {
     const ended = new Promise(resolve => { end = resolve; });
     let closed;
     const run = { end, ended, closed: new Promise(resolve => { closed = resolve; }), final: '', rpc: null,
-      commandIds: new Set(), activeCommands: new Map(), fileChangeIds: new Set() };
+      peers:new AbortController(), commandIds: new Set(), activeCommands: new Map(), fileChangeIds: new Set() };
     // A completion can arrive during thread/resume or a paginated history read.
     if (t.recovering) run.completions = new Map();
     this.runs.set(t.id, run);
@@ -76,10 +79,11 @@ export const execution = {
       const model = t.model ??= sol;
       const { permission, sandbox, approvalPolicy } = taskPermission({}, t.mode, discussion, t);
       const opts = { cwd, model, approvalPolicy, sandbox,
-        config: { model_reasoning_effort: t.effort,
+        config: { ...cleanContext, model_reasoning_effort: t.effort,
           // A dotted override preserves the target's writable roots and temporary-directory policy.
           ...(sandbox === 'workspace-write' ? { 'sandbox_workspace_write.network_access': true } : {}) },
         developerInstructions: discussion ? discussionInstructions : instructions };
+      configurePeer(t,opts);
       if (!discussion && sandbox === 'read-only')
         opts.developerInstructions += '\nRead-only permits reading authorized project files. Relay manages session naming. ' +
           'For file checks, use the supplied input snapshot or read the requested file with a local tool. ' +
@@ -103,6 +107,13 @@ export const execution = {
       run.startingThread = !t.threadId;
       const data = await rpc.request(method, t.threadId ? { ...opts, threadId: t.threadId, excludeTurns: true } : { ...opts, ephemeral: false });
       run.startingThread = false;
+      // thread/started can precede the result. Never make an unverified thread
+      // resumable, and never send a first turn (or set /goal) on that thread.
+      if (!Array.isArray(data.instructionSources) || data.instructionSources.length)
+        throw Error('Codex 未能确认空指令来源。已停止发送任务，请核对 CLI 版本和隔离配置后重试。');
+      if (!run.resuming && (!data.thread?.id || !Array.isArray(data.thread.turns) || data.thread.turns.length ||
+          run.createdThread && data.thread.id !== run.createdThread))
+        throw Error('Codex 未返回空白的新会话，已停止发送任务。');
       if (t.threadId && t.threadId !== data.thread.id) throw Error('Codex 返回了不同的会话。原任务已保留。');
       t.threadId = data.thread.id;
       if (t.recoveryWorktree && canonicalPath(data.thread.cwd) !== cwd)
@@ -202,6 +213,7 @@ export const execution = {
           '检查错误后继续原任务。');
       }
     } finally {
+      run.peers.abort();
       clearWatchdogs(run);
       if (run.goalActive && !run.rpc.dead) {
         await Promise.race([
@@ -241,6 +253,7 @@ export const execution = {
         return;
       } finally {
         this.runs.delete(t.id);
+        this.store.hub?.release(t.id);
       }
       closed();
       this.schedule();
@@ -303,10 +316,13 @@ export const execution = {
 
   message(t, run, packet) {
     const { method, id, params:p = {} } = packet;
+    if (id != null && method === 'item/tool/call' && p.tool === 'relay_peer') {
+      void peerCall(this.store,t,run,packet);
+      return;
+    }
     if (p.threadId && t.threadId && p.threadId !== t.threadId) return;
     if (method === 'thread/started' && run.startingThread && !t.threadId && p.thread?.id) {
-      t.threadId = p.thread.id;
-      this.saveObservation(t, run);
+      run.createdThread = p.thread.id;
       return;
     }
     if (id != null) {
@@ -314,7 +330,7 @@ export const execution = {
       const detail = [p.reason, p.command, p.message, p.questions?.map(q =>
         [q.question, ...(q.options || []).map(o => typeof o === 'string' ? o : o.label)].join(' / ')).join('\n')].filter(Boolean).join('\n');
       if (!t.intent && !run.fallbackStop) this.markStop(t, 'native', stoppedResult('Codex 正在等待处理 ' + method, detail || method,
-        '反重力检查请求、解决阻塞，再向原会话交还处理结果。'));
+        '请由' + dispatcherLabel(t) + '检查请求、解决阻塞，再向原会话交还处理结果。'));
       void this.interrupt(t, run);
       const result = method.endsWith('requestApproval') && method.includes('/permissions/') ? { permissions: {} }
         : method.endsWith('requestApproval') ? { decision: 'cancel' }

@@ -43,7 +43,7 @@ def lookup(keys, db_path=DATA):
             json_extract(body,'$.mode'),json_extract(body,'$.threadId')
             FROM tasks WHERE request_key IN ("""
             + marks
-            + ")",
+            + ") AND json_extract(body,'$.entry') IS NULL",
             keys,
         )
         bound = {}
@@ -91,6 +91,14 @@ def build(req, key, task):
         mode = req.get("mode", "read")
         require(mode in ("read", "write") and (not task or mode == task.mode), "Mode mismatch")
         cmd = ["gemini", "--key", key, "--timeout", "0", "--mode", mode]
+        if "worktree" in req:
+            require(type(req["worktree"]) is bool and (not req["worktree"] or mode == "write"), "Worktree requires write")
+            if req["worktree"]:
+                cmd.append("--worktree")
+        if "channel" in req:
+            channel = req["channel"]
+            require(isinstance(channel, str) and re.fullmatch(r"web-[0-9a-f]{64}", channel), "Unbound channel")
+            cmd.extend(["--channel", channel])
         for field, values in [("model", CONTRACT["models"]), ("effort", CONTRACT["efforts"])]:
             if field in req:
                 require(req[field] in values, "Unsupported " + field)
@@ -99,6 +107,10 @@ def build(req, key, task):
     require(task, "Missing task")
     if action == "watch":
         return ["gemini", "--watch", task.id, "--timeout", "0"]
+    if action == "messages":
+        after = req.get("after", 0)
+        require(type(after) is int and 0 <= after < 2**53, "Invalid message cursor")
+        return ["messages", task.id, "--after", str(after)]
     if action in PAGES:
         return [action, task.id, *page_args(req)]
     require(action in CHANGES, "Unsupported action")

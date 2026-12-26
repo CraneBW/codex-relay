@@ -5,7 +5,7 @@ import { assertMergeSource, removeWorktree } from '../worktrees.mjs';
 import { releaseTarget, reserveTarget } from '../execution.mjs';
 import { stoppedResult, taskDraft } from './task.mjs';
 
-export const worktreeBlocked = error => stoppedResult('任务 Worktree 不可用。', error.message, '请反重力核对并恢复原 Worktree 后续跑。');
+export const worktreeBlocked = error => stoppedResult('任务 Worktree 不可用。', error.message, '请从原入口核对并恢复任务 Worktree 后续跑。');
 
 export const worktree = {
   cleanupFinishedWorktree(task) {
@@ -112,7 +112,7 @@ export const worktree = {
     try {
       const writers = this.store.writeOwners().filter(other => !other.host && (active.has(other.status) || other.status === 'host') &&
         (inside(task.repoRoot, other.cwd) || inside(other.cwd, task.repoRoot)));
-      if (writers.length) throw Object.assign(Error('主工作区有共享写任务正在执行或由反重力接手，请等写入停止后重新验收。'), { mergeStatus:'blocked' });
+      if (writers.length) throw Object.assign(Error('主工作区有共享写任务正在执行或由发起方接手，请等写入停止后重新验收。'), { mergeStatus:'blocked' });
       await reserveTarget(task.repoRoot, 'merge/' + task.id, operation.epoch);
       ({ result:commit } = await runWorktreeJob('merge', task));
     } catch (error) {

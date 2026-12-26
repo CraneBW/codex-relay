@@ -8,6 +8,8 @@ export function checkedInputFiles(files) {
     typeof file !== 'string' || file.length > maxInputPath || /[\\\p{Cc}]/u.test(file) ||
     file.split('/').some(part => !part || part === '.' || part === '..')))
     throw Error('inputFiles 最多指定 3 个工作目录内的相对文件路径。');
+  if (files.some(file => /(^|\/)(?:(?:agents(?:\.override)?|skill|claude|gemini|memory)\.md$|\.(?:codex|agents|claude|gemini)\/)/i.test(file)))
+    throw Error('首轮不预读指令、技能或记忆文件。请改用具体任务材料。');
   return [...new Set(files)];
 }
 

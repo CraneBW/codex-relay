@@ -96,7 +96,7 @@ rl.on('line', line => {
   if (process.env.RELAY_FIXTURE_RPC_LOG) require('node:fs').appendFileSync(process.env.RELAY_FIXTURE_RPC_LOG, method+'\\n');
   let result, error;
   if (method === 'initialize') result = {};
-  else if (method === 'thread/resume') result = { thread: { id: params.threadId, cwd: process.env.RELAY_FIXTURE_OLD_CWD } };
+  else if (method === 'thread/resume') result = { instructionSources:[], thread: { id: params.threadId, cwd: process.env.RELAY_FIXTURE_OLD_CWD } };
   else if (method === 'thread/read' && params.includeTurns === false) {
     if (params.threadId === 'thread-found') result = { thread: { id: params.threadId } };
     else error = { message: 'no rollout found for ' + params.threadId };
@@ -291,4 +291,36 @@ test('restore verifies every file page and retained long output, including 0.4.1
       assert(restored.db.prepare('SELECT body FROM task_outputs WHERE task_id=?').get(row.id).body.includes(evidence));
     } finally { restored.close(); }
   }
+});
+
+test('shared checkout and conversation-scoped messages round-trip to a private recovery root', t => {
+  const f = fixture(t);
+  const parent = f.env.CODEX_RELAY_HUB = join(f.root,'common');
+  mkdirSync(parent);
+  const central = join(parent,'worktrees');
+  git(f.repo,'init','-q');
+  writeFileSync(join(f.repo,'file'),'line 1\n');
+  git(f.repo,'add','file'); git(f.repo,'commit','-qm','base');
+  const store = new Store(f.data);
+  try {
+    const peer = {channel:'group',channelOwner:owner,room:'room-one'};
+    const first = record('source-one',f.repo,{...peer,worktree:true,repoRoot:f.repo,status:'review'});
+    planWorktree(first,central);
+    createWorktree(first);
+    writeFileSync(join(first.worktreePath,'file'),'saved changes\n');
+    store.persist(first,true);
+    const second = record('source-two',f.repo,{...peer,mode:'read'});
+    store.persist(second);
+    store.savePeerMessage(first,'send-one',second.id,'verified payload');
+    const backup = f.cli(0,'backup','--out',f.archive);
+    assert.equal(backup.worktrees.length,1);
+    assert.equal(backup.database.counts.peer_messages,1);
+    f.cli(0,...f.restore);
+    const copy = new Store(f.target);
+    try {
+      assert.equal(copy.tasks.get(first.id).worktreePath,join(f.target,'worktrees',first.id));
+      assert.equal(readFileSync(join(copy.tasks.get(first.id).worktreePath,'file'),'utf8'),'saved changes\n');
+      assert.equal(copy.db.prepare('SELECT text FROM peer_messages WHERE recipient=?').get(second.id).text,'verified payload');
+    } finally { copy.close(); }
+  } finally { store.close(); }
 });

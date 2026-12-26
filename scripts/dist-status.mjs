@@ -4,14 +4,14 @@ import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 
 import { dirname, join, normalize } from 'node:path';
 import { payload as geminiSources } from './gemini-payload.mjs';
 
-const outputs = ['dist/server.cjs', 'dist/dsh.mjs', 'dist/dsh-client.js', 'dist/desktop-notice.cjs', 'dist/board.html', 'dist/THIRD-PARTY-NOTICES.txt'];
+const outputs = ['dist/entry.cjs', 'dist/server.cjs', 'dist/dsh.mjs', 'dist/dsh-client.js', 'dist/desktop-notice.cjs', 'dist/board.html', 'dist/THIRD-PARTY-NOTICES.txt'];
 const buildManifest = 'dist/build-manifest.json';
 export const runtimeManifest = 'dist/runtime-manifest.json';
 export const provenanceName = 'release-provenance.json';
 const trees = ['rules', 'skills', 'sidecars', 'src', 'scripts', 'docs/demo'];
 const topFiles = ['plugin.json', 'cordis.patch.yml', 'mcp_config.json', 'hooks.json', 'package.json', 'package-lock.json', 'README.md', 'docs/release.md'];
 const extraFiles = new Set(['docs/board-performance.md', 'docs/relay-incidents.md', 'docs/relay-efficiency.md',
-  'docs/gemini-web.md', 'docs/resilience.md',
+  'docs/gemini-web.md', 'docs/resilience.md', 'docs/entrypoints.md',
   ...geminiSources.map(name => 'integrations/gemini/' + name)]);
 export const unbundledEntries = ['sidecars/events/host.mjs', 'sidecars/events/worker.mjs', 'scripts/context.mjs', 'scripts/handoff.mjs',
   'scripts/file-lists.mjs', 'scripts/managed-worker.mjs', 'scripts/service-runtime.mjs',
@@ -21,7 +21,7 @@ const required = [...topFiles, ...outputs, ...unbundledEntries, buildManifest, '
   'scripts/build.mjs', 'scripts/dist-status.mjs', 'scripts/install-transaction.mjs',
   'scripts/release-archive.py', 'src/discussion-review.md', 'src/target-runner.cjs'];
 const earlierRequired = required.filter(name => !['sidecars/events/host.mjs','scripts/managed-worker.mjs',
-  'scripts/file-lists.mjs','scripts/service-runtime.mjs'].includes(name));
+  'scripts/file-lists.mjs','scripts/service-runtime.mjs','dist/entry.cjs'].includes(name));
 const json = (root, name) => JSON.parse(readFileSync(join(root, name), 'utf8'));
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 export const fingerprint = file => digest(readFileSync(file));
@@ -140,7 +140,10 @@ function inspect(root, previousInstall = false) {
   const installed = existsSync(join(root, '.codex-relay-installed.json'));
   const earlier = previousInstall && installed && plainFile(root,'package.json') &&
     /^0\.4\.\d+$/.test(json(root,'package.json').version);
-  const mandatory = earlier ? earlierRequired : [...required, ...extraFiles];
+  const priorEntry = earlier || previousInstall && installed && plainFile(root,'package.json') &&
+    /^0\.5\.\d+$/.test(json(root,'package.json').version);
+  const generationFiles = names => priorEntry ? names.filter(name => !['dist/entry.cjs','docs/entrypoints.md'].includes(name)) : names;
+  const mandatory = earlier ? earlierRequired : generationFiles([...required, ...extraFiles]);
   const missing = [...mandatory, runtimeManifest].filter(name => !plainFile(root, name));
   if (missing.length) return { missing, changed: [] };
   const recorded = json(root, runtimeManifest);
@@ -171,7 +174,7 @@ function inspect(root, previousInstall = false) {
   checkHostEntries(root, files);
 
   const build = json(root, buildManifest);
-  const buildFiles = sorted(['package.json', 'package-lock.json', 'scripts/build.mjs', ...outputs,
+  const buildFiles = sorted(['package.json', 'package-lock.json', 'scripts/build.mjs', ...generationFiles(outputs),
     ...expected.filter(name => name.startsWith('src/'))]);
   const changed = sorted([...expected.filter(name => sealed[name] !== files[name]),
     ...buildFiles.filter(name => build[name] !== files[name]),

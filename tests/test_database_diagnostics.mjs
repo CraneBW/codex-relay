@@ -29,10 +29,10 @@ test('current and five preceding SQLite layouts are recognized with their histor
   const inspect = () => inspectDatabase(db);
   assert.deepEqual(inspect(), { schema: 'adoption-choices', userVersion: 0, counts: {
     adoption_choices: 0,
-    conversation_adoptions: 0, discussion_messages: 1, notices: 1, task_diffs: 0,
+    conversation_adoptions: 0, discussion_messages: 1, notices: 1, peer_messages:0, task_diffs: 0,
     task_file_pages: 0, task_outputs: 0, tasks: 1,
   } });
-  db.exec('DROP TABLE task_file_pages; DROP TABLE task_outputs; DROP INDEX tasks_by_request');
+  db.exec('DROP TABLE peer_messages; DROP TABLE task_file_pages; DROP TABLE task_outputs; DROP INDEX tasks_by_request');
   assert.deepEqual(inspect().counts, {adoption_choices:0,conversation_adoptions:0,
     discussion_messages:1,notices:1,task_diffs:0,tasks:1});
   db.exec('DROP TABLE adoption_choices; ALTER TABLE conversation_adoptions DROP COLUMN history_owners; ALTER TABLE conversation_adoptions DROP COLUMN workspace');

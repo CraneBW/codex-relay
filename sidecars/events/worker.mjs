@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { dataDir, dataLockName, socketDir, socketPath, workerSocketDir } from '../../src/paths.mjs';
+import { Hub } from '../../src/hub.mjs';
 import { Store } from '../../src/store.mjs';
 import { Supervisor } from '../../src/supervisor.mjs';
 import { Notices } from '../../src/notices.mjs';
@@ -67,7 +68,8 @@ try {
 }
 writeFileSync(contextKey, randomBytes(32), { mode: 0o600 });
 try { unlinkSync(socketPath); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-const store = new Store(dataDir);
+const role = terminal ? 'cli' : managed || (desktopRoute ? 'desktop' : isDshReplyRoute(replyRoute) ? 'dsh' : 'ag');
+const store = new Store(dataDir, new Hub(dataDir, role));
 if (antigravityRoute || managed === 'ag') {
   const repaired = store.repairReplyRoutes(installedLegacyReplyRoutes(pluginRoot));
   if (repaired) console.error(`[codex-relay] 已修复 ${repaired} 项历史任务的回传地址`);

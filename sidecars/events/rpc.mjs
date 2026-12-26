@@ -1,5 +1,6 @@
 import net from 'node:net';
 import { checkRouteReady, checkUpgrade } from '../../src/context.mjs';
+import { entryEvents } from '../../src/entry-events.mjs';
 import { runningStates } from '../../src/task-contract.mjs';
 import { decodeMethod } from '../../src/protocol.mjs';
 import { listTemplates } from '../../src/templates.mjs';
@@ -23,16 +24,17 @@ export function createRpcServer({ supervisor, store, notices, runtime, sockets, 
     });
     async function respond({ id, method: wireMethod, args = {}, compact }, legacy) {
       const method = decodeMethod(wireMethod);
-      const controller = (method === 'board' && args?.revision || method === 'desktopWait') ? new AbortController() : null;
+      const controller = (method === 'board' && args?.revision || method === 'desktopWait' || method === 'entryEvents') ? new AbortController() : null;
       active.set(id, controller);
       let response;
       const mutation = mutating.has(method);
       if (mutation) mutations++;
       try {
         let result;
-        if (supervisor.closing) throw Error('反重力正在关闭，进度已保存。');
+        if (supervisor.closing) throw Object.assign(Error('Relay 后台正在关闭，进度已保存。'),{ code:'ESHUTDOWN' });
         if (supervisor.upgrading && mutation) throw Error('Relay 正在切换后台，请稍后用原请求重试。');
-        if (method === 'health') result = runtime;
+        if (method === 'health') result = store.hub
+          ? { ...runtime, scheduler:{ ...store.hub.summary(), workerLimit:store.maxConcurrent } } : runtime;
         else if (method === 'prepareUpgrade') {
           // A dedicated installer connection pauses admission, never a running
           // task. Losing the connection automatically releases the pause.
@@ -56,13 +58,16 @@ export function createRpcServer({ supervisor, store, notices, runtime, sockets, 
         else if (method === 'inspect') result = supervisor.inspect(args);
         else if (method === 'handoffStop' && !desktopRoute) result = notices.onStop(args);
         else if (method === 'desktopInbox' && desktopRoute) result = notices.desktopInbox(args);
+        else if (method === 'entryEvents' && terminal) result = await entryEvents(store,args,controller.signal);
         else if (method === 'desktopWait' && (desktopRoute || terminal)) {
+          const progress = terminal && typeof args.progressAfter === 'string';
           const deadline = AbortSignal.timeout(18000);
           const signal = AbortSignal.any([controller.signal, deadline]);
           for (;;) {
             result = supervisor.inspect({ ...args, include:[] });
             if (signal.aborted || !['queued','starting','running','stopping'].includes(result.status)) break;
-            await store.waitTask(args.id, signal);
+            if (progress && args.progressAfter !== result.updated) break;
+            await store.waitTask(args.id, signal, progress);
           }
         }
         else if (method === 'templates') result = { templates: listTemplates() };
@@ -74,7 +79,10 @@ export function createRpcServer({ supervisor, store, notices, runtime, sockets, 
         result = deliveryReceipt(method, args, result);
         const receipt = compact === true ? conversationReceipt(method, args, result) : result;
         response = receipt === result ? { result } : { result:receipt, compact:true };
-      } catch (e) { response = { error: e.message, errorDetails: e.details }; }
+      } catch (e) {
+        response = { error:e.message, errorDetails:e.details };
+        if (e.code === 'ESHUTDOWN') response.errorCode = e.code;
+      }
       finally { active.delete(id); if (mutation) mutations--; }
       if (socket.destroyed || socket.writableEnded) return;
       if (legacy) socket.end(JSON.stringify(response) + '\n');

@@ -3,7 +3,7 @@ import { pendingStates } from './task-contract.mjs';
 
 const active = new Set(pendingStates);
 const identity = ['id', 'status', 'noticeId', 'threadId'];
-const execution = ['title', 'host', 'executionCwd', 'sessionName', 'mode', 'model', 'effort',
+const execution = ['title', 'entry', 'channel', 'host', 'executionCwd', 'sessionName', 'mode', 'model', 'effort',
   'permission', 'sandbox', 'approvalPolicy', 'goalMode', 'reconciliation'];
 const queuedFields = [...identity, ...execution, 'current', 'waitInfo', 'schedulingError',
   'worktree', 'worktreePath', 'worktreeBranch', 'notifyGroup', 'delegateOrigin', 'awaitingDelegate'];

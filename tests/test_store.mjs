@@ -193,14 +193,14 @@ test('discussion conclusion comes from the completed round and retains the actor
   assert.deepEqual([closing.actor, closing.body], ['subagent', '子代理的意见']);
 });
 
-test('Store defaults to 10 concurrent tasks when CODEX_RELAY_MAX_CONCURRENT is unset', t => {
+test('Store defaults to 64 concurrent tasks when CODEX_RELAY_MAX_CONCURRENT is unset', t => {
   const previous = process.env.CODEX_RELAY_MAX_CONCURRENT;
   delete process.env.CODEX_RELAY_MAX_CONCURRENT;
   t.after(() => {
     if (previous === undefined) delete process.env.CODEX_RELAY_MAX_CONCURRENT;
     else process.env.CODEX_RELAY_MAX_CONCURRENT = previous;
   });
-  assert.equal(fixture(t).open().maxConcurrent, 10);
+  assert.equal(fixture(t).open().maxConcurrent, 64);
 });
 
 test('persist rolls back in-memory notice fields when the write fails', t => {

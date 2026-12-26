@@ -10,6 +10,7 @@ class MCP(ProbeMCP):
             args = {**args, "include": ["full"]}
         return super().call(name, args)
 
+ENV["CODEX_HOME"]=str(TEMP/"fake-home")
 ENV["CODEX_RELAY_CODEX"]=str(Path(__file__).parent.resolve()/"fake_codex.py")
 REVIEW_FILE = TEMP / 'review-instructions.md'
 REVIEW_READS = TEMP / 'review-reads.log'
@@ -1548,7 +1549,7 @@ def check_worktree_parallel_merge(m):
     for view in views:
         assert view['worktree'] and not view['holdsWriteLock'] and view['baseCommit'] == base
         assert view['repoRoot'] == str(repo) and view['worktreeSubdir'] == 'sub'
-        assert Path(view['worktreePath']).parent == TEMP / 'state' / 'worktrees'
+        assert Path(view['worktreePath']).parent == TEMP / 'hub' / 'worktrees'
         assert_worktree_cwd(view, 'sub')
     paths = [Path(view['worktreePath']) for view in views]
     assert paths[0] != paths[1] and views[0]['worktreeBranch'] != views[1]['worktreeBranch']
@@ -1723,7 +1724,7 @@ def check_stale_worker(entrypoint='dist/server.cjs'):
         rejected(lambda: m.call('relay_dispatch', {'requestKey':'stale','title':'stale','goal':'QUICK',
             'host':'fixture-arch', 'cwd':str(PROJECT)}), '仍在使用旧版')
         assert requests[0]['method'] == 'board' and requests[0]['args']['summaryOnly']
-        assert requests[1]['method'] == 'v2/dispatch' and 'id' not in requests[1]
+        assert requests[1]['method'] == 'v15/dispatch' and 'id' not in requests[1]
         rejected(lambda: m.call('relay_adopt', {'scope': 'conversation'}), '仍在使用旧版')
         assert requests[2]['method'] == 'board' and requests[2]['args']['summaryOnly']
         assert requests[3]['method'] not in ('adopt', 'v2/adopt', 'v3/adopt', 'v4/adopt')
@@ -1757,6 +1758,12 @@ def check_native_goal(m):
 
 
 def check_execution_prompt(m):
+    from benchmark_lifecycle import check_marker
+    assert check_marker("MARK_01", "MARK_01；文件 input.txt") == (True, None)
+    assert check_marker("MARK_01", "MA\u200bRK_01") == (False, {
+        "reason": "unexpected-format-control", "controls": ["U+200B"]})
+    for wrong in ("MARK_010", "XMARK_01", "mark_01", "MARK-01"):
+        assert not check_marker("MARK_01", wrong)[0]
     reads = REVIEW_READS.read_text()
     private = '<codex-relay-host-guide>HOST_ONLY\n<codex-relay-main-review>REVIEW_ONLY</codex-relay-main-review>\n</codex-relay-host-guide>'
     goal = '核对输入顺序。通过条件：记录 A、B 的输出。'
@@ -1769,7 +1776,11 @@ def check_execution_prompt(m):
     def check_turn(turn, wanted):
         prompt = turn['items'][0]['content'][0]['text'].split('\n', 1)[1]
         assert prompt == wanted, prompt
-        assert turn['rpcThread']['args'] == ['app-server', '--listen', 'stdio://', '-c', flag]
+        args = turn['rpcThread']['args']
+        assert args[:5] == ['app-server', '--listen', 'stdio://', '-c', flag]
+        assert 'project_doc_max_bytes=0' in args and 'skills.include_instructions=false' in args
+        assert 'features.memories=false' in args and 'features.hooks=false' in args
+        assert args[-1].endswith('/relay-profile-v1/relay-base-v1.md')
         instructions = turn['rpcThread']['developerInstructions']
         assert not any(text in instructions for text in ('relay_inspect', 'relay_control', 'HOST_ONLY', 'REVIEW_ONLY'))
 

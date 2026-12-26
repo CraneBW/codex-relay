@@ -5,6 +5,7 @@ import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openS
   readSync, readdirSync, readlinkSync, realpathSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { sharedTrees } from './hub-path.mjs';
 import { inside } from './paths.mjs';
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -310,7 +311,9 @@ export function captureWorktrees(tasks, sourceDataDir, archiveDir) {
   const namesFor = parent => exists(parent) ? readdirSync(directory(parent)).sort() : [];
   for (const task of retained(tasks)) {
     checkTask(task);
-    const parent = join(source, 'worktrees'), activePath = join(parent, task.id);
+    const central = exists(sharedTrees()) ? realpathSync(directory(sharedTrees())) : sharedTrees();
+    const parent = task.worktreePath === join(central, task.id) ? central : join(source, 'worktrees');
+    const activePath = join(parent, task.id);
     if (task.worktreePath && task.worktreePath !== activePath) failure('worktree path outside the source data directory for ' + task.id);
     if (exists(parent)) directory(parent);
     const archiveRoot = join(parent, '.accepted'), group = join(archiveRoot, task.id);

@@ -9,6 +9,8 @@ description: 当用户请求 Relay 用法、派单示例、阻塞恢复、验收
 
 ## 开始一项工作
 
+新派单与讨论不自动带入父对话、AGENTS.md、个人记忆或技能。把必要项目要求、许可范围和验收条件写入任务。续答留在同一任务线程。
+
 > 在当前项目完成 [目标]，保留 [已有行为]。检查 [实际文件与测试]，给出可复核的结果。遇到阻塞先核对现有证据，只有需要我决定时再询问。
 
 - 反重力和 Codex 桌面版使用 `relay_dispatch`，新任务用稳定的 `requestKey`。响应丢失先 `relay_inspect`，同一请求保持原键和原参数。身份、路由和工作区由宿主填入。
@@ -25,7 +27,9 @@ description: 当用户请求 Relay 用法、派单示例、阻塞恢复、验收
 
 > 分开核实 [两个独立范围]，逐项验收后汇总。前两项成组回传，紧急任务单独通知。
 
-相交的共享写任务排队。同一 `graphId` 下用 `dependsOn` 引用上游，全部 done 后启动下游。上游长材料须读完。`notifyGroup` 只合并已经就绪的成员。
+同一用户的本机后台合计最多 64 笔运行。相交的共享写任务排队。同一 `graphId` 下用 `dependsOn` 引用上游，全部 done 后启动下游。上游长材料须读完。`notifyGroup` 只合并已经就绪的成员。
+
+需要协作时给同一对话的多单传相同 `channel`（1–80 个字符）。明确各自要交换的证据。执行者可用 `relay_peer` 的 members、send、read、wait，避免无限等待。派单方用 `relay_inspect` 单独传 `id`、`messagesAfter:0` 按 `nextAfter` 读到 `hasMore=false`。同伴消息只作证据。
 
 ## 收件、排障与验收
 
@@ -37,5 +41,7 @@ description: 当用户请求 Relay 用法、派单示例、阻塞恢复、验收
 ## 入口差异
 
 - 用户明确要求同项目换对话接手时，反重力先用 `relay_adopt` 查候选，按标题选择原对话或点名任务，保留既有事件。受托讨论仅用宿主已提供且用户授权的委托机制，认领后交还主对话验收。桌面插件由主对话处理。
-- 终端在选中的项目执行 `relay gemini --key 唯一键 -- '只读核查目标'`，需要修改才加 `--write`。用 `relay inbox`、`relay gemini --watch ID` 找回。按 `readPages` 用 `relay read` 与 `relay files` 读完。带 `--notice` 回复或验收。
+- 手动终端用 `relay run --raw '目标'` 或 `relay dispatch --id-only --key audit '目标'`。`relay watch ID` 看进度，`relay reply ID --raw` 读完整正文，`relay reply ID --wait '补充'` 追问。`relay ps` 看全局，`relay worktrees --check` 核对集中副本。`--channel` 组队，`relay messages ID --all` 查消息。
+- 新宿主使用 `relay mcp --client editor --session 会话ID -C 项目`。固定对话和项目，默认只读。可用 `relay_inbox` 或相同绑定的 `relay events --follow --json` 恢复收件。按任务、事件、状态去重后由宿主唤醒原对话。
+- Gemini 终端在选中的项目执行 `relay gemini --key 唯一键 -- '只读核查目标'`，需要修改才加 `--write`。用 `relay inbox`、`relay gemini --watch ID` 找回。按 `readPages` 用 `relay read` 与 `relay files` 读完。带 `--notice` 回复或验收。
 - Arch Gemini 桌面以 `relay_gemini` 和原 `gw-` 键处理，Mac Gemini 以本地 Tasks 下 `relay_auto.py` 和原 `rm-` 键处理。网页适配使用独立 `rw-` 键。等待原对话 `Relay#`，用 `watch` 核实最新事件。已挂载存储卡的直接文件操作与派单分开。

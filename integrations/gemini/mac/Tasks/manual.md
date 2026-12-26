@@ -2,6 +2,8 @@
 
 ## 直接在 Gemini 说派单
 
+把必要的项目条件写进任务，新线程不自动带入父对话、AGENTS.md、记忆或技能。文件任务箱继续使用登记的项目与模型权限。
+
 选择本地 Tasks 文件夹。说“派单”，再说目标、允许操作的文件、限制和验收条件。Gemini 整理要求后从原会话工作目录执行一次 `python3 "Tasks/relay_auto.py" start --project __OFFLINE_ALIAS__ -- '任务正文'`。其中 Tasks 换成已连接的绝对路径。默认只读，只有明确授权修改时在 `--` 前加 `--write`。`--project demo` 始终只读。离线项目使用 Sol。系统不会根据提示词把只读升级为可写。
 
 `submitted` 后记录完整 `rm-` 编号，等原对话的 `Relay#` 事件。`binding_required` 按 `next` 绑定当前会话，不重复派单。说明和实际命令见同目录 `自动回执.md`。用 `watch` 核对 `noticeId`，按 `readPages` 读完正文、补丁和改动文件。遇到 `reconciliation` 先查清已有变更和外部结果，`followup` 只处理剩余工作。补充会产生新的离线执行轮次，必须包含完整要求。独立验收通过才 `accept`，以 `done` 为准。不得更改回执、扩大授权或替用户确认。

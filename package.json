@@ -1,6 +1,6 @@
 {
   "name": "codex-relay",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -35,6 +35,7 @@
   "description": "Codex Relay dispatch tools and task dashboard",
   "exports": {
     ".": "./dist/dsh.mjs",
+    "./entry": "./src/entry-client.mjs",
     "./client": "./dist/dsh-client.js",
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml"

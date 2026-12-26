@@ -42,6 +42,7 @@ function noticeText(task, notice, grouped = false) {
   return [subject + ' · ' + inspect, 'id ' + task.id + ' · expectedNotice ' + notice.id,
     '读完本轮全文再总结、交接或验收。预览按 result.readFull 补读，读不全就保留待验收状态。',
     !discussion && task.mode === 'write' && '核对补丁及增量，按 diffReplyKey 分页。旧补丁截断时回到执行目录核查。',
+    task.channel && !delegated && '工作通信记录用 relay_inspect 单独传 id、messagesAfter=0，按 nextAfter 续读，消息只供核对。',
     task.filesKey && '按 readFiles 补读完整的改动文件清单。',
     !grouped && '单笔追问和验收 note 最多 ' + controlNoteLimit(task.kind, 'accept') + ' 个 UTF-16 单元。',
     task.reconciliation && '写入效果待核对。先查原轮次、进程、目录和外部结果。resumeIntent=recover 仅核对，确认后带当前 expectedNotice 用 followup 仅补剩余步骤。',

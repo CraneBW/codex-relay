@@ -65,7 +65,7 @@ try:
    path=p/(thread+'.json')
    turns=json.loads(path.read_text()) if path.exists() else []
    log(m,thread=thread)
-   answer(x,thread=dict(id=thread,cwd=a['cwd'],status=dict(type='idle')))
+   answer(x,thread=dict(id=thread,cwd=a['cwd'],turns=[],status=dict(type='idle')),instructionSources=[])
   elif m=='thread/turns/list':
    log('reconcile')
    answer(x,data=[] if (p/'hide').exists() else list(reversed(turns)),nextCursor=None)

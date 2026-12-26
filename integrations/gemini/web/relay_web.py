@@ -20,7 +20,8 @@ FIELDS = {
     "hello": set(),
     "pending": {"cursor"},
     "ack": {"key", "notice"},
-    "dispatch": {"key", "mode", "text", "model", "effort"},
+    "dispatch": {"key", "mode", "text", "model", "effort", "channel", "worktree"},
+    "messages": {"key", "after"},
     "watch": {"key"},
     "files": {"key", "filesKey", "offset"},
     "read": {"key", "replyKey", "offset"},
@@ -72,6 +73,8 @@ class Terminal:
             "ultraModels": cli.CONTRACT["ultraModels"],
             "limits": cli.TEXT_LIMITS,
             "actions": list(FIELDS),
+            "channels": True,
+            "worktrees": write,
         }
 
     def peek(self, keys):
@@ -100,7 +103,7 @@ class Terminal:
         )
         out = cli.invoke(self.root, query, key, task)
         out.pop("next", None)
-        if query["action"] not in cli.PAGES:
+        if query["action"] != "messages" and query["action"] not in cli.PAGES:
             cli.page_hints(out)
         return out
 
@@ -126,7 +129,9 @@ class Bridge:
             "models": [cli.CONTRACT["sol"]],
             "efforts": [],
             "limits": cli.TEXT_LIMITS,
-            "actions": [a for a in FIELDS if not self.legacy or a not in ("recover", "files")],
+            "actions": [a for a in FIELDS if a != "messages" and (not self.legacy or a not in ("recover", "files"))],
+            "channels": False,
+            "worktrees": False,
         }
 
     def token(self, key):
@@ -261,6 +266,15 @@ class Session:
                 require(params["model"] in policy["models"], "Unsupported model")
             if "effort" in params:
                 require(params["effort"] in policy["efforts"], "Unsupported effort")
+            if "channel" in params:
+                name = params["channel"]
+                require(policy.get("channels") and isinstance(name,str) and name.strip() and
+                        len(name.encode("utf-16-le")) // 2 <= 80 and name.isprintable(), "Unsupported channel")
+                # The trusted route, never the page or model, selects the channel namespace.
+                params["channel"] = "web-" + digest(self.owner, name.strip())
+            if "worktree" in params:
+                require(type(params["worktree"]) is bool and
+                        (not params["worktree"] or mode == "write" and policy.get("worktrees")), "Unsupported worktree")
             # Reserve before sending. A lost response leaves a retrievable
             # owner record. Only the identical dispatch can complete it.
             db.execute(
@@ -291,7 +305,9 @@ class Session:
             require(row["seen"] == notice, "Open the current notice first")
         out = self.backend.execute(dict(params, action=action))
         require(out.get("id") and row["task"] in (None, out["id"]), "Changed task")
-        if action not in cli.PAGES:
+        if action == "messages":
+            out.pop("channel",None)
+        elif action not in cli.PAGES:
             require(out.get("mode") == row["mode"], "Mode mismatch")
             seen = out.get("noticeId") if action == "watch" else None
             db.execute(

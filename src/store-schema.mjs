@@ -20,6 +20,13 @@ export function initializeSchema(db) {
         UNIQUE(origin,request_key)
       );
       CREATE INDEX IF NOT EXISTS tasks_by_request ON tasks(request_key);
+      CREATE TABLE IF NOT EXISTS peer_messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL,
+        sender TEXT NOT NULL, recipient TEXT, msg_key TEXT NOT NULL,
+        text TEXT NOT NULL, created TEXT NOT NULL, UNIQUE(sender,msg_key)
+      );
+      CREATE INDEX IF NOT EXISTS peers_by_room ON peer_messages(room,seq);
+      CREATE INDEX IF NOT EXISTS peers_by_recipient ON peer_messages(recipient);
       CREATE TABLE IF NOT EXISTS task_outputs (
         task_id TEXT NOT NULL, reply_key TEXT NOT NULL, body TEXT NOT NULL,
         PRIMARY KEY(task_id,reply_key)

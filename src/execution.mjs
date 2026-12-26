@@ -32,11 +32,24 @@ export { executionLocation } from './execution-location.mjs';
 
 export const sshCwdPrefix = 'CODEX_RELAY_CWD ';
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
-// Keep the same Codex profile and native sessions while excluding the Relay
-// host plugin's MCP tools and SessionStart hook from delegated workers.
+// An empty project-doc budget alone still imports global AGENTS.md. Start
+// every app server under the isolated profile, including recovery and /goal.
+let profile;
+const launcher = () => profile ??= readFileSync(new URL('./isolated-codex.sh', import.meta.url), 'utf8');
+export const cleanContext = Object.freeze({
+  project_doc_max_bytes: 0, project_doc_fallback_filenames: [],
+  'skills.include_instructions': false, 'features.skip_host_skill_discovery': true,
+  'features.memories': false, 'memories.use_memories': false, 'memories.generate_memories': false,
+  'features.plugins': false, 'features.hooks': false, 'features.apps': false,
+  include_apps_instructions: false,
+});
 export const executionAppServerArgs = ['app-server', '--listen', 'stdio://',
-  '-c', 'plugins.codex-relay-desktop@codex-relay-local.enabled=false'];
-const launch = `
+  '-c', 'plugins.codex-relay-desktop@codex-relay-local.enabled=false',
+  ...Object.entries(cleanContext).flatMap(([k,v]) => ['-c', k + '=' + JSON.stringify(v)])];
+export function localCommand() {
+  return { file:'/bin/sh', args:['-c',launcher(),'relay-profile',process.env.CODEX_RELAY_CODEX || 'codex',...executionAppServerArgs] };
+}
+const launch = () => `
 if ! cd -P "$1" 2>/dev/null; then
   printf '工作目录无法进入：%s\\n' "$1" >&2
   exit 66
@@ -51,7 +64,7 @@ fi
 printf '%s' '${sshCwdPrefix}'
 pwd -P | base64 | tr -d '\\r\\n'
 printf '\\n'
-exec "$codex" ${executionAppServerArgs.map(quote).join(' ')}`;
+exec /bin/sh -c ${quote(launcher())} relay-profile "$codex" ${executionAppServerArgs.map(quote).join(' ')}`;
 
 export function sshExec(host, command) {
   return { file: process.env.CODEX_RELAY_SSH || 'ssh',
@@ -61,13 +74,13 @@ export function sshExec(host, command) {
 
 
 export function sshCommand(host, cwd) {
-  return sshExec(host, `/bin/sh -c ${quote(launch)} codex-relay ${quote(cwd)}`);
+  return sshExec(host, `/bin/sh -c ${quote(launch())} codex-relay ${quote(cwd)}`);
 }
 
 export const targetPrefix = 'CODEX_RELAY_TARGET ';
 export function targetCommand(host, cwd, id, epoch, action, targetId = '', attempt = '') {
   const args = [action, id, String(epoch), cwd, targetId, attempt,
-    ...(action === 'run' ? executionAppServerArgs : [])];
+    ...(action === 'run' ? [launcher(), ...executionAppServerArgs] : [])];
   if (!host) return {file:process.execPath, args:['--no-warnings', targetFile, ...args]};
   if (!targetProgram) {
     // The same bundled runner is sent on every lease operation. Compress it once per worker.

@@ -61,7 +61,10 @@ test('first install includes runtime and documentation, and reinstall preserves 
   assert.equal(existsSync(join(f.installed, 'tests')), false);
   assert.deepEqual(distStatus(f.installed), { missing: [], changed: [] });
   const installedLauncher = join(f.installed, launcher);
-  assert.equal(statSync(installedLauncher).mode & 0o111, 0o111);
+  // A private checkout can be 0700. Preserve its permissions and require the
+  // owner's executable bit regardless of the umask used during extraction.
+  assert.equal(statSync(installedLauncher).mode & 0o777,statSync(join(f.source,launcher)).mode & 0o777);
+  assert.ok(statSync(installedLauncher).mode & 0o100);
   const launch = spawnSync(installedLauncher, ['--version'], { encoding: 'utf8', timeout: 5000, env: f.env });
   assert.equal(launch.status, 0, launch.error?.message || launch.stderr);
   assert.equal(launch.stdout.trim(), process.version);
@@ -87,12 +90,13 @@ test('upgrade removes unchanged files tracked by older releases and prunes empty
   seal(f.source);
   const installedLauncher = join(f.installed, launcher);
   chmodSync(installedLauncher, 0o644);
+  chmodSync(join(f.source,launcher), 0o700);
   f.install();
   for (const path of ['tests', 'rules/legacy', 'rules/shared/old.md', 'rules/interrupted'])
     assert.equal(existsSync(join(f.installed, path)), false, path);
   assert.equal(f.contents(join(f.installed, 'rules/shared/user.md')), 'user');
   assert.equal(f.contents(join(f.installed, 'README.md')), 'upgraded');
-  assert.equal(statSync(installedLauncher).mode & 0o111, 0o111);
+  assert.equal(statSync(installedLauncher).mode & 0o777, 0o700);
   assert.equal(Object.hasOwn(f.receipt(), 'tests/regress.py'), false);
   const incomplete = f.run({ flags: ['--rollback'] });
   assert.equal(incomplete.status, 1);
@@ -231,7 +235,7 @@ test('doctor reads the worker database and confirms its lock survives garbage co
     assert.equal(active.status, 0, active.stdout || active.stderr);
     assert.match(active.stdout, /\[OK\] 套接字 .*可连接/);
     assert.match(active.stdout, /\[OK\] 后台锁 .*已占用/);
-    assert.match(active.stdout, /\[OK\] SQLite .*8 张表.*adoption_choices=0，conversation_adoptions=0，discussion_messages=0，notices=0，task_diffs=0，task_file_pages=0，task_outputs=0，tasks=0/);
+    assert.match(active.stdout, /\[OK\] SQLite .*9 张表.*adoption_choices=0，conversation_adoptions=0，discussion_messages=0，notices=0，peer_messages=0，task_diffs=0，task_file_pages=0，task_outputs=0，tasks=0/);
     worker.kill();
     assert.deepEqual(await exited, [0, null]);
     const stopped = probe();

@@ -37,11 +37,11 @@ async function runHook(event) {
   const alert = message => ({ decision:'block', reason:message });
   let response = {};
   if (event.hook_event_name === 'SessionStart') {
-    const { discussionReadGuide, patchGuide, receiverGuide, resumeGuide, hostGuide } = await import('../src/prompt-scope.mjs');
+    const { collaborationGuide, discussionReadGuide, patchGuide, receiverGuide, resumeGuide, hostGuide } = await import('../src/prompt-scope.mjs');
     const guide = '按用户要求用 relay_dispatch 派单，指定 Astra 6.3 时传 model=gpt-6.3-astra。用 relay_discuss 只读讨论，默认 Astra 6.3 / max，effort 可选。' +
       '规划模式只能明确指定 mode=read 派本机只读任务，只查结果，不执行控制操作。桌面讨论由主对话直接负责。' +
       '已有工作树直接传绝对路径 cwd，省略 worktree。worktree=true 会另建副本。' +
-      resumeGuide + discussionReadGuide + patchGuide + receiverGuide +
+      collaborationGuide + resumeGuide + discussionReadGuide + patchGuide + receiverGuide +
       (shared ? '交付与阻塞回到原对话，空闲时会自动唤醒。' : '当前轮需要结果时用 relay_wait(id) 等到交付或阻塞，单次最多 18 秒。') +
       '等待超时后若仍在运行，继续等或处理其他工作。面板用 relay_board。';
     console.log(JSON.stringify({ hookSpecificOutput:{ hookEventName:'SessionStart', additionalContext:hostGuide(guide) } }));

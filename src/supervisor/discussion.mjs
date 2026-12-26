@@ -1,8 +1,8 @@
 import { now, terminal } from '../store.mjs';
 import { astraSpeaker, replyText } from '../discussion.mjs';
-import { isDesktopReplyRoute } from '../reply-route.mjs';
+import { dispatcherLabel } from '../reply-route.mjs';
 
-export const discussionHost = task => isDesktopReplyRoute(task.replyRoute) ? 'Codex 桌面' : process.env.CODEX_RELAY_TERMINAL === '1' ? '终端' : '反重力';
+export const discussionHost = dispatcherLabel;
 
 export function discussionReply(task, result) {
   if (task.kind === 'discussion' && result?.disagreement !== undefined)
@@ -20,11 +20,11 @@ export function claimDiscussion(supervisor, t, a, caller) {
   const nextTurn = t.resumePlan?.kind === 'followup' ? t.resumePlan : t;
   if (note) {
     if (!t.threadId) t.initialRunKey = t.runKey;
-    nextTurn.prompt += '\n\n反重力子代理认领时补充的材料\n' + note;
+    nextTurn.prompt += '\n\n' + discussionHost(t) + '子代理认领时补充的材料\n' + note;
     if (nextTurn.question) nextTurn.question.text = nextTurn.prompt;
   }
   supervisor.store.log(t, 'delegate', '直系子代理已认领讨论 ' + caller);
-  supervisor.store.persist(t, false, note && nextTurn === t ? { key:t.runKey+'/question', speaker:'反重力', actor:'main', text:t.prompt, amend:true } : null);
+  supervisor.store.persist(t, false, note && nextTurn === t ? { key:t.runKey+'/question', speaker:discussionHost(t), actor:'main', text:t.prompt, amend:true } : null);
   supervisor.schedule();
 }
 

@@ -1,3 +1,4 @@
+import { globalLimit } from './hub-path.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
@@ -221,13 +222,14 @@ export class Store {
   #discussionPage;
   #discussionByKey;
 
-  constructor(dir) {
+  constructor(dir, hub) {
+    this.hub = hub;
     this.db = new DatabaseSync(join(dir, 'tasks.sqlite'));
     this.replies = new DiscussionArchive(dir);
     this.outputs = new DiscussionArchive(dir, 'execution');
-    this.worktreesDir = worktreesPath(dir);
+    this.worktreesDir = hub?.worktreesDir ?? worktreesPath(dir);
     const concurrency = Number(process.env.CODEX_RELAY_MAX_CONCURRENT);
-    this.maxConcurrent = Number.isSafeInteger(concurrency) && concurrency > 0 ? concurrency : 10;
+    this.maxConcurrent = Number.isSafeInteger(concurrency) && concurrency > 0 ? Math.min(globalLimit, concurrency) : globalLimit;
     initializeSchema(this.db);
     // A failed upgrade rolls back the marker table together with every page.
     // Further opens avoid a second JSON pass over the entire history.
@@ -294,7 +296,8 @@ export class Store {
       this.db.exec('BEGIN IMMEDIATE');
       inTransaction = true;
       const statements = ['tasks WHERE id', 'task_diffs WHERE id', 'notices WHERE task_id', 'discussion_messages WHERE task_id',
-        'task_outputs WHERE task_id', 'task_file_pages WHERE task_id']
+        'task_outputs WHERE task_id', 'task_file_pages WHERE task_id',
+        'peer_messages WHERE sender', 'peer_messages WHERE recipient']
         .map(target => this.db.prepare('DELETE FROM ' + target + '=?'));
       for (const task of removed) for (const statement of statements) statement.run(task.id);
       this.pruneAdoptionBindings();
@@ -334,6 +337,13 @@ export class Store {
     this.previewTimers.clear();
     this.#previewFailures.clear();
     this.db.close();
+    this.hub?.close();
+  }
+
+  savePeerMessage(task,key,to,text) {
+    this.#sync('FULL');
+    return this.db.prepare('INSERT INTO peer_messages(room,sender,recipient,msg_key,text,created) VALUES(?,?,?,?,?,?)')
+      .run(task.room,task.id,to,key,text,now()).lastInsertRowid;
   }
 
   persist(task, notice = false, message = null, noticeState = null) {
@@ -367,6 +377,12 @@ export class Store {
       if (!first || this.#indexed.get(receipt).position < this.#indexed.get(first).position) first = receipt;
     }
     return first ?? owned;
+  }
+
+  // Long-polling a terminal inbox should not sort the entire project history
+  // on every transition. The subscriber sorts only matching receipts.
+  *ownedTasks(origin) {
+    for (const task of this.#conversations.get(origin) ?? []) if (task.origin === origin) yield task;
   }
 
   conversationTasks(origin) {
@@ -559,7 +575,13 @@ export class Store {
     this.#storageRecovered(committed);
     this.sequence++;
     this.changes.emit('change');
-    for (const { task, signalTask } of written) if (signalTask) this.changes.emit('task:' + task.id);
+    for (const { task, signalTask } of written) {
+      if (signalTask) {
+        this.changes.emit('task:' + task.id);
+        this.changes.emit('inbox:' + task.origin);
+      }
+      this.changes.emit('progress:' + task.id);
+    }
     if (written.some(change => change.signalNotice)) this.changes.emit('notice');
     return committed;
   }
@@ -920,9 +942,9 @@ export class Store {
     });
   }
 
-  waitTask(id, signal) {
+  waitTask(id, signal, progress = false) {
     if (signal.aborted) return Promise.resolve();
-    const event = 'task:' + id;
+    const event = (progress ? 'progress:' : 'task:') + id;
     return new Promise(resolve => {
       const finish = () => {
         this.changes.off(event, finish);
@@ -978,17 +1000,24 @@ export class Store {
       return { kind, blockers: upstreams };
     }
     snapshot ??= this.queueSnapshot();
+    const scoped = !!task.entry || process.env.CODEX_RELAY_TERMINAL === '1';
+    const visible = ({id}) => !scoped || this.tasks.get(id)?.origin === task.origin;
     const conflicts = this.writeBlockers(task, snapshot.owners);
-    if (conflicts.length) return { kind: 'write_lock', blockers: conflicts.map(t => ({ ...reference(t), cwd: t.cwd, ...(t.host ? { host: t.host } : {}) })) };
-    if (task.targetBlocker) return { kind:'write_lock', blockers:[{ id:task.targetBlocker, label:'目标机目录写锁', status:'held' }] };
+    if (conflicts.length) return { kind: 'write_lock', blockers: conflicts.filter(visible).map(t => ({ ...reference(t), cwd: t.cwd, ...(t.host ? { host: t.host } : {}) })) };
+    if (task.targetBlocker) return { kind:'write_lock', blockers:[{ ...(!scoped || visible({id:task.targetBlocker}) ? {id:task.targetBlocker} : {}), label:'目标机目录写锁', status:'held' }] };
     if (task.awaitingDelegate) return { kind: 'awaiting_delegate', blockers: [] };
-    return snapshot.concurrency;
+    if (snapshot.concurrency) return !scoped ? snapshot.concurrency
+      : { ...snapshot.concurrency, blockers:snapshot.concurrency.blockers.filter(visible) };
+    return this.hub?.waiting ? { kind:'concurrency', scope:'global', limit:globalLimit, blockers:[] } : null;
   }
 
   #summary(task, snapshot) {
     const { id, title, cwd, mode, model, effort, status, current, updated, delivery, created } = task;
     return { id, title, cwd, mode, model, effort, difficulty:task.difficulty || null,
       host: task.host ?? null, executionCwd: task.executionCwd || cwd, sessionName: task.sessionName ?? null,
+      ...(task.channel && task.channelOwner === task.origin ? { channel:task.channel } : {}),
+      ...(task.entry ? { entry:task.entry } : {}),
+      ...(process.env.CODEX_RELAY_TERMINAL === '1' ? { requestKey:task.requestKey, noticeId:task.noticeId } : {}),
       ...(task.notifyGroup ? { notifyGroup: task.notifyGroup } : {}),
       ...(task.template ? { template: task.template } : {}),
       ...sessionPermission({ mode }, task),

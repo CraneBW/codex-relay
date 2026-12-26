@@ -4,6 +4,7 @@ import { FilePages } from './file-pages.mjs';
 // All released stores use SQLite user_version 0. These features distinguish their on-disk layouts.
 const tableColumns = {
   tasks: ['id', 'origin', 'request_key', 'body'],
+  peer_messages:['seq','room','sender','recipient','msg_key','text','created'],
   notices: ['id', 'task_id', 'origin', 'status', 'delivered', 'attempts', 'retry_at'],
   discussion_messages: ['task_id', 'message_key', 'speaker', 'body', 'at'],
   task_diffs: ['id', 'diff', 'updated'],
@@ -13,11 +14,11 @@ const tableColumns = {
   adoption_choices: ['target', 'workspace', 'title_hash', 'source'],
 };
 const primaryKeys = {
-  tasks: ['id'], notices: ['id'], discussion_messages: ['task_id', 'message_key'],
+  peer_messages:['seq'], tasks: ['id'], notices: ['id'], discussion_messages: ['task_id', 'message_key'],
   task_outputs:['task_id','reply_key'], task_file_pages:['task_id','page_index'],
   task_diffs: ['id'], conversation_adoptions: ['target'], adoption_choices: ['target', 'workspace', 'title_hash'],
 };
-const integerColumns = new Set(['delivered', 'attempts', 'retry_at', 'updated','page_index']);
+const integerColumns = new Set(['seq','delivered', 'attempts', 'retry_at', 'updated','page_index']);
 const defaults = { delivered: '0', attempts: '0', retry_at: '0', actor: "'main'" };
 const noticeIndexes = [
   ['notices_by_task', 'task_id', ''],
@@ -37,7 +38,7 @@ function checkTable(db, name, expected) {
     if (!column) throw Error(`缺少必需列 ${name}.${key}`);
     const type = integerColumns.has(key) ? 'INTEGER' : 'TEXT';
     if (column.type.toUpperCase() !== type || column.pk !== primary.indexOf(key) + 1 ||
-        ((!column.pk || primary.length > 1) && !column.notnull))
+        ((!column.pk || primary.length > 1) && !column.notnull && !(name === 'peer_messages' && key === 'recipient')))
       throw Error(`列类型、非空约束或主键不符 ${name}.${key}`);
     if (Object.hasOwn(defaults, key) && column.dflt_value !== defaults[key])
       throw Error(`列默认值不符 ${name}.${key}`);
@@ -102,6 +103,13 @@ function checkRecords(db, tables) {
       WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.id=child.${key}) LIMIT 1`).get();
     if (orphan) throw Error(`${name}.${key} 引用不存在的任务 · id=${orphan.id}`);
   }
+  if (tables.includes('peer_messages')) {
+    const invalid = db.prepare(`SELECT m.seq FROM peer_messages m
+      LEFT JOIN tasks s ON s.id=m.sender LEFT JOIN tasks r ON r.id=m.recipient
+      WHERE json_extract(s.body,'$.room') IS NOT m.room OR (m.recipient IS NOT NULL AND
+        json_extract(r.body,'$.room') IS NOT m.room) LIMIT 1`).get();
+    if (invalid) throw Error('频道消息与任务不匹配 · seq=' + invalid.seq);
+  }
   const text = value => typeof value === 'string' && value.length > 0;
   const list = value => Array.isArray(value) && value.every(text);
   const owners = value => value !== null && typeof value === 'object' && !Array.isArray(value) &&
@@ -158,7 +166,7 @@ export function inspectDatabase(db) {
     actors ? 'discussion-actors' : 'legacy';
   const tables = ['tasks', 'notices', 'discussion_messages'];
   if (diffs) tables.push('task_diffs');
-  for (const name of ['task_outputs','task_file_pages']) if (hasTable(name)) tables.push(name);
+  for (const name of ['task_outputs','task_file_pages','peer_messages']) if (hasTable(name)) tables.push(name);
   if (adoptions) tables.push('conversation_adoptions');
   if (choices) tables.push('adoption_choices');
   for (const name of tables) {

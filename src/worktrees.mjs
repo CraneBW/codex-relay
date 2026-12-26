@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
+import { dispatcherLabel } from './reply-route.mjs';
 import { storeDiff } from './diffs.mjs';
 import { unlinkIfPresent } from './file-cleanup.mjs';
 import { inside, realWorkspacePath } from './paths.mjs';
@@ -77,6 +78,22 @@ export function linkedDesktopWorkspace(root, cwd, profile) {
   } catch { return false; }
 }
 
+// Verify the checkout's two Git pointers without running Git in each directory.
+export function registeredTree(root, tree, branch) {
+  try {
+    const marker = join(tree,'.git'), admin = gitPointer(marker,'gitdir: ');
+    if (realWorkspacePath(tree) !== tree || basename(dirname(admin)) !== 'worktrees' ||
+        gitPointer(join(admin,'gitdir')) !== marker) return false;
+    const common = gitPointer(join(admin,'commondir'));
+    const gitDir = join(root,'.git');
+    const repo = lstatSync(gitDir).isDirectory() ? realWorkspacePath(gitDir) : gitPointer(gitDir,'gitdir: ');
+    const base = existsSync(join(repo,'commondir')) ? gitPointer(join(repo,'commondir')) : repo;
+    if (base !== common || dirname(admin) !== join(common,'worktrees')) return false;
+    const head = readFileSync(join(admin,'HEAD'),'utf8').trim();
+    return branch ? head === 'ref: refs/heads/' + branch : /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head);
+  } catch { return false; }
+}
+
 export function worktreeDestination(cwd) {
   const ref = git(cwd, ['symbolic-ref', '-q', 'HEAD'], { exits:[0, 1] }).stdout.trim() || null;
   return { ref, head:gitText(cwd, ['rev-parse', '--verify', 'HEAD^{commit}']) };
@@ -92,11 +109,11 @@ function checkDestination(task) {
 
 export function planWorktree(task, directory) {
   const parent = join(realWorkspacePath(dirname(directory)), basename(directory));
-  const error = 'Worktree 数据目录必须位于项目仓库之外，请调整 CODEX_RELAY_DATA。';
+  const error = 'Worktree 数据目录必须位于项目仓库之外。共享调度使用 CODEX_RELAY_HUB，旧版独立目录使用 CODEX_RELAY_DATA。';
   if (inside(task.repoRoot, parent)) throw Error(error);
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   const root = realWorkspacePath(parent);
-  if (inside(task.repoRoot, root)) throw Error(error);
+  if (inside(task.repoRoot, root) || root !== parent) throw Error(error);
   task.worktreeTarget ??= worktreeDestination(task.repoRoot);
   const { ref, head } = task.worktreeTarget;
   Object.assign(task, { baseCommit: gitText(task.repoRoot, ['rev-parse', '--verify', (ref || head) + '^{commit}']),
@@ -130,7 +147,7 @@ export function createWorktree(task) {
 
 export function checkWorktree(task) {
   const { repoRoot, worktreePath } = task;
-  if (!existsSync(worktreePath)) throw Error(`任务 Worktree 已丢失，请让反重力恢复原目录。 ${worktreePath}`);
+  if (!existsSync(worktreePath)) throw Error(`任务 Worktree 已丢失，请让${dispatcherLabel(task)}恢复原目录。 ${worktreePath}`);
   const commonDir = cwd => realWorkspacePath(gitText(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']));
   if (worktreeRepo(worktreePath) !== worktreePath || commonDir(worktreePath) !== commonDir(repoRoot) ||
       git(worktreePath, ['symbolic-ref', '-q', 'HEAD'], { exits:[0, 1] }).stdout.trim() !== 'refs/heads/' + task.worktreeBranch)
@@ -266,7 +283,7 @@ export function mergeWorktree(task) {
     .split('\0').filter(Boolean).map(line => line.slice(3));
   if (existsSync(gitPath(cwd, 'MERGE_HEAD')) || existsSync(gitPath(cwd, 'CHERRY_PICK_HEAD')) ||
       existsSync(gitPath(cwd, 'REVERT_HEAD')) || existsSync(gitPath(cwd, 'rebase-merge')) || existsSync(gitPath(cwd, 'rebase-apply')))
-    throw mergeError('blocked', '主工作区正在合并、变基或应用提交，请由反重力完成当前 Git 操作后重新验收。');
+    throw mergeError('blocked', '主工作区正在合并、变基或应用提交，请由' + dispatcherLabel(task) + '完成当前 Git 操作后重新验收。');
   const reviewed = task.deliveryTree;
   const tree = operation ? snapshot(task) : captureWorktreeDiff(task);
   if (operation && tree !== reviewed) {
@@ -286,14 +303,14 @@ export function mergeWorktree(task) {
   if (merged.status === 1) {
     const end = entries.indexOf('');
     const conflicts = entries.slice(0, end < 0 ? entries.length : end);
-    throw mergeError('conflict', 'Worktree 合并冲突，请由反重力处理冲突文件后重新验收，或已在主工作区手工合入后用 skip 验收。', conflicts);
+    throw mergeError('conflict', 'Worktree 合并冲突，请由' + dispatcherLabel(task) + '处理冲突文件后重新验收，或已在主工作区手工合入后用 skip 验收。', conflicts);
   }
   if (mergedTree === headTree) { checkDestination(task); return record(head); }
   checkDestinationPaths(cwd, mergedTree);
   const changes = gitText(cwd, ['diff', '--name-only', '--no-renames', '-z', headTree, mergedTree]).split('\0').filter(Boolean);
   const overlaps = dirty.filter(path => changes.some(change => inside(path, change) || inside(change, path)));
   if (overlaps.length)
-    throw mergeError('blocked', '主工作区有会被合并覆盖的未提交改动，请由反重力保存或处理现场后重新验收。', overlaps);
+    throw mergeError('blocked', '主工作区有会被合并覆盖的未提交改动，请由' + dispatcherLabel(task) + '保存或处理现场后重新验收。', overlaps);
   const commit = commitTree(cwd, mergedTree, head, 'Codex Relay: ' + task.title + '\n\n任务 ' + task.id);
   if (checkDestination(task) !== head)
     throw mergeError('blocked', '主工作区 HEAD 在验收期间发生变化，请重新验收。');
@@ -301,7 +318,7 @@ export function mergeWorktree(task) {
   record(commit);
   try { git(cwd, ['-c', 'submodule.recurse=false', 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', commit]); }
   catch (error) {
-    throw mergeError('blocked', '主工作区无法安全更新，请由反重力检查 Git 状态和本地文件。\n' + error.message);
+    throw mergeError('blocked', '主工作区无法安全更新，请由' + dispatcherLabel(task) + '检查 Git 状态和本地文件。\n' + error.message);
   }
   return commit;
 }
@@ -329,6 +346,7 @@ function retainMergedCheckout(task) {
     if (unapplied.some(path => staged.has(path)))
       throw Error('索引含有仅存在于暂存区的改动，已保留原目录。');
     mkdirSync(dirname(archive), {recursive:true, mode:0o700});
+    if (realWorkspacePath(dirname(archive)) !== dirname(archive)) throw Error('归档路径发生变化，已保留工作树。');
     // Preserve the checkout, its real index and late writes through open file descriptors until retention expires.
     git(task.repoRoot, ['worktree', 'move', '--', cwd, archive]);
   }

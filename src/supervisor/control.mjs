@@ -1,3 +1,4 @@
+import { dispatcherLabel } from '../reply-route.mjs';
 import { randomUUID } from 'node:crypto';
 import { controlNoteLimit } from '../task-contract.mjs';
 import { codingProfile, discussionProfile, sessionPermission } from '../models.mjs';
@@ -38,7 +39,7 @@ export const control = {
       t.status = 'cancelled'; t.lease = false; t.current = '任务已取消';
       this.store.log(t, 'cancelled', intent.details || t.current);
     } else if (intent?.kind === 'takeover') {
-      t.status = 'host'; t.current = '反重力正在临时排障'; this.store.log(t, 'host', intent.details);
+      t.status = 'host'; t.current = dispatcherLabel(t) + '正在临时排障'; this.store.log(t, 'host', intent.details);
     } else if ((!intent || intent.kind === 'shutdown') && t.resumePlan?.kind === 'followup' && !t.turnPending && !t.targetStopPending && t.savedOutcome) {
       // Commit the handoff before the new RPC. Crash recovery will now search for the new marker.
       const plan = t.resumePlan;
@@ -112,7 +113,7 @@ export const control = {
     for (const item of items) {
       const { id } = item;
       try {
-        if (this.closing) throw Error('反重力正在关闭，进度已保存。');
+        if (this.closing) throw Error('Relay 后台正在关闭，进度已保存。');
         const merge = this.store.tasks.get(id)?.worktree && item.mergeStrategy !== 'skip';
         const receipt = await this.controlTask({ ...item, action:'accept', include:[],
           ...(merge ? { waitForMerge:false } : {}) }, caller);
@@ -161,7 +162,7 @@ export const control = {
       const { origin, runKey } = t;
       const version = this.store.taskVersion(a.id);
       await requireDirectChild(origin, caller);
-      if (this.closing) throw Error('反重力正在关闭，进度已保存。');
+      if (this.closing) throw Error('Relay 后台正在关闭，进度已保存。');
       t = this.store.tasks.get(a.id);
       if (!t || t.origin !== origin) throw Error('任务归属已变更，请重新检查任务。');
       if (terminal.has(t.status)) throw Error('讨论已结束，无法认领。');

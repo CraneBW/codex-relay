@@ -54,8 +54,8 @@ test('matching fingerprints surface protocol drift and missing capabilities inde
     capabilities: ['health', 'inspect.acknowledge', 'adopt.scope', 'dispatch.worktree'] };
   const wire = diagnoseRuntime('worker', installed, { runtime });
   assert.equal(wire.status, 'incompatible');
-  assert.match(wire.detail, /v1–v14/);
-  const host = { ...runtime, protocol: { ...runtime.protocol, max: 14 }, capabilities: ['relay_health'] };
+  assert.match(wire.detail, /v1–v15/);
+  const host = { ...runtime, protocol: { ...runtime.protocol, max: 15 }, capabilities: ['relay_health'] };
   const features = diagnoseRuntime('mcp', installed, hostObservation({ mcp: host }));
   assert.equal(features.status, 'incompatible');
   assert.match(features.detail, /缺少能力 .*inspect\.acknowledge/);
@@ -99,8 +99,8 @@ test('versioned parameters never fall back to an older application call', async 
       ['routeReady', {}],
       ['inspect', { filesOffset:0 }],
     ]) await assert.rejects(client.request(method, args), /旧版/);
-    assert.deepEqual(requests, ['v6/control', 'v6/control', 'v6/board', 'v6/inspect', 'v7/dispatch', 'v10/dispatch', 'v11/control',
-      'v12/discuss', 'v12/discuss', 'v12/dispatch', 'v12/control', 'v13/inspect', 'v14/routeReady', 'v14/inspect']);
+    assert.deepEqual(requests, ['v6/control', 'v6/control', 'v6/board', 'v6/inspect', 'v15/dispatch', 'v15/dispatch', 'v11/control',
+      'v15/discuss', 'v15/discuss', 'v15/dispatch', 'v12/control', 'v13/inspect', 'v14/routeReady', 'v14/inspect']);
   } finally {
     client.close();
     await new Promise(resolve => server.close(resolve));
@@ -229,7 +229,7 @@ test('live bundled MCP, sidecar and doctor distinguish upgrades, legacy host, of
     assert.ok(first.worker.capabilities.includes('health'));
     assert.ok(first.mcp.mcpProtocolVersions.includes('2025-11-25'));
     assert.deepEqual(first.mcp.protocol, first.worker.protocol);
-    assert.equal(first.worker.protocol.max, 14);
+    assert.equal(first.worker.protocol.max, 15);
     for (const [name, field, capability] of [
       ['relay_inspect', 'waitForUser', 'inspect.waitForUser'],
       ['relay_control', 'resumeIntent', 'control.resumeIntent'],

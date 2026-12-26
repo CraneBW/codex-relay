@@ -111,7 +111,9 @@ export const scheduler = {
   },
 
   schedule() {
-    if (this.closing || this.upgrading || this.runs.size >= this.store.maxConcurrent) return;
+    clearTimeout(this.capacityWake);
+    const { hub } = this.store;
+    if (this.closing || this.upgrading || this.runs.size >= this.store.maxConcurrent) return hub?.withdraw();
     const candidates = this.store.schedulingTasks();
     const owners = this.store.writeOwners(candidates);
     for (const t of candidates) {
@@ -122,11 +124,20 @@ export const scheduler = {
       if (t.targetRetryAt > Date.now()) { this.wakeTargetQueue(); continue; }
       if (this.store.pendingUpstreams(t).length || this.store.writeBlockers(t, owners).length) continue;
       const started = now();
+      let reserved = false;
       try {
+        if (hub) {
+          if (!hub.take(t.id)) {
+            this.capacityWake = setTimeout(() => this.schedule(), 250).unref();
+            return;
+          }
+          reserved = true;
+        }
         this.store.persist({ ...t, lease:true, status:'starting',
           current:t.recovering ? '核对退出前的执行记录' : '正在连接 Codex',
           runStartedAt:started, startedAt:t.startedAt ?? started, finishedAt:null, durationMs:t.durationMs ?? 0 });
       } catch (error) {
+        if (reserved) hub.release(t.id);
         if (!Number.isInteger(error.errcode)) throw error;
         // Dispatch/resume already committed the queue entry. Retry admission from
         // that entry without issuing another control transition or starting a CLI.
@@ -146,6 +157,7 @@ export const scheduler = {
       if (t.mode === 'write' && !t.worktree && !owners.includes(t)) owners.push(t);
       void this.execute(t);
     }
+    hub?.withdraw();
   },
 
   dependencyContext(t) {

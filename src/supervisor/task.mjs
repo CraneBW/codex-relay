@@ -1,7 +1,7 @@
 import { sessionPermission } from '../models.mjs';
 import { realWorkspacePath } from '../paths.mjs';
 import { checkContext } from '../context.mjs';
-import { isDesktopReplyRoute } from '../reply-route.mjs';
+import { dispatcherLabel, isDesktopReplyRoute } from '../reply-route.mjs';
 
 export const stoppedResult = (summary, evidence = '', next = '') => ({ outcome: 'blocked', summary:String(summary ?? ''), evidence:String(evidence ?? ''), next:String(next ?? '') });
 
@@ -13,8 +13,8 @@ export function canonicalPath(path) {
 
 export function owner(a) {
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(a.origin || ''))
-    throw Error('缺少反重力原对话 ID。请启用插件自带的 PreToolUse 钩子后重新派单。');
-  if (!checkContext(a)) throw Error(isDesktopReplyRoute(a.replyRoute) ? '派单上下文未通过 Codex 桌面校验。' : '派单上下文未通过宿主校验。请通过反重力直接调用本插件的工具。');
+    throw Error(dispatcherLabel(a) === '反重力' ? '缺少反重力原对话 ID。请启用插件自带的 PreToolUse 钩子后重新派单。' : '缺少原对话 ID。请从原入口重新连接后派单。');
+  if (!checkContext(a)) throw Error(isDesktopReplyRoute(a.replyRoute) ? '派单上下文未通过 Codex 桌面校验。' : '派单上下文未通过宿主校验。请从原入口重新连接后派单。');
   return a.origin;
 }
 

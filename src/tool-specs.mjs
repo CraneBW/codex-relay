@@ -1,11 +1,12 @@
 import { z } from 'zod';
 import { maxDiscussionNote } from './discussion.mjs';
 import { terminalLimits } from './task-contract.mjs';
-import { approvalPolicies, codingModels, difficulties, efforts, permissions, sandboxModes } from './models.mjs';
+import { discussionModels, discussionEfforts, approvalPolicies, codingModels, difficulties, efforts, permissions, sandboxModes } from './models.mjs';
 import { builtinTemplateIds } from './templates.mjs';
 import { maxInputFiles, maxInputPath } from './task-inputs.mjs';
 
 export const graph = {
+  channel:z.string().trim().min(1).max(80).optional().describe('工作通信频道。同一对话给多单指定同名频道，允许执行者用 relay_peer 主动交换消息。默认关闭。'),
   graphId: z.string().trim().min(1).max(140).optional().describe('本对话任务群 ID。'),
   graphTitle: z.string().trim().min(1).max(160).optional().describe('任务群标题。'),
   nodeLabel: z.string().trim().min(1).max(80).optional().describe('节点短名，默认任务标题。'),
@@ -19,6 +20,14 @@ export const taskId = z.string().uuid();
 const notifyGroup = z.string().trim().min(1).max(140).nullable().optional();
 export const notification = {
   notifyGroup: notifyGroup.describe('同组只合并已就绪回执。省略或 null 为独立回传。'),
+};
+export const discussionFields = {
+  requestKey:z.string().trim().min(1).max(140), title:z.string().trim().min(1).max(160),
+  question:z.string().trim().min(1).max(6000), position:z.string().trim().min(1).max(7000).describe('当前判断或疑点。'),
+  materials:z.string().max(10000).optional().describe('证据、路径和约束。'),
+  model:z.enum(discussionModels).optional().describe('默认 gpt-6.3-astra。'),
+  effort:z.enum(discussionEfforts).default('max').describe('优先 max。持续模式用 persistent。ultra 和 persistent 仅限 Astra 6.3。'),
+  ...graph,
 };
 export const discussionWindow = {
   discussionLimit: z.number().int().min(1).max(100).optional()
@@ -64,6 +73,7 @@ export const relayTools = {
     description: '查看本对话任务。用 id 单查，items 批量核对，省略时列出。结果若有 result.previewOnly，按 result.readFull 读完再验收。diffReplyKey 和增量中的同名键用于补丁全文分页。',
     shape: {
       id:taskId.optional(), offset:z.number().int().nonnegative().optional(),
+      messagesAfter:z.number().int().nonnegative().optional().describe('仅派单方。与 id 单独使用，从 0 读取该任务收发的频道消息，按 nextAfter 续读。'),
       replyKey:z.string().max(160).optional().describe('传 result.replyKey、历史发言 messageKey 或补丁 diffReplyKey。固定同一键配合 replyOffset。'),
       filesKey:taskId.optional().describe('变更清单版本。changedFilesPreview 为真时配合 filesOffset 逐页核对。'),
       filesOffset:z.number().int().nonnegative().optional().describe('文件序号，从 0 开始。固定 filesKey，沿用 nextOffset 直到 null。'),

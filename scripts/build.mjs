@@ -28,6 +28,9 @@ const zodLocales = {
 };
 const server = await build({ absWorkingDir: root, entryPoints: ['src/server.mjs'], bundle: true, platform: 'node', format: 'cjs',
   target: 'node22', outfile: 'dist/server.cjs', minify: true, legalComments: 'eof', metafile: true, plugins:[zodLocales] });
+const entry = await build({ absWorkingDir:root, entryPoints:['src/entry-mcp.mjs'], bundle:true, platform:'node', format:'cjs',
+  // Emit escaped strings so the SDK's SSE delimiters survive whitespace checks.
+  target:'node22', supported:{'template-literal':false}, outfile:'dist/entry.cjs', minify:true, legalComments:'eof', metafile:true, plugins:[zodLocales] });
 const dsh = await build({ absWorkingDir: root, entryPoints:['src/dsh.mjs'], bundle:true, platform:'node', format:'esm',
   target:'node22', outfile:'dist/dsh.mjs', minify:true, legalComments:'eof', metafile:true, plugins:[zodLocales] });
 await build({ absWorkingDir:root, entryPoints:['src/dsh-client.mjs'], platform:'browser', bundle:true, format:'cjs',
@@ -48,7 +51,7 @@ await writeFile('dist/board.html', html
   .replace('<!-- application -->', () => '<script>' + js.replace(/<\/script/gi, '<\\/script') + '</script>'));
 
 const bundled = new Set();
-for (const { metafile } of [server, dsh, desktopNotice, ui]) {
+for (const { metafile } of [server, entry, dsh, desktopNotice, ui]) {
   for (const f of Object.keys(metafile.inputs)) {
     const match = f.match(/^(.*node_modules\/)((?:@[^/]+\/)?[^/]+)/);
     if (match) bundled.add(match[0]);

@@ -1,7 +1,7 @@
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { captureWorktreeDiff, createWorktree, mergeWorktree, removeWorktree, worktreeDestination } from './worktrees.mjs';
 
-const inputKeys = ['id', 'title', 'cwd', 'worktree', 'repoRoot', 'worktreePath', 'worktreeBranch', 'baseCommit',
+const inputKeys = ['id', 'title', 'cwd', 'entry', 'replyRoute', 'worktree', 'repoRoot', 'worktreePath', 'worktreeBranch', 'baseCommit',
   'recoveryWorktree', 'noticeId', 'turnId', 'worktreeTarget', 'deliveryTree', 'worktreeAcceptance', 'mergeStatus', 'worktreeCleanedAt'];
 const resultKeys = ['worktreeTarget', 'deliveryTree', 'diff', 'diffTurnId', 'diffTruncated', 'changedFiles', 'worktreeReviewDelta'];
 function fields(object, keys) {

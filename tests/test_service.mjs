@@ -30,7 +30,9 @@ test('route proofs are bound to worker generation and exact address', () => {
   assert(!checkRouteReady({replyRoute,hostProof:'invalid'}));
   assert.equal(encodeMethod('routeReady',{}),'v14/routeReady');
   assert.equal(decodeMethod('v14/routeReady'),'routeReady');
-  assert.equal(decodeMethod('v15/control'),'v15/control');
+  assert.equal(decodeMethod('v16/control'),'v16/control');
+  assert.equal(encodeMethod('dispatch',{}),'v15/dispatch');
+  assert.equal(encodeMethod('inspect',{messagesAfter:0}),'v15/inspect');
   assert(!replayableRead('inspect',{waitForUser:true}));
   assert(!replayableRead('routeReady',{}));
 });

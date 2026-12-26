@@ -10,6 +10,16 @@ export const isDesktopReplyRoute = value => value?.startsWith('c-');
 export const replyRouteLabel = value => isDshReplyRoute(value) ? 'DSH 后台'
   : isDesktopReplyRoute(value) ? 'Codex 桌面后台'
   : value?.startsWith('s-') ? '反重力 SSH 后台' : '反重力桌面后台';
+
+// Presentation only. Routing and authorization always use the verified context.
+export const validEntryName = name => typeof name === 'string' && /^[a-z][a-z0-9._-]{0,63}$/.test(name);
+export function dispatcherLabel({replyRoute, entry} = {}) {
+  if (isDesktopReplyRoute(replyRoute)) return 'Codex 桌面';
+  if (isDshReplyRoute(replyRoute)) return 'DSH';
+  if (!replyRoute && process.env.CODEX_RELAY_TERMINAL === '1') return validEntryName(entry) ? entry : '终端';
+  return '反重力';
+}
+
 const profileRoot = join(homedir(), '.gemini');
 const profileDigest = profile => createHash('sha256').update(profile).digest('hex');
 const route = (kind, profile) => kind + '-' + profileDigest(profile).slice(0, 8);

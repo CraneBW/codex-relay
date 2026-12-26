@@ -10,7 +10,8 @@ import { renderTemplate } from '../templates.mjs';
 import { linkedDesktopWorkspace, worktreeDestination, worktreeRepo } from '../worktrees.mjs';
 import { executionHost, remoteCwd, sessionTitle } from '../execution.mjs';
 import { executionText } from '../prompt-scope.mjs';
-import { isDesktopReplyRoute, isDshReplyRoute } from '../reply-route.mjs';
+import { dispatcherLabel, isDesktopReplyRoute, validEntryName } from '../reply-route.mjs';
+import { checkedChannel, membership } from '../peers.mjs';
 import { checkedInputFiles } from '../task-inputs.mjs';
 import { discussionHost } from './discussion.mjs';
 import { checkedNotifyGroup, owner, taskPermission } from './task.mjs';
@@ -20,9 +21,9 @@ export function checkDesktopLink(root, cwd) {
   return linkedDesktopWorkspace(root, cwd, process.env.CODEX_HOME || join(homedir(), '.codex'));
 }
 
-function checkedCwd({ cwd:value, roots, replyRoute }) {
+function checkedCwd({ cwd:value, roots, replyRoute, entry }) {
   const desktop = isDesktopReplyRoute(replyRoute);
-  const host = desktop ? 'Codex 桌面' : isDshReplyRoute(replyRoute) ? 'DSH' : '反重力';
+  const host = dispatcherLabel({ replyRoute, entry });
   if (!Array.isArray(roots) || !roots.length) throw Error(host + '当前对话没有挂载工作目录。');
   const path = value || (desktop || roots.length === 1 ? roots[0] : '');
   if (!isAbsolute(path)) throw Error('请指定当前项目中的绝对工作目录。');
@@ -68,6 +69,7 @@ export const dispatch = {
   async dispatch(a, discussion = false) {
     const dispatched = new Date();
     const origin = owner(a), host = executionHost(a.host);
+    const entry = process.env.CODEX_RELAY_TERMINAL === '1' && validEntryName(a.entry) ? a.entry : undefined;
     const { cwd, desktopLinkRoot } = host ? { cwd:remoteCwd(host, a.cwd) } : checkedCwd(a);
     const templated = !discussion && a.template !== undefined;
     if (templated) a = renderTemplate(a);
@@ -93,13 +95,14 @@ export const dispatch = {
     const access = taskPermission(a, mode, discussion);
     const timeouts = timeoutOptions(a);
     const notifyGroup = checkedNotifyGroup(a.notifyGroup);
+    const channel = checkedChannel(a.channel);
     const initialDelegate = discussion ? a.delegate ?? null : null;
     const initialDelegateOrigin = discussion ? a.delegateOrigin ?? null : null;
     if (initialDelegate && initialDelegateOrigin) throw Error('delegate 与 delegateOrigin 只能传一个。');
     let known = this.store.dispatchReceipt(origin, a.requestKey);
     if (initialDelegateOrigin && !known) {
       await requireDirectChild(origin, initialDelegateOrigin);
-      if (this.closing) throw Error('反重力正在关闭，进度已保存。');
+      if (this.closing) throw Error('Relay 后台正在关闭，进度已保存。');
       known = this.store.dispatchReceipt(origin, a.requestKey);
     }
     // A retry of an implicit 6.2 discussion must still match its original receipt after upgrade.
@@ -120,6 +123,7 @@ export const dispatch = {
     if (transferred && !originalEdges) throw Error('这个 requestKey 的前置依赖不同。变更任务参数需要新的 requestKey。');
     const dependsOn = originalEdges ? retryParents : this.resolveDependencies(dependencyKeys, origin, id, a.requestKey);
     if (known) {
+      if ((known.channel ?? null) !== channel) throw Error('原派单的通信频道不同。变更频道需要新的 requestKey。');
       if (!!known.worktree !== worktree) throw Error('这个 requestKey 的首次 worktree 设置不同。变更设置需要新的 requestKey。');
       const originalParents = known.dependsOn || [];
       const legacyAccess = sessionPermission({ mode:known.mode });
@@ -150,6 +154,7 @@ export const dispatch = {
     const dependencyAliases = dependencyKeys.filter(key => !this.store.tasks.has(key));
     const t = { id, origin, host, cwd, title, goal, requestKey: a.requestKey, graphId, graphTitle, nodeLabel, dependsOn,
       ...(inputFiles.length ? { inputFiles } : {}),
+      ...membership(this.store,origin,channel), ...(entry ? { entry } : {}),
       ...(desktopLinkRoot ? { desktopLinkRoot } : {}),
       ...(a.goalMode === true ? { goalMode:true } : {}),
       ...(a.replyRoute ? { replyRoute:a.replyRoute } : {}),
@@ -163,8 +168,7 @@ export const dispatch = {
       ...access, initialSandbox:access.sandbox, initialApprovalPolicy:access.approvalPolicy,
       timeouts, initialTimeouts: timeouts, modelUsage: {},
       status: 'queued', current: '等待执行', created: dispatched.toISOString(), updated: now(),
-      sessionName: sessionTitle(title, dispatched, isDshReplyRoute(a.replyRoute) ? 'DSH' : isDesktopReplyRoute(a.replyRoute) ? 'Codex桌面' :
-        process.env.CODEX_RELAY_TERMINAL === '1' ? '终端' : undefined),
+      sessionName: sessionTitle(title, dispatched, isDesktopReplyRoute(a.replyRoute) ? 'Codex桌面' : dispatcherLabel(a)),
       startedAt: null, finishedAt: null, turns: 0,
       lease: false, threadId: null, turnId: null, turnPending: false, turnIntent:'original',
       runKey: randomUUID(), prompt: goal, events: [], command: null, commands: [],

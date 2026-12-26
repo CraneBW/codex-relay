@@ -22,7 +22,7 @@ export const adoption = {
       throw Error('跨对话接管须指定单笔任务 ID。');
     if (conversation && !checkConversationAdoption(a)) throw Error('整批接管须由用户明确授权。');
     if (a.id && !checkAdoption(a)) throw Error('跨对话接管须由用户明确授权此任务。');
-    if (!Array.isArray(a.roots) || !a.roots.length) throw Error('请在反重力项目中接管任务。当前对话没有挂载工作目录。');
+    if (!Array.isArray(a.roots) || !a.roots.length) throw Error('当前对话没有挂载工作目录。请打开目标项目后再接管任务。');
     const callerRoots = a.roots.map(canonicalPath);
     const mounted = new Map();
     const inMountedWorkspace = path => {
@@ -82,7 +82,7 @@ export const adoption = {
       throw Error('指定任务不属于该原对话：' + a.fromOrigin);
     if (fromOrigin === caller) return { adoptedCount: 0, fromOrigin, tasks: [] };
     if (task.host ? a.includeRemote === false : !inWorkspace(task))
-      throw Error('被接管任务的工作目录必须位于当前反重力对话挂载的工作区，或明确接管该远端任务。');
+      throw Error('被接管任务的工作目录必须位于当前对话挂载的工作区，或明确接管该远端任务。');
     this.store.adoptTasks([task], caller, null, a.replyRoute);
     this.schedule();
     return {
@@ -134,7 +134,7 @@ export const adoption = {
       !tasks.some(inWorkspace) && tasks.some(task => task.host && !task.originRoots?.length));
     const legacyRoots = new Map(await Promise.all(legacy.slice(0, 12).map(async ([origin]) =>
       [origin, await conversationWorkspacePaths(origin)])));
-    if (this.closing) throw Error('反重力正在关闭，进度已保存。');
+    if (this.closing) throw Error('Relay 后台正在关闭，进度已保存。');
     const takenWhileReading = existing();
     if (takenWhileReading) return takenWhileReading;
     const sources = [];

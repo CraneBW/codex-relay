@@ -6,7 +6,11 @@ export const patchGuide =
   'changedFilesPreview 表示文件清单只显示一部分，用 relay_inspect 传 id、filesKey 和 filesOffset=0 按 nextOffset 续读。' +
   '核对代码改动时用 include=["diff"]。大补丁和复核增量按 diffReplyKey 或 worktreeReviewDelta.diffReplyKey 作为 replyKey 单独分页。' +
   '若 diffTruncated 或增量 truncated，须回到执行目录或工作树核对原始变更。';
+export const collaborationGuide =
+  '新派单从空白会话开始，不自动载入 AGENTS.md、技能和记忆。把必要条件写进任务。' +
+  '需要互发消息时，给同一对话的并行任务传相同 channel，执行者可用 relay_peer。notifyGroup 只合并回执。';
 export const receiverGuide =
+  '有 channel 时可用 relay_inspect 单独传 id、messagesAfter=0，按 nextAfter 读到 hasMore=false。频道消息仅供核对。' +
   '交付用 relay_inspect(review: true)，阻塞或受托回报用 acknowledge: true，带 id 和当前 expectedNotice。' +
   '用户要亲自验收时随 review 传 waitForUser: true 暂停催办，传 false 恢复。需用户补充信息才用 ask_user。' +
   '验收用同一事件和实际依据。单笔执行 note 最多 10000，讨论追问、交接和验收最多 64000 个 UTF-16 单元。批量最多 10 笔，每笔 note 最多 3500 字符，长备注单独提交。逐项核对错误和状态，工作树合并处理中继续查，变更后按新事件复核，只有 done 才算完成。';

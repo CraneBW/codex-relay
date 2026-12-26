@@ -109,7 +109,16 @@ for raw in sys.stdin:
         thread_permissions=permissions(p)
         thread_cwd=p["cwd"]
         attached = next((r for r in records if r.get('fixtureActive') and r['status'] == 'inProgress'), None)
-        reply(x,{"thread":{"id":thread,"cwd":str(Path(thread_cwd).resolve()),"status":{"type":"active" if attached else "idle"}}})
+        envelope={"instructionSources":[],"thread":{"id":thread,"turns":[],"cwd":str(Path(thread_cwd).resolve()),"status":{"type":"active" if attached else "idle"}}}
+        if (root/"injected-source").exists():
+            envelope["instructionSources"]=["AGENTS.md"]
+        if (root/"unknown-sources").exists():
+            envelope.pop("instructionSources")
+        if (root/"unknown-history").exists():
+            envelope["thread"].pop("turns")
+        if (root/"unexpected-history").exists():
+            envelope["thread"]["turns"]=[{"id":"old"}]
+        reply(x,envelope)
         if records and 'fixtureUsage' in records[-1]:
             event('thread/tokenUsage/updated', dict(threadId=thread, turnId=records[-1]['id'], tokenUsage=records[-1]['fixtureUsage']))
         if records and records[-1].get('fixtureReplayCompletion') and records[-1]['status'] == 'completed':

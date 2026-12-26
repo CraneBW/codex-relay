@@ -61,6 +61,7 @@ SPEC = {
             "mode": {"type": "string", "enum": ["read", "write"]},
             "model": {"type": "string", "enum": relay.CONTRACT["models"]},
             "effort": {"type": "string", "enum": relay.CONTRACT["efforts"]},
+            "worktree": {"type":"boolean", "description":"Only for authorized local write tasks. Use a separate Git checkout until acceptance."},
             "filesKey": STR,
             "replyKey": STR,
             "offset": {"type": "integer", "minimum": 0},
@@ -88,7 +89,7 @@ def invoke(args):
     if not isinstance(key, str) or not key.startswith("gw-") or not relay.UUID.fullmatch(key[3:]):
         raise ValueError("Use the original gw-UUID")
     allowed = {
-        "dispatch": {"text", "mode", "model", "effort"},
+        "dispatch": {"text", "mode", "model", "effort", "worktree"},
         "watch": set(),
         "read": {"replyKey", "offset"},
         "files": {"filesKey", "offset"},

@@ -288,6 +288,11 @@ def arch_mcp(home, native=False):
         fail(lambda: request(**dict(submit, effort="xhigh")))
         first = await_state(lambda: request(action="watch"), "blocked", native)
         assert first["model"] == "gpt-6.3-astra" and first["effort"] == "persistent"
+        if not native:
+            other = command(home / ".local/bin/relay", "dispatch", "--client", "editor", "--session", "identity",
+                            "--key", key, "--wait", "--json", "QUICK", env=env(home), cwd=root)
+            assert other["id"] != first["id"] and other["status"] == "review"
+            assert request(action="watch")["id"] == first["id"]
 
         def events():
             return command(*PY, base / "notify.py", "--status", env=env(home))
@@ -396,8 +401,16 @@ def web(home, bridge=None):
         assert policy["limits"] == {"dispatch": 24000, "accept": 10000, "followup": 10000, "ask_user": 10000}
         rpc("dispatch", invalid=True, cwd="/", key=key, text="denied")
         rpc("dispatch", invalid=True, key=key, text="denied", mode="write")
-        first = rpc("dispatch", key=key, text="BLOCK / fixture")
-        assert rpc("dispatch", key=key, text="BLOCK / fixture")["id"] == first["id"]
+        require_channel = {"channel": "team"} if not bridge else {}
+        rpc("dispatch", invalid=True, key=key, text="bad", worktree=True)
+        if bridge:
+            rpc("dispatch", invalid=True, key=key, text="bad", channel="team")
+        first = rpc("dispatch", key=key, text="BLOCK / fixture", **require_channel)
+        assert rpc("dispatch", key=key, text="BLOCK / fixture", **require_channel)["id"] == first["id"]
+        if not bridge:
+            assert rpc("messages",key=key)["messages"] == []
+            rpc("messages",key=key,receiver=forbidden,invalid=True)
+            rpc("dispatch",invalid=True,key=key,text="BLOCK / fixture",channel="other")
         rpc("dispatch", invalid=True, key=key, text="mismatch")
         rpc("watch", receiver=forbidden, key=key, invalid=True)
         assert rpc("pending", receiver=forbidden)["items"] == []

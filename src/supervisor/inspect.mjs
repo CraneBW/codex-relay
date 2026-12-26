@@ -2,11 +2,28 @@ import { actionableNotice, noticeRecipient, noticeReplyRoute } from '../store.mj
 import { readReviewPrompt } from '../review.mjs';
 import { handoffDeadline } from '../notices.mjs';
 import { isDshReplyRoute } from '../reply-route.mjs';
+import { messages } from '../peers.mjs';
 import { owner } from './task.mjs';
 
 export const inspection = {
   inspect(a) {
     const caller = owner(a);
+    if (a.reference !== undefined) {
+      const ref = a.reference;
+      if (process.env.CODEX_RELAY_TERMINAL !== '1' || typeof ref !== 'string' ||
+          !/^(@.{1,140}|[0-9a-f-]{8,36})$/iu.test(ref)) throw Error('请用任务 ID、至少 8 位前缀或 @重试键。');
+      const matches = this.store.conversationTasks(caller).filter(t => t.origin === caller &&
+        (ref[0] === '@' ? t.requestKey === ref.slice(1) : t.id.startsWith(ref.toLowerCase())));
+      if (matches.length !== 1) throw Error(matches.length ? '任务前缀不唯一，请提供完整 ID。' : '本目录和会话内没有匹配的任务。');
+      return { id:matches[0].id };
+    }
+    if (a.messagesAfter !== undefined) {
+      if (!a.id || ['filesOffset','filesKey','replyOffset','replyKey','review','acknowledge','waitForUser','items','offset']
+          .some(k => a[k] !== undefined)) throw Error('请单独提供 id 和 messagesAfter 读取通信记录。');
+      const { task } = this.prepareInspection(a,caller);
+      if (task.origin !== caller) throw Error('仅派单方能读取工作通信记录。');
+      return messages(this.store,task,a.messagesAfter,true);
+    }
     if (a.filesOffset !== undefined || a.filesKey !== undefined) {
       if (!a.id || !a.filesKey || !Number.isSafeInteger(a.filesOffset) || a.filesOffset < 0 ||
           a.replyOffset !== undefined || a.replyKey !== undefined || a.review || a.acknowledge ||

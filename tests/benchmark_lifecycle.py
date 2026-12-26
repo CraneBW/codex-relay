@@ -11,9 +11,22 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 from uuid import uuid4
 
 import probe
+
+
+def check_marker(expected, evidence):
+    """Only an exact token passes. Diagnose format-control drift without accepting it."""
+    pattern = re.compile(r'(?<![0-9A-Za-z_])' + re.escape(expected) + r'(?![0-9A-Za-z_])')
+    if pattern.search(evidence):
+        return True, None
+    controls = sorted({f'U+{ord(c):04X}' for c in evidence if unicodedata.category(c) == 'Cf'})
+    if controls and pattern.search(''.join(c for c in evidence if unicodedata.category(c) != 'Cf')):
+        return False, {'reason': 'unexpected-format-control', 'controls': controls}
+    return False, {'reason': 'missing-or-altered-marker'}
+
 
 WORKER_METRICS = """import { writeFileSync } from 'node:fs';
 if (process.argv[1]?.endsWith('/sidecars/events/worker.mjs')) {
@@ -150,7 +163,7 @@ def main():
             wrapper.chmod(0o700)
             probe.ENV["CODEX_RELAY_CODEX"] = str(wrapper)
     else:
-        probe.ENV.update(CODEX_RELAY_CODEX=str(fixture), RELAY_BENCH_WORK_MS="75")
+        probe.ENV.update(CODEX_HOME=str(probe.TEMP / 'fake-home'), CODEX_RELAY_CODEX=str(fixture), RELAY_BENCH_WORK_MS="75")
     cases_rows = []
     wire = Counter()
     per_tool = defaultdict(Counter)
@@ -318,11 +331,10 @@ def main():
                                                   timeout=25) if ssh else (probe.PROJECT / "result.txt").read_bytes())
                 assert report == row["expected"].encode(), (row["expected"].encode(), report[:200])
             elif opts.native and case in {"simple", "long"}:
-                exact_marker = bool(re.search(r'(?<![0-9A-Za-z_])' + re.escape(row["expected"]) +
-                    r'(?![0-9A-Za-z_])', result.get("evidence") or ""))
+                exact_marker, mismatch = check_marker(row["expected"], result.get("evidence") or "")
                 correct = correct and exact_marker
                 if not opts.compare_input_snapshots:
-                    assert exact_marker
+                    assert exact_marker, mismatch
             elif opts.native and case == "discussion":
                 assert view["result"]["disagreement"]
             elif not opts.native:
@@ -363,7 +375,7 @@ def main():
                 if opts.compare_input_snapshots:
                     data.update(inputSnapshot=row["inputSnapshot"], model=view.get("model"),
                                 outcome=result.get("outcome"), status="done" if correct else view["status"],
-                                markerMatched=exact_marker)
+                                markerMatched=exact_marker, pair=iteration, markerMismatch=mismatch)
                     if not correct:
                         data["failure"] = result.get("summary")
                 if not ssh and data["nativeStartedAt"]:
